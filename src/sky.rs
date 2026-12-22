@@ -1,0 +1,46 @@
+//! Where the sun and moon are, and how they light the world.
+
+use std::f32::consts::TAU;
+
+use glam::Vec3;
+
+pub struct Sky {
+    /// Points from the ground to the sun, even when it's below the horizon.
+    pub sun_direction: Vec3,
+    /// Points to whichever of the sun and moon is lighting the world.
+    pub light_direction: Vec3,
+    pub light_color: Vec3,
+    /// Soft light arriving from the whole sky.
+    pub ambient: Vec3,
+}
+
+impl Sky {
+    /// `time_of_day` runs from 0 at midnight, through 0.5 at noon, to 1.
+    pub fn at(time_of_day: f32) -> Self {
+        let angle = (time_of_day - 0.25) * TAU;
+        // Rises in the east and leans south at noon, as it does north of the tropics.
+        let sun_direction = Vec3::new(angle.cos(), angle.sin() * 0.87, angle.sin() * 0.49).normalize();
+        let height = sun_direction.y;
+
+        // Low sunlight crosses more air, which scatters the blue away.
+        let sun_color = Vec3::new(1.0, 0.42, 0.14)
+            .lerp(Vec3::new(1.0, 0.93, 0.82), smoothstep(0.0, 0.4, height));
+        let sunlight = sun_color * 3.4 * smoothstep(-0.02, 0.14, height);
+        let moonlight = Vec3::new(0.3, 0.42, 0.7) * 0.16 * smoothstep(0.02, 0.2, -height);
+
+        let day = smoothstep(-0.18, 0.25, height);
+        let ambient = Vec3::new(0.018, 0.027, 0.055).lerp(Vec3::new(0.38, 0.54, 0.84), day);
+        let is_sun = height > 0.0;
+        Self {
+            sun_direction,
+            light_direction: if is_sun { sun_direction } else { -sun_direction },
+            light_color: if is_sun { sunlight } else { moonlight },
+            ambient,
+        }
+    }
+}
+
+fn smoothstep(low: f32, high: f32, value: f32) -> f32 {
+    let t = ((value - low) / (high - low)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
