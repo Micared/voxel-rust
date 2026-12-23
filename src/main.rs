@@ -8,6 +8,7 @@ mod body;
 mod camera;
 mod caves;
 mod chunk;
+mod circuits;
 mod climate;
 mod controls;
 mod cyclones;
@@ -18,7 +19,9 @@ mod heat;
 mod hotbar;
 mod hud;
 mod inventory;
+mod items;
 mod lava;
+mod life;
 mod light;
 mod menu;
 mod mesh;
@@ -27,6 +30,7 @@ mod mods;
 mod moisture;
 mod net;
 mod noise;
+mod pack;
 mod party;
 mod player;
 mod reader;
@@ -35,9 +39,11 @@ mod save;
 mod scene;
 mod shadows;
 mod shape;
+mod shots;
 mod sky;
 mod sound;
 mod storms;
+mod studio;
 mod terrain;
 mod textures;
 mod trees;
@@ -51,7 +57,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use glam::{Vec2, Vec3, Vec4};
+use glam::{IVec3, Vec2, Vec3, Vec4};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition},
@@ -69,18 +75,22 @@ use disasters::Disasters;
 use eruptions::{Chambers, Eruptions};
 use hotbar::Hotbar;
 use hud::{FrameCounter, Hud};
+use items::{Item, Need, Thing};
+use life::{Life, Survivor};
 use menu::{Choice, Menu};
 use mobs::{Herds, Kind, Mobs};
 use net::Link;
+use pack::{Outcome, Screen};
 use party::{Action, Guest, Host, News, Peer, Stage, Waiting};
-use player::Player;
+use player::{Gear, Player};
 use reader::Reader;
 use renderer::Renderer;
 use save::{Save, Store};
 use scene::Moment;
+use shots::{Hit, Shots};
 use sound::{Ambience, Effect, Sound};
 use storms::{Forecast, Storms};
-use terrain::EDITION;
+use terrain::{EDITION, Terrain};
 use water::LAKE_LEVEL;
 use world::{Changes, MeshUpdate, Role, World};
 
@@ -114,6 +124,22 @@ const ARM_LENGTH: f32 = 4.5;
 /// The strongest wind that can push the player around, so a hurricane doesn't throw anyone off
 /// the map.
 const STRONGEST_PUSH: f32 = 24.0;
+/// How far away things can be dug up in survival, in blocks, and how near a workbench has to be.
+const SURVIVAL_REACH: f32 = 6.0;
+const STATION_REACH: i32 = 4;
+/// Time between blows, between arrows and between bites.
+const BLOW_INTERVAL: Duration = Duration::from_millis(450);
+const ARROW_INTERVAL: Duration = Duration::from_millis(800);
+const BITE_INTERVAL: Duration = Duration::from_millis(600);
+/// How far away explosions hurt, in blocks, and those of meteors.
+const BLAST_HURTS: f32 = 9.0;
+const IMPACT_HURTS: f32 = 34.0;
+/// Damage per second in lava and in fire, and by lightning and lumps of lava close by.
+const LAVA_DAMAGE: f32 = 45.0;
+const FIRE_DAMAGE: f32 = 12.0;
+const LIGHTNING_DAMAGE: f32 = 55.0;
+const LUMP_DAMAGE: f32 = 40.0;
+const HITS_WITHIN: f32 = 3.0;
 /// The weather repeats after this many seconds.
 const WEATHER_CYCLE: f64 = 1_000_000.0;
 /// Bees stay at home when it blows harder than this, in blocks per second.
@@ -197,7 +223,22 @@ fn new_save(seed: u32) -> Save {
         changes: Changes::default(),
         herds: Herds::default(),
         chambers: Chambers::new(),
+        survivor: Survivor::default(),
     }
+}
+
+/// Picks land at random. For survival, it takes a place where that's possible.
+fn new_seed(is_survival: bool) -> u32 {
+    let random = RandomState::new();
+    let seed = |i: u32| random.hash_one(i) as u32;
+    let is_good = |i: &u32| Terrain::new(seed(*i), EDITION).is_good_start();
+    let good = if is_survival { (0..400).find(is_good) } else { None };
+    seed(good.unwrap_or(0))
+}
+
+/// Where a visitor's things are kept, for when they come back to the same world.
+fn visit_file(seed: u32) -> Option<std::path::PathBuf> {
+    save::folder().map(|folder| folder.join("visits").join(format!("{seed:08x}.bag")))
 }
 
 struct App {
@@ -206,6 +247,8 @@ struct App {
     /// Water and lava that can be heard, and the seconds until the next look, the next bit of
     /// a burning fuse and the next hiss.
     liquids: (f32, f32),
+    /// How closed in the player is, and how big the room or cave is, both from 0 to 1.
+    room: (f32, f32),
     listen_timer: f32,
     fuse_timer: f32,
     hiss_timer: f32,
@@ -251,6 +294,18 @@ struct App {
     /// Light of an explosion, from 0 to 1, which fades quickly.
     flash: f32,
     hotbar: Hotbar,
+    /// Health and belongings, which only matter in survival.
+    survivor: Survivor,
+    /// The screen with the pack, while it's open.
+    screen: Option<Screen>,
+    shots: Shots,
+    /// The block being dug up, and how far along that is, from 0 to 1.
+    digging: Option<(IVec3, f32)>,
+    next_blow: Instant,
+    /// How red the screen is after getting hurt, from 0 to 1, and what did it last.
+    pain: f32,
+    cause: &'static str,
+    random: u32,
     is_inventory_open: bool,
     /// Rows of the inventory above the top of its panel.
     inventory_row: usize,
@@ -279,6 +334,7 @@ impl App {
             renderer: None,
             sound: None,
             liquids: (0.0, 0.0),
+            room: (0.0, 0.0),
             listen_timer: 0.0,
             fuse_timer: 0.0,
             hiss_timer: 0.0,
@@ -313,6 +369,14 @@ impl App {
             is_chiselling: false,
             flash: 0.0,
             hotbar: Hotbar::with_contents(save.slots, save.selected),
+            survivor: save.survivor,
+            screen: None,
+            shots: Shots::default(),
+            digging: None,
+            next_blow: Instant::now(),
+            pain: 0.0,
+            cause: "",
+            random: save.seed | 1,
             is_inventory_open: false,
             inventory_row: 0,
             mouse: Vec2::ZERO,
@@ -347,7 +411,13 @@ impl App {
         match guest.wait() {
             Waiting::Still => {}
             Waiting::In(answer) => {
-                let (save, clock, forecast) = *answer;
+                let (mut save, clock, forecast) = *answer;
+                let bag = visit_file(save.seed).and_then(|file| std::fs::read(file).ok());
+                if save.survivor.is_on
+                    && let Some(mine) = bag.and_then(|bytes| Survivor::decode(&bytes))
+                {
+                    save.survivor = Survivor { is_on: true, ..mine };
+                }
                 let guest = self.guest.take();
                 self.enter(Store::nowhere(), save);
                 self.guest = guest;
@@ -394,6 +464,7 @@ impl App {
             camera: &self.camera,
         };
         let news = if let Some(host) = &mut self.host {
+            host.is_survival = self.survivor.is_on;
             host.update(&mut stage, dt)
         } else if let Some(guest) = &mut self.guest {
             match guest.update(&mut stage, dt) {
@@ -413,6 +484,7 @@ impl App {
             match news {
                 News::Strike(target) => {
                     self.storms.show_bolt(target);
+                    self.feel_strike(target);
                     self.play_at(Effect::Thunder, 1.0, 140.0, target, ears);
                 }
                 News::Blast(blast) => self.feel_blast(blast, ears),
@@ -426,8 +498,12 @@ impl App {
                 News::Knock(point, effect, volume) => {
                     self.play_at(effect, volume, 8.0, point, ears);
                 }
-                News::Tell(text) => {
-                    let has_code = self.host.as_ref().is_some_and(|host| {
+                News::Hurt(damage, from) => self.take_blow(damage, from),
+                News::Loot(item, count) => self.gain(item, count),
+                News::Throw(from, velocity) => {
+                    self.shots.throw(from, velocity, Kind::Slinger.strength());
+                }
+                News::Tell(text) => {                    let has_code = self.host.as_ref().is_some_and(|host| {
                         host.invitation().is_some_and(|invitation| text.starts_with(&invitation))
                     });
                     self.message = (text, if has_code { INVITE_TIME } else { MESSAGE_TIME });
@@ -467,6 +543,8 @@ impl App {
         for blast in self.disasters.take_blasts() {
             self.shout(News::Blast(blast));
             self.mobs.scare(blast, BLAST_HEARD_FROM * 3.0);
+            self.mobs.blast(blast, IMPACT_HURTS, |away| life::blast_damage(away, IMPACT_HURTS));
+            self.hurt_by_blast(blast, IMPACT_HURTS);
             self.flash = self.flash.max(1.0 - blast.distance(ears.position) / 250.0);
             self.play_at(Effect::Eruption, 1.0, 180.0, blast, ears);
             self.play_at(Effect::Explosion, 1.0, 120.0, blast, ears);
@@ -477,9 +555,389 @@ impl App {
     }
 
     fn feel_blast(&mut self, blast: Vec3, ears: &Camera) {
+        self.hurt_by_blast(blast, BLAST_HURTS);
         let brightness = 1.0 - blast.distance(ears.position) / BLAST_SEEN_FROM;
         self.flash = self.flash.max(brightness);
         self.play_at(Effect::Explosion, 0.9, 35.0, blast, ears);
+    }
+
+    fn is_dead(&self) -> bool {
+        self.survivor.is_on && self.survivor.life.is_over()
+    }
+
+    /// Takes away some health in survival. `cause` is what to say if that was the end.
+    fn hurt(&mut self, damage: f32, cause: &'static str) {
+        if !self.survivor.is_on || self.is_dead() || damage <= 0.0 || self.menu.is_some() {
+            return;
+        }
+        let life = &mut self.survivor.life;
+        life.health = (life.health - damage).max(0.0);
+        let is_sudden = damage > 2.0;
+        let pain = if is_sudden { (damage / 30.0).clamp(0.4, 0.9) } else { 0.3 };
+        self.pain = self.pain.max(pain);
+        if is_sudden {
+            self.play(Effect::Hurt, 0.5, 1.0);
+        }
+        if self.is_dead() {
+            (self.cause, self.tool, self.digging) = (cause, None, None);
+            if self.is_inventory_open {
+                self.toggle_inventory();
+            }
+        }
+    }
+
+    /// The same for something that armour helps against.
+    fn hurt_through_armor(&mut self, damage: f32, cause: &'static str) {
+        if !self.survivor.is_on || damage <= 0.0 || self.is_dead() {
+            return;
+        }
+        let protection = self.survivor.pack.protection();
+        if self.survivor.pack.wear_armor() {
+            self.tell("SOME OF YOUR ARMOR BROKE");
+        }
+        self.hurt(damage * (1.0 - protection), cause);
+    }
+
+    fn take_blow(&mut self, damage: f32, from: Vec3) {
+        if self.survivor.is_on && !self.is_dead() {
+            let away = (self.player.position() - from).with_y(0.0).normalize_or_zero();
+            self.player.push(away * 7.0 + Vec3::Y * 3.0, 1.0);
+        }
+        self.hurt_through_armor(damage, "SOMETHING FROM THE DARK GOT YOU");
+    }
+
+    fn hurt_by_blast(&mut self, blast: Vec3, reach: f32) {
+        let away = blast.distance(self.player.position() + Vec3::Y * 0.9);
+        self.hurt_through_armor(life::blast_damage(away, reach), "YOU WERE TOO CLOSE TO THE BLAST");
+    }
+
+    fn feel_strike(&mut self, target: Vec3) {
+        if target.distance(self.player.position()) < HITS_WITHIN {
+            self.hurt(LIGHTNING_DAMAGE, "LIGHTNING STRUCK YOU");
+        }
+    }
+
+    fn tell(&mut self, message: &str) {
+        self.message = (message.to_string(), MESSAGE_TIME * 0.6);
+    }
+
+    /// Puts something in the pack, if there's room.
+    fn gain(&mut self, item: Item, count: u16) {
+        if self.survivor.is_on && self.survivor.pack.add(item, count) > 0 {
+            self.tell("YOUR PACK IS FULL");
+        }
+    }
+
+    fn respawn(&mut self) {
+        self.player = Player::new(self.world.start() + Vec3::new(0.5, 0.1, 0.5));
+        self.survivor.life = Life::after_death();
+        (self.pain, self.was_wet) = (0.0, true);
+        self.capture_mouse();
+    }
+
+    /// Hunger, breath, and everything else that hurts a bit at a time.
+    fn update_life(&mut self, dt: f32) {
+        self.pain *= (-3.0 * dt).exp();
+        if !self.survivor.is_on || dt <= 0.0 || self.menu.is_some() {
+            return;
+        }
+        let feet = self.player.position();
+        let is_running = self.player.velocity().with_y(0.0).length() > 5.5;
+        let is_underwater = self.world.is_underwater(self.camera.position);
+        let drowning = self.survivor.life.update(is_running, is_underwater, dt);
+        self.hurt(drowning, "YOU RAN OUT OF AIR");
+        if self.world.is_in_lava(feet + Vec3::Y * 0.1) || self.world.is_in_lava(feet + Vec3::Y * 0.9) {
+            self.hurt(LAVA_DAMAGE * dt, "THE LAVA GOT YOU");
+        } else if !self.world.fires_near(feet + Vec3::new(-0.5, 0.2, -0.5), 1.35).is_empty() {
+            self.hurt(FIRE_DAMAGE * dt, "YOU BURNED UP");
+        }
+    }
+
+    /// Moves arrows and stones along, and deals with whatever they hit.
+    fn update_shots(&mut self, feet: Vec3, ears: &Camera, dt: f32) {
+        for hit in self.shots.update(&self.world, &self.mobs, feet, dt) {
+            match hit {
+                Hit::Mob(id, damage) => self.strike(id, damage),
+                Hit::Player(damage) => {
+                    self.hurt_through_armor(damage, "A STONE HIT YOU ON THE HEAD");
+                }
+                Hit::Ground(point) => self.play_at(Effect::Arrow, 0.3, 8.0, point, ears),
+            }
+        }
+    }
+
+    /// Wounds an animal or monster, and collects whatever it leaves behind.
+    fn strike(&mut self, id: u32, damage: f32) {
+        let eye = self.camera.position;
+        self.play(Effect::Thud, 0.4, 1.0);
+        if let Some(guest) = &mut self.guest {
+            // The host decides, and sends the loot.
+            self.mobs.startle(id, eye);
+            guest.act(Action::Hit(id, damage as u8));
+        } else if let Some(loot) = self.mobs.hurt(id, damage, eye) {
+            self.play(Effect::Thud, 0.5, 0.6);
+            for (item, count) in loot {
+                self.gain(item, count);
+            }
+        }
+    }
+
+    /// Workbenches and furnaces that are close enough to use.
+    fn stations(&self) -> Vec<Block> {
+        let middle = self.camera.position.floor().as_ivec3();
+        let reach = -STATION_REACH..=STATION_REACH;
+        let mut stations = Vec::new();
+        for y in reach.clone() {
+            for z in reach.clone() {
+                for x in reach.clone() {
+                    match self.world.block(middle + IVec3::new(x, y, z)) {
+                        Some(block @ (Block::Workbench | Block::Furnace)) if !stations.contains(&block) => {
+                            stations.push(block);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        stations
+    }
+
+    /// What the player holds and wears.
+    fn gear(&self) -> Gear {
+        if self.survivor.is_on {
+            Gear {
+                held: self.survivor.pack.item(self.hotbar.selected()),
+                armor: self.survivor.pack.armor(),
+            }
+        } else {
+            let block = Some(self.hotbar.block()).filter(|block| !block.is_water() && !block.is_lava());
+            Gear { held: block.map(Item::Block), ..Gear::default() }
+        }
+    }
+
+    /// Wears out whatever is in hand.
+    fn wear_held(&mut self) {
+        if self.survivor.pack.wear(self.hotbar.selected()) {
+            self.play(Effect::Snap, 0.5, 1.0);
+            self.tell("IT BROKE");
+        }
+    }
+
+    /// Does what the held mouse button does in survival.
+    fn work(&mut self, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
+        match self.tool {
+            Some(Tool::Dig) => self.work_with_tool(dt),
+            Some(Tool::Place) => self.use_held(),
+            None => self.digging = None,
+        }
+    }
+
+    fn work_with_tool(&mut self, dt: f32) {
+        let now = Instant::now();
+        let (eye, direction) = (self.camera.position, self.camera.forward());
+        let held = self.survivor.pack.item(self.hotbar.selected());
+        let reach = self.world.clear_distance(eye, direction, ARM_LENGTH);
+        if let Some(id) = self.mobs.aimed(eye, direction, reach) {
+            self.digging = None;
+            if now >= self.next_blow {
+                self.next_blow = now + BLOW_INTERVAL;
+                self.player.swing_arm();
+                self.strike(id, held.unwrap_or(Thing::Stick.into()).damage());
+                self.wear_held();
+            }
+            return;
+        }
+        let is_close = |pos: IVec3| (pos.as_vec3() + 0.5).distance(eye) < SURVIVAL_REACH;
+        let aim = self.world.aim(eye, direction).filter(|aim| is_close(aim.pos));
+        let there = aim.and_then(|aim| {
+            let block = self.world.solid_block(aim.pos)?;
+            Some((aim, block)).filter(|(aim, block)| block.is_solid() && aim.pos.y > 0)
+        });
+        let Some((aim, block)) = there else {
+            self.digging = None;
+            return;
+        };
+        self.player.swing_arm();
+        let seconds = items::dig_seconds(block, held);
+        if self.is_chiselling {
+            // Chipping a block away takes as long as digging it up, but nothing is left of it.
+            if now >= self.next_edit {
+                self.next_edit = now + CHISEL_INTERVAL.max(Duration::from_secs_f32(seconds / 8.0));
+                if let Some(block) = self.world.chisel_at(aim.cell) {
+                    self.play(Effect::of(block), 0.25, 1.35);
+                    self.report(Action::Chisel(aim.cell), aim.pos, Effect::of(block), 0.25);
+                }
+            }
+            return;
+        }
+        let before = self.digging.filter(|(pos, _)| *pos == aim.pos).map_or(0.0, |(_, share)| share);
+        let progress = before + dt / seconds;
+        self.digging = Some((aim.pos, progress));
+        if progress < 1.0 {
+            if now >= self.next_edit {
+                self.next_edit = now + Duration::from_millis(260);
+                self.play(Effect::of(block), 0.16, 1.25);
+            }
+            return;
+        }
+        self.digging = None;
+        if let Some(block) = self.world.dig_at(aim.pos) {
+            self.play(Effect::of(block), 0.5, 1.0);
+            self.report(Action::Dig(aim.pos), aim.pos, Effect::of(block), 0.5);
+            if let Some((item, count)) = items::drops(block, held, &mut self.random) {
+                self.gain(item, count);
+            }
+            self.wear_held();
+        }
+    }
+
+    /// Places, eats, shoots or puts on whatever is in hand, or opens what's in front.
+    fn use_held(&mut self) {
+        let now = Instant::now();
+        let slot = self.hotbar.selected();
+        let (eye, direction) = (self.camera.position, self.camera.forward());
+        let is_close = |pos: IVec3| (pos.as_vec3() + 0.5).distance(eye) < SURVIVAL_REACH;
+        let aim = self.world.aim(eye, direction).filter(|aim| is_close(aim.pos));
+        if let Some(aim) = &aim
+            && matches!(self.world.block(aim.pos), Some(Block::Workbench | Block::Furnace))
+            && !self.controls.is_held(KeyCode::ShiftLeft)
+        {
+            self.toggle_inventory();
+            return;
+        }
+        if aim.as_ref().is_some_and(|aim| self.press(aim.pos)) {
+            return;
+        }
+        let Some(held) = self.survivor.pack.item(slot) else {
+            return;
+        };
+        if let Item::Block(block) = held {
+            if now >= self.next_edit
+                && let Some(aim) = aim
+            {
+                self.next_edit = now + EDIT_INTERVAL;
+                self.player.swing_arm();
+                if self.place(aim.beside, block) {
+                    self.survivor.pack.use_up(slot);
+                }
+            }
+            return;
+        }
+        if now < self.next_blow {
+            return;
+        }
+        if let Some(food) = held.food() {
+            if self.survivor.life.food < life::FULL - 1.0 {
+                self.next_blow = now + BITE_INTERVAL;
+                self.player.swing_arm();
+                self.survivor.life.eat(food);
+                self.survivor.pack.use_up(slot);
+                self.play(Effect::Crunch, 0.5, 1.0);
+            }
+        } else if held == Item::Thing(Thing::Bow) {
+            self.next_blow = now + ARROW_INTERVAL;
+            if self.survivor.pack.take(Need::Item(Thing::Arrow.into()), 1) {
+                self.player.swing_arm();
+                self.play(Effect::Twang, 0.5, 1.0);
+                self.shots.shoot(eye + direction * 0.4, direction, items::ARROW_DAMAGE);
+                self.wear_held();
+            } else {
+                self.tell("YOU HAVE NO ARROWS");
+            }
+        } else if self.survivor.pack.put_on(slot) {
+            self.next_blow = now + BITE_INTERVAL;
+            self.play(Effect::Cloth, 0.4, 1.0);
+        }
+    }
+
+    /// Flips a switch or presses a button, and tells whether there is one.
+    fn press(&mut self, pos: IVec3) -> bool {
+        if self.controls.is_held(KeyCode::ShiftLeft) || !self.world.press_at(pos) {
+            return false;
+        }
+        // Once is enough, however long the mouse button is held.
+        self.tool = None;
+        self.player.swing_arm();
+        self.play(Effect::Click, 0.45, 0.8);
+        if let Some(guest) = &mut self.guest {
+            guest.act(Action::Press(pos));
+        }
+        true
+    }
+
+    /// Lets everything electric go on for a moment.
+    fn update_circuits(&mut self, ears: &Camera, dt: f32) {
+        let height = ((self.time_of_day - 0.25) * std::f32::consts::TAU).sin().max(0.0);
+        self.world.set_sun(height.sqrt() * (1.0 - 0.8 * self.storms.conditions().cloudiness));
+        let peers: Vec<&Peer> = self.host.iter().flat_map(Host::peers).collect();
+        self.world.power(dt, |pos| {
+            self.player.touches(pos) || self.mobs.touches(pos) || peers.iter().any(|peer| peer.touches(pos))
+        });
+        for clank in self.world.take_clanks() {
+            self.shout(News::Knock(clank, Effect::Wood, 0.4));
+            self.play_at(Effect::Thud, 0.6, 12.0, clank, ears);
+        }
+    }
+
+    /// Puts a block somewhere, and tells whether that worked.
+    fn place(&mut self, pos: IVec3, block: Block) -> bool {
+        let others = self.host.iter().flat_map(Host::peers);
+        let peers: Vec<&Peer> = others.chain(self.guest.iter().flat_map(Guest::peers)).collect();
+        let is_taken = |pos| {
+            self.player.touches(pos)
+                || self.mobs.touches(pos)
+                || peers.iter().any(|peer| peer.touches(pos))
+        };
+        let block = block.turned(self.camera.forward());
+        if !self.world.place_at(pos, block, is_taken) {
+            return false;
+        }
+        self.play(Effect::of(block), 0.45, 0.85);
+        self.report(Action::Place(pos, block), pos, Effect::of(block), 0.45);
+        true
+    }
+
+    /// Changes between survival and creative.
+    fn toggle_mode(&mut self) {
+        if self.guest.is_some() || self.peers().next().is_some() {
+            self.tell("THE MODE CAN'T CHANGE WHILE FRIENDS ARE HERE");
+            return;
+        }
+        if self.is_inventory_open {
+            self.toggle_inventory();
+        }
+        self.survivor.is_on = !self.survivor.is_on;
+        if self.survivor.is_on {
+            self.player.is_flying = false;
+            self.tell("SURVIVAL - F4 GOES BACK TO CREATIVE");
+        } else {
+            self.tell("CREATIVE - F4 GOES BACK TO SURVIVAL");
+        }
+        self.update_title();
+    }
+
+    /// Keeps this player's things for the next visit to someone else's world.
+    fn keep_bag(&self) {
+        if self.guest.is_none() || !self.survivor.is_on || self.menu.is_some() {
+            return;
+        }
+        let Some(file) = visit_file(self.seed) else {
+            return;
+        };
+        let folder = file.parent().map_or(Ok(()), std::fs::create_dir_all);
+        if let Err(error) = folder.and_then(|()| std::fs::write(&file, self.survivor.encode())) {
+            eprintln!("could not keep your things: {error}");
+        }
+    }
+
+    /// Puts whatever the mouse carries back into the pack.
+    fn put_back(&mut self) {
+        if let Some(screen) = self.screen.take() {
+            screen.close(&mut self.survivor.pack);
+        }
     }
 
     /// Writes everyone's name above their head.
@@ -506,6 +964,8 @@ impl App {
 
     /// Saves the world and goes back to the first screen, unless saving goes wrong.
     fn leave(&mut self) {
+        self.put_back();
+        self.keep_bag();
         // The host looks after a world that's someone else's.
         if self.guest.is_none() {
             self.disasters.stop(&mut self.world);
@@ -530,12 +990,18 @@ impl App {
                 (store, Some(save)) => return self.enter(store, save),
                 (_, None) => "THAT WORLD CAN'T BE READ",
             },
-            Choice::Create(file) => {
-                let save = new_save(RandomState::new().hash_one(0) as u32);
+            Choice::Create(file, is_survival) => {
+                let mut save = new_save(new_seed(is_survival));
+                save.survivor.is_on = is_survival;
                 let mut store = Store::create(file);
                 store.save_now(save.clone());
                 if !store.has_failed() {
-                    return self.enter(store, save);
+                    self.enter(store, save);
+                    if is_survival {
+                        let tip = "DIG UP A TREE FOR WOOD - E OPENS YOUR PACK";
+                        self.message = (tip.to_string(), MESSAGE_TIME * 2.0);
+                    }
+                    return;
                 }
                 "THE NEW WORLD CAN'T BE SAVED"
             }
@@ -576,6 +1042,7 @@ impl App {
             changes: self.world.changes(),
             herds: self.mobs.herds(),
             chambers: self.eruptions.chambers(),
+            survivor: self.survivor.clone(),
         }
     }
 
@@ -599,6 +1066,9 @@ impl App {
                 Kind::Sheep => (Effect::Baa, 0.4, 13.0),
                 Kind::Hen => (Effect::Cluck, 0.32, 8.0),
                 Kind::Bee | Kind::Fish => (Effect::Buzz, 0.14, 3.0),
+                Kind::Gloam => (Effect::Gloam, 0.4, 13.0),
+                Kind::Slinger => (Effect::Slinger, 0.45, 12.0),
+                Kind::Crawler => (Effect::Crawler, 0.35, 10.0),
             };
             self.play_at(effect, volume, reach, at, ears);
         }
@@ -613,11 +1083,12 @@ impl App {
         let ground = self.world.footing(feet);
         let landing = self.player.take_landing();
         let has_stepped = self.player.take_step();
+        self.hurt(landing.map_or(0.0, life::fall_damage), "YOU HIT THE GROUND TOO HARD");
         if let Some(ground) = ground {
             if let Some(speed) = landing {
-                self.play(Effect::of(ground), (speed / 25.0).clamp(0.15, 0.7), 0.75);
+                self.play(Effect::step(ground), (speed / 20.0).clamp(0.25, 0.8), 0.8);
             } else if has_stepped {
-                self.play(Effect::of(ground), 0.13, 1.1);
+                self.play(Effect::step(ground), 0.17, 1.0);
             }
         }
 
@@ -644,6 +1115,7 @@ impl App {
         if self.listen_timer <= 0.0 {
             self.listen_timer = LISTEN_INTERVAL;
             self.liquids = self.world.liquids_near(ears.position);
+            self.room = self.feel_room(ears.position);
         }
         let weather = self.storms.conditions();
         let speed = weather.wind.length();
@@ -669,11 +1141,34 @@ impl App {
                 rumble: rumble.max(0.6 * gale),
                 crickets: if chirps { open } else { 0.0 },
                 muffled: if self.world.is_underwater(ears.position) { 1.0 } else { 0.0 },
+                walls: self.room.0,
+                room: self.room.1,
             }
         };
         if let Some(sound) = &mut self.sound {
             sound.set_ambience(ambience);
         }
+    }
+
+    /// How much of what's around a point is walls, and how far away they are.
+    fn feel_room(&self, point: Vec3) -> (f32, f32) {
+        const FURTHEST: f32 = 24.0;
+        // Straight up counts the most, since that's where sound gets out.
+        let sides = (0..8).map(|i| {
+            let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+            (Vec3::new(angle.cos(), if i % 2 == 0 { 0.1 } else { 0.9 }, angle.sin()).normalize(), 1.0)
+        });
+        let (mut walls, mut far, mut total) = (0.0, 0.0, 0.0);
+        for (direction, weight) in sides.chain([(Vec3::Y, 3.0)]) {
+            let distance = self.world.clear_distance(point, direction, FURTHEST);
+            if distance < FURTHEST - 0.1 {
+                walls += weight;
+                far += weight * distance;
+            }
+            total += weight;
+        }
+        let closed = ((walls / total - 0.4) / 0.6).clamp(0.0, 1.0);
+        (closed * closed, far / f32::max(walls, 1.0) / 14.0)
     }
 
     fn is_dark(&self) -> bool {
@@ -740,8 +1235,12 @@ impl App {
     fn toggle_inventory(&mut self) {
         self.is_inventory_open = !self.is_inventory_open;
         if !self.is_inventory_open {
+            self.put_back();
             self.capture_mouse();
             return;
+        }
+        if self.survivor.is_on {
+            self.screen = Some(Screen::open(&self.survivor.pack, self.stations()));
         }
         self.controls.release_all();
         self.release_mouse();
@@ -757,12 +1256,28 @@ impl App {
 
     /// The block in the inventory that the mouse points at.
     fn pointed_block(&self) -> Option<Block> {
-        let renderer = self.renderer.as_ref().filter(|_| self.is_inventory_open)?;
+        let is_shown = self.is_inventory_open && self.screen.is_none();
+        let renderer = self.renderer.as_ref().filter(|_| is_shown)?;
         inventory::block_at(&Hud::new(renderer.size()), self.mouse, self.inventory_row)
     }
 
-    fn click_inventory(&mut self) {
-        self.play(Effect::Click, 0.25, 1.0);
+    fn click_inventory(&mut self, is_right: bool) {
+        if let Some(screen) = &mut self.screen {
+            let Some(renderer) = &self.renderer else {
+                return;
+            };
+            let hud = Hud::new(renderer.size());
+            match screen.click(&mut self.survivor.pack, &hud, self.mouse, is_right) {
+                Outcome::Moved => self.play(Effect::Click, 0.25, 1.0),
+                Outcome::Made(Item::Thing(_)) => self.play(Effect::Craft, 0.35, 1.15),
+                Outcome::Made(_) => self.play(Effect::Craft, 0.4, 0.95),
+                Outcome::Nothing => {}
+            }
+            return;
+        }
+        if is_right {
+            return;
+        }        self.play(Effect::Click, 0.25, 1.0);
         if let Some(block) = self.pointed_block() {
             self.hotbar.put(block);
         } else if let Some(renderer) = &self.renderer {
@@ -782,9 +1297,15 @@ impl App {
             }
             return;
         }
+        if self.is_dead() {
+            if pressed && button == MouseButton::Left && self.pain < 0.35 {
+                self.respawn();
+            }
+            return;
+        }
         if self.is_inventory_open {
-            if pressed && button == MouseButton::Left {
-                self.click_inventory();
+            if pressed && matches!(button, MouseButton::Left | MouseButton::Right) {
+                self.click_inventory(button == MouseButton::Right);
             }
             return;
         }
@@ -808,7 +1329,12 @@ impl App {
 
     /// Handles keys that do something once, instead of for as long as they're held.
     fn key_pressed(&mut self, key: KeyCode) {
+        if self.is_dead() && !matches!(key, KeyCode::KeyM | KeyCode::F3) {
+            return;
+        }
         match key {
+            KeyCode::F4 => self.toggle_mode(),
+            KeyCode::KeyF if self.survivor.is_on => self.tell("NOBODY CAN FLY IN SURVIVAL"),
             KeyCode::KeyF => self.player.is_flying = !self.player.is_flying,
             KeyCode::KeyC => self.is_chiselling = !self.is_chiselling,
             KeyCode::KeyE => self.toggle_inventory(),
@@ -882,6 +1408,13 @@ impl App {
                 {
                     self.hotbar.put(block);
                 }
+                if let (Some(screen), Some(renderer)) = (&self.screen, &self.renderer) {
+                    let hud = Hud::new(renderer.size());
+                    let slot = self.hotbar.selected();
+                    if hotbar::is_slot_key(key) {
+                        screen.send_to_bar(&mut self.survivor.pack, &hud, self.mouse, slot);
+                    }
+                }
                 self.update_title();
             }
         }
@@ -905,6 +1438,8 @@ impl App {
         if let Some(renderer) = &self.renderer {
             let title = if self.menu.is_some() {
                 "Voxel Engine".to_string()
+            } else if self.survivor.is_on {
+                format!("Voxel Engine - Survival - {:?} weather", self.storms.forecast())
             } else {
                 title(self.hotbar.block(), self.storms.forecast())
             };
@@ -939,6 +1474,8 @@ impl App {
             self.next_save = Instant::now() + SAVE_INTERVAL;
             if self.guest.is_none() {
                 self.store.save(self.to_save());
+            } else {
+                self.keep_bag();
             }
         }
 
@@ -954,11 +1491,14 @@ impl App {
         let spot = feet.floor().as_ivec3();
         let ground = self.world.surface(spot.x, spot.z).max(SEA_LEVEL) as f32;
         self.player.push(self.disasters.push(feet, ground), dt);
+        let input = if self.is_dead() { Default::default() } else { self.controls.input() };
+        self.player.gear = self.gear();
         let world = &self.world;
-        self.player
-            .update(&|pos| world.space(pos), &self.camera, self.controls.input(), dt);
+        self.player.update(&|pos| world.space(pos), &self.camera, input, dt);
         self.camera.position = self.player.eye();
-        if let Some(tool) = self.tool
+        if self.survivor.is_on {
+            self.work(dt);
+        } else if let Some(tool) = self.tool
             && Instant::now() >= self.next_edit
         {
             let chisels = tool == Tool::Dig && self.is_chiselling;
@@ -994,23 +1534,14 @@ impl App {
                     }
                 }
                 (Tool::Place, Some(aim)) => {
-                    let others = self.host.iter().flat_map(Host::peers);
-                    let peers: Vec<&Peer> =
-                        others.chain(self.guest.iter().flat_map(Guest::peers)).collect();
-                    let is_taken = |pos| {
-                        self.player.touches(pos)
-                            || self.mobs.touches(pos)
-                            || peers.iter().any(|peer| peer.touches(pos))
-                    };
-                    let block = self.hotbar.block();
-                    if self.world.place_at(aim.beside, block, is_taken) {
-                        self.play(Effect::of(block), 0.45, 0.85);
-                        let action = Action::Place(aim.beside, block);
-                        self.report(action, aim.beside, Effect::of(block), 0.45);
+                    if !self.press(aim.pos) {
+                        let block = self.hotbar.block();
+                        self.place(aim.beside, block);
                     }
                 }
             }
         }
+        self.update_life(dt);
 
         let daylight = self.world.daylight(self.camera.position);
         self.player_daylight += (daylight - self.player_daylight) * (1.0 - (-8.0 * dt).exp());
@@ -1027,11 +1558,15 @@ impl App {
         self.world.set_chill(weather.ground_chill);
         let rainfall = weather.precipitation * (1.0 - weather.snow_share);
         self.world.set_weather(weather.wind, rainfall, weather.wetness);
+        if self.menu.is_none() {
+            self.update_circuits(&camera, dt);
+        }
         for fire in self.world.take_kindled() {
             self.mobs.scare(fire, FIRE_FELT_FROM);
         }
         if let Some(target) = self.storms.take_strike() {
             self.world.strike(target);
+            self.feel_strike(target);
             self.shout(News::Strike(target));
             self.play_at(Effect::Thunder, 1.0, 140.0, target, &camera);
         }
@@ -1039,6 +1574,7 @@ impl App {
         for blast in self.world.take_blasts() {
             self.shout(News::Blast(blast));
             self.mobs.scare(blast, BLAST_HEARD_FROM);
+            self.mobs.blast(blast, BLAST_HURTS, |away| life::blast_damage(away, BLAST_HURTS));
             self.feel_blast(blast, &camera);
         }
 
@@ -1055,6 +1591,9 @@ impl App {
         self.eruptions.burn(&self.world, camera.position, dt);
         for impact in self.eruptions.take_impacts() {
             self.mobs.scare(impact, BOMB_HEARD_FROM);
+            if impact.distance(feet) < HITS_WITHIN {
+                self.hurt_through_armor(LUMP_DAMAGE, "A LUMP OF LAVA LANDED ON YOU");
+            }
             self.play_at(Effect::Explosion, 0.35, 16.0, impact, &camera);
         }
         if let Some(outburst) = self.eruptions.take_outburst() {
@@ -1068,14 +1607,29 @@ impl App {
         if self.guest.is_none() || self.menu.is_some() {
             let others = self.host.iter().flat_map(Host::peers).map(Peer::position);
             let players: Vec<Vec3> = [feet].into_iter().chain(others).collect();
+            self.mobs.set_danger(self.survivor.is_on && self.menu.is_none(), self.is_dark());
             self.mobs.update(&self.world, &players, rests, dt);
+            for (i, damage, from) in self.mobs.take_blows() {
+                match (i.checked_sub(1), &self.host) {
+                    (None, _) => self.take_blow(damage, from),
+                    (Some(i), Some(host)) => host.tell(i, News::Hurt(damage, from)),
+                    _ => {}
+                }
+            }
+            for (from, velocity) in self.mobs.take_throws() {
+                self.shout(News::Throw(from, velocity));
+                self.shots.throw(from, velocity, Kind::Slinger.strength());
+            }
         }
         self.update_party(&camera, dt);
+        self.update_shots(feet, &camera, dt);
         self.update_sounds(&camera, dt);
         let mut animals = self.mobs.mesh(camera.position);
         for peer in self.peers() {
             peer.add_to(&mut animals);
         }
+        self.shots.add_to(&mut animals, &self.world);
+        let is_first_person = self.view == View::Eyes && self.menu.is_none() && !self.is_dead();
         let mut particles = self.eruptions.particles(&camera);
         particles.extend(self.disasters.particles(&self.world, &camera));
         particles.extend(self.storms.particles(&self.world, &camera));
@@ -1084,10 +1638,14 @@ impl App {
         let shake = 0.05 * self.eruptions.shake(camera.position)
             + 0.11 * self.disasters.shake(camera.position);
         camera.position += Vec3::from_array(tremble) * shake;
+        if is_first_person {
+            self.player.add_hand(&mut animals, &camera, self.player_daylight);
+        }
         self.message.1 = (self.message.1 - dt).max(0.0);
         let looking_at = self
             .world
             .inspect(self.camera.position, self.camera.forward());
+        let reading = self.world.reading(self.camera.position, self.camera.forward());
         let is_in_lava = self.world.is_in_lava(camera.position);
         let air = self.describe_air(&camera);
         let [sky, damp] = self.describe_weather(&camera);
@@ -1126,22 +1684,39 @@ impl App {
             let light = Vec4::new(1.0, 0.7, 0.4, self.flash * 0.3);
             hud.rectangle(Vec2::ZERO, renderer.size().as_vec2(), light);
         }
+        if self.pain > 0.02 {
+            hud.rectangle(Vec2::ZERO, hud.size(), Vec4::new(0.5, 0.0, 0.0, self.pain * 0.45));
+        }
+        if let Some((_, progress)) = self.digging.filter(|_| !self.is_inventory_open) {
+            // A small bar under the crosshair.
+            let scale = hud.scale();
+            let size = Vec2::new(24.0, 2.0) * scale;
+            let corner = (hud.size() * 0.5 + Vec2::new(-size.x * 0.5, 9.0 * scale)).round();
+            hud.rectangle(corner - scale, size + scale * 2.0, Vec4::new(0.0, 0.0, 0.0, 0.5));
+            hud.rectangle(corner, Vec2::new(size.x * progress.min(1.0), size.y), Vec4::ONE);
+        }
         if self.menu.is_none() && self.shows_frame_rate && !self.frame_counter.text().is_empty() {
             let scale = hud.scale();
             hud.text(Vec2::splat(5.0 * scale), scale, self.frame_counter.text());
-            for (i, line) in [&sky, &damp, &air].into_iter().enumerate() {
+            let cause = format!("WHY - {}", self.storms.conditions().cause);
+            for (i, line) in [&sky, &damp, &air, &cause].into_iter().enumerate() {
                 hud.text(Vec2::new(5.0, 15.0 + 10.0 * i as f32) * scale, scale, line);
             }
             if let Some((block, temperature)) = looking_at {
-                let text = format!("{} {temperature:.0} C", hotbar::name(block));
-                hud.text(Vec2::new(5.0, 45.0) * scale, scale, &text);
+                let text = match &reading {
+                    Some(reading) => format!("{} - {reading}", hotbar::name(block)),
+                    None => format!("{} {temperature:.0} C", hotbar::name(block)),
+                };
+                hud.text(Vec2::new(5.0, 55.0) * scale, scale, &text);
             }
             if let Some(ping) = party.as_ref().filter(|_| is_guest) {
-                hud.text(Vec2::new(5.0, 55.0) * scale, scale, ping);
+                hud.text(Vec2::new(5.0, 65.0) * scale, scale, ping);
             }
         }
         self.hotbar.update(dt);
-        if self.is_inventory_open {
+        if let Some(screen) = &self.screen {
+            screen.draw(&self.survivor.pack, self.hotbar.selected(), &mut hud, self.mouse);
+        } else if self.is_inventory_open {
             inventory::draw(&mut hud, self.mouse, self.inventory_row);
         }
         let note = if !is_guest && self.store.has_failed() {
@@ -1152,14 +1727,30 @@ impl App {
         if let Some(menu) = &self.menu {
             menu.draw(&mut hud, self.mouse);
         } else {
-            self.hotbar.draw(&mut hud, note);
+            let survivor = Some(&self.survivor).filter(|survivor| survivor.is_on);
+            if self.screen.is_none() {
+                self.hotbar.draw_with(&mut hud, note, survivor);
+            }
             if self.message.1 > 0.0 {
                 let scale = hud.scale();
                 let width = Hud::text_width(scale, &self.message.0);
                 let corner = hud.size() * Vec2::new(0.5, 0.2) - Vec2::X * width / 2.0;
                 hud.text(corner.round(), scale, &self.message.0);
             }
-            if !self.mouse_captured && !self.is_inventory_open {
+            let is_dead = survivor.is_some_and(|survivor| survivor.life.is_over());
+            if is_dead {
+                hud.rectangle(Vec2::ZERO, hud.size(), Vec4::new(0.05, 0.0, 0.0, 0.6));
+                let scale = hud.scale();
+                for (text, size, down) in [
+                    ("YOU DIED", scale * 3.0, 0.36),
+                    (self.cause, scale, 0.46),
+                    ("CLICK TO COME BACK WITH ALL YOUR THINGS", scale, 0.5),
+                ] {
+                    let start = (hud.size().x - Hud::text_width(size, text)) * 0.5;
+                    hud.letters(Vec2::new(start, hud.size().y * down).round(), size, text, Vec4::ONE);
+                }
+            }
+            if !self.mouse_captured && !self.is_inventory_open && !is_dead {
                 let scale = hud.scale();
                 let hint = "CLICK TO PLAY - ESC FOR YOUR WORLDS".to_string();
                 let invitation = if is_guest {
@@ -1240,6 +1831,8 @@ impl ApplicationHandler for App {
                 };
                 if let Some(menu) = &mut self.menu {
                     menu.scroll(notches);
+                } else if let Some(screen) = &mut self.screen {
+                    screen.scroll(notches);
                 } else if self.is_inventory_open && inventory::hidden_rows() > 0 {
                     let row = self.inventory_row as f32 - notches.signum();
                     self.inventory_row = row.clamp(0.0, inventory::hidden_rows() as f32) as usize;
@@ -1311,6 +1904,8 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.put_back();
+        self.keep_bag();
         if self.guest.is_none() {
             self.disasters.stop(&mut self.world);
             self.store.save_now(self.to_save());
@@ -1342,6 +1937,142 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DT: f32 = 1.0 / 60.0;
+
+    /// Someone in survival on a small stone platform high up, looking at a block ahead.
+    fn survivor_in_the_air() -> (App, IVec3) {
+        let mut save = new_save(SEED);
+        save.survivor.is_on = true;
+        let mut app = App::playing(Store::nowhere(), save);
+        let feet = app.player.position() + Vec3::Y * 40.0;
+        let below = feet.floor().as_ivec3() - IVec3::Y;
+        let started = Instant::now();
+        // What's in front may be in the next chunk.
+        while app.world.block(below - IVec3::Z * 3).is_none()
+            || !app.world.place_at(below, Block::Stone, |_| false)
+        {
+            assert!(started.elapsed() < Duration::from_secs(30), "the land never loaded");
+            app.world.update(feet, DT);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.player = Player::new(feet.with_y(below.y as f32 + 1.0));
+        let front = below + IVec3::new(0, 2, -2);
+        app.camera = Camera::looking_at(app.player.eye(), front.as_vec3() + 0.5);
+        (app, front)
+    }
+
+    /// Holds a mouse button until something has happened, and tells how many seconds it took.
+    #[track_caller]
+    fn hold(app: &mut App, tool: Tool, is_done: impl Fn(&App) -> bool) -> f32 {
+        app.tool = Some(tool);
+        for step in 0..60 * 30 {
+            if is_done(app) {
+                app.tool = None;
+                app.work(DT);
+                return step as f32 * DT;
+            }
+            (app.next_edit, app.next_blow) = (Instant::now(), Instant::now());
+            app.work(DT);
+        }
+        let aim = app.world.aim(app.camera.position, app.camera.forward()).map(|aim| (aim.pos, aim.beside));
+        panic!("it never happened: aim {aim:?}, digging {:?}, held {:?}", app.digging, app.gear().held);
+    }
+
+    #[test]
+    fn survivors_mine_build_eat_and_make_things() {
+        use items::{Tier, ToolKind};
+        let (mut app, front) = survivor_in_the_air();
+        // Hands get wood, but nothing out of stone.
+        app.world.place_at(front, Block::Wood, |_| false);
+        let seconds = hold(&mut app, Tool::Dig, |app| app.world.block(front) == Some(Block::Air));
+        assert!((2.0..3.0).contains(&seconds), "it took {seconds} seconds");
+        assert_eq!(app.survivor.pack.item(0), Some(Block::Wood.into()));
+        app.world.place_at(front, Block::Stone, |_| false);
+        let by_hand = hold(&mut app, Tool::Dig, |app| app.world.block(front) == Some(Block::Air));
+        assert_eq!(app.survivor.pack.item(1), None);
+        // What's in hand gets placed, and used up.
+        app.world.place_at(front - IVec3::Z, Block::Stone, |_| false);
+        hold(&mut app, Tool::Place, |app| app.survivor.pack.item(0).is_none());
+        assert_eq!(app.world.block(front), Some(Block::Wood));
+        app.world.dig_at(front);
+
+        app.gain(Item::Tool(ToolKind::Pickaxe, Tier::Stone), 1);
+        app.world.place_at(front, Block::Stone, |_| false);
+        let with_pick = hold(&mut app, Tool::Dig, |app| app.world.block(front) == Some(Block::Air));
+        assert!(with_pick * 3.0 < by_hand);
+        assert_eq!(app.survivor.pack.item(1), Some(Block::Stone.into()));
+        assert_eq!(app.survivor.pack.stack(0).unwrap().wear, 1);
+
+        // Food goes down until there's no need for more.
+        app.survivor.life.food = 50.0;
+        app.gain(Thing::Steak.into(), 5);
+        app.hotbar.press(KeyCode::Digit3);
+        assert_eq!(app.survivor.pack.item(2), Some(Thing::Steak.into()));
+        hold(&mut app, Tool::Place, |app| app.survivor.life.food >= life::FULL);
+        assert_eq!(app.survivor.pack.stack(2).unwrap().count, 3);
+
+        // A workbench can be used from close by, and everything is there again next time.
+        app.world.place_at(front, Block::Workbench, |_| false);
+        assert_eq!(app.stations(), [Block::Workbench]);
+        hold(&mut app, Tool::Place, |app| app.screen.is_some());
+        app.toggle_inventory();
+        assert!(app.screen.is_none());
+        let saved = Save::decode(&app.to_save().encode()).unwrap();
+        assert_eq!(saved.survivor, app.survivor);
+    }
+
+    #[test]
+    fn survivors_fight_die_and_come_back() {
+        use items::{Piece, Plate};
+        let (mut app, front) = survivor_in_the_air();
+        app.menu = None;
+        let feet = app.player.position();
+        app.mobs.add(Kind::Cow, front.as_vec3() + Vec3::new(0.5, -0.4, 0.5), 0.0, true);
+        hold(&mut app, Tool::Dig, |app| app.survivor.pack.item(0).is_some());
+        assert_eq!(app.survivor.pack.item(0), Some(Thing::RawBeef.into()));
+
+        // Arrows reach further.
+        app.survivor = Survivor { is_on: true, ..Survivor::default() };
+        app.gain(Thing::Bow.into(), 1);
+        app.gain(Thing::Arrow.into(), 20);
+        app.mobs.add(Kind::Hen, front.as_vec3() + Vec3::new(0.5, -0.4, -5.0), 0.0, true);
+        app.tool = Some(Tool::Place);
+        let ears = app.camera.clone();
+        for _ in 0..600 {
+            app.next_blow = app.next_blow.min(Instant::now());
+            app.work(DT);
+            app.update_shots(feet, &ears, DT);
+        }
+        assert!(app.survivor.pack.stack(1).is_none_or(|stack| stack.count < 20));
+        let has_meat = (0..12).any(|slot| app.survivor.pack.item(slot) == Some(Thing::RawChicken.into()));
+        assert!(has_meat, "every arrow missed");
+
+        app.tool = None;
+        app.take_blow(20.0, front.as_vec3());
+        let bare = life::FULL - app.survivor.life.health;
+        app.survivor.life = Life::default();
+        for piece in Piece::ALL {
+            app.gain(Item::Armor(piece, Plate::Steel), 1);
+        }
+        for slot in 0..12 {
+            app.survivor.pack.put_on(slot);
+        }
+        app.take_blow(20.0, front.as_vec3());
+        let armored = life::FULL - app.survivor.life.health;
+        println!("a blow does {bare} without armour, and {armored} with it");
+        assert!(bare == 20.0 && armored < 6.0);
+        app.hurt(life::fall_damage(40.0), "YOU HIT THE GROUND TOO HARD");
+        assert!(app.is_dead() && app.cause.contains("GROUND"));
+        let pack = app.survivor.pack.clone();
+        app.respawn();
+        assert!(!app.is_dead() && app.survivor.pack == pack);
+        assert!(app.player.position().distance(app.world.start()) < 2.0);
+        // Nothing hurts in creative.
+        app.toggle_mode();
+        app.hurt(500.0, "");
+        assert!(!app.is_dead() && app.survivor.life.health == life::FULL);
+    }
 
     #[test]
     fn time_passes_equally_fast_at_any_frame_rate() {

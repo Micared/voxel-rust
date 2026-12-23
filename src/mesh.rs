@@ -656,6 +656,19 @@ impl MeshData {
         textures: [Texture; 6],
         daylight: f32,
     ) {
+        self.add_shape(transform, min, max, textures.map(|texture| texture as u16), daylight, 0.0);
+    }
+
+    /// The same with any textures, by their number, and glowing by itself from 0 to 1.
+    pub fn add_shape(
+        &mut self,
+        transform: Mat4,
+        min: Vec3,
+        max: Vec3,
+        textures: [u16; 6],
+        daylight: f32,
+        heat: f32,
+    ) {
         let (center, size) = ((min + max) * 0.5, max - min);
         for (normal, texture) in FACES.into_iter().zip(textures) {
             let (u, v) = face_directions(normal);
@@ -675,11 +688,11 @@ impl MeshData {
                         .transform_vector3(normal.as_vec3())
                         .to_array()
                         .map(pack_signed),
-                    heat: 0,
+                    heat: pack_signed(heat),
                     uv: (uv + 0.5).to_array().map(pack),
                     openness: pack(1.0),
                     daylight: pack(daylight),
-                    texture: texture as u16,
+                    texture,
                     glow: 0,
                     gleam: 0,
                 });
@@ -724,7 +737,7 @@ impl MeshData {
             };
             // Two of the sides are mirrored, which only shows when there's writing on them.
             let is_mirrored = normal == IVec3::X || normal == IVec3::NEG_Z;
-            let uv = if is_mirrored && texture.is(Texture::TntSide) {
+            let uv = if is_mirrored && texture.is_labelled() {
                 uv * Vec2::new(-1.0, 1.0)
             } else {
                 uv

@@ -455,12 +455,14 @@ impl Loader {
             "stone" => Effect::Stone,
             "soil" => Effect::Soil,
             "sand" => Effect::Sand,
+            "gravel" => Effect::Gravel,
+            "snow" => Effect::Snow,
             "wood" => Effect::Wood,
             "leaves" => Effect::Leaves,
             "glass" => Effect::Glass,
             other => {
                 return Err(format!(
-                    "sound should be stone, soil, sand, wood, leaves or glass, not \"{other}\""
+                    "sound should be stone, soil, sand, gravel, snow, wood, leaves or glass, not \"{other}\""
                 ));
             }
         };
@@ -638,17 +640,18 @@ fn read_picture(folder: &Path, file: &str) -> Result<Picture, String> {
     if !file.chars().all(is_plain) || !file.to_ascii_lowercase().ends_with(".png") {
         return Err(format!("\"{file}\" should be the name of a PNG picture in the mod's folder"));
     }
-    decode(&read(&folder.join(file))?).map_err(|problem| format!("{file} {problem}"))
+    decode(&read(&folder.join(file))?, RESOLUTION, RESOLUTION).map_err(|problem| format!("{file} {problem}"))
 }
 
-fn decode(bytes: &[u8]) -> Result<Picture, String> {
+/// Reads a PNG picture, which has to be exactly this big.
+pub fn decode(bytes: &[u8], width: u32, height: u32) -> Result<Picture, String> {
     let broken = |error: png::DecodingError| format!("can't be read: {error}");
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(broken)?;
-    let (width, height) = reader.info().size();
-    if (width, height) != (RESOLUTION, RESOLUTION) {
-        return Err(format!("should be 16 by 16 pixels, and is {width} by {height}"));
+    let (wide, high) = reader.info().size();
+    if (wide, high) != (width, height) {
+        return Err(format!("should be {width} by {height} pixels, and is {wide} by {high}"));
     }
     let mut samples = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut samples).map_err(broken)?;
@@ -766,6 +769,6 @@ mod tests {
         assert!(parse("sound = stone").is_err());
         assert!(parse("[block A").is_err());
         assert!(parse("[block A]\nnonsense").is_err());
-        assert!(decode(b"not a picture").is_err());
+        assert!(decode(b"not a picture", 16, 16).is_err());
     }
 }

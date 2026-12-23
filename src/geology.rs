@@ -67,6 +67,8 @@ struct Crust {
     uplift: f32,
     /// How much melt rises from a plate sinking underneath.
     arc: f32,
+    /// How fast plates move past each other here.
+    strain: f32,
 }
 
 /// The volcanoes and sinkholes around some place.
@@ -288,7 +290,7 @@ impl Geology {
 
     /// The land without volcanoes and sinkholes, and its exact height.
     fn land(&self, p: Vec2) -> (Column, f32) {
-        let Crust { oceanic, uplift, arc } = self.tectonics(p);
+        let Crust { oceanic, uplift, arc, .. } = self.tectonics(p);
         let rising = uplift.max(0.0);
         let mut column = Column {
             oceanic,
@@ -391,6 +393,11 @@ impl Geology {
             .collect()
     }
 
+    /// How hard plates grind past each other here, from 0 in the middle of one up to about 2.
+    pub fn strain(&self, p: Vec2) -> f32 {
+        self.tectonics(p).strain
+    }
+
     /// Height without local detail, which is all the weather cares about.
     pub fn rough_height(&self, p: Vec2) -> f32 {
         let Crust { oceanic, uplift, .. } = self.tectonics(p);
@@ -437,6 +444,7 @@ impl Geology {
         let mut oceanic = 0.0;
         let mut uplift = 0.0;
         let mut arc = 0.0;
+        let mut strain = 0.0;
         for (i, &(share, plate)) in nearby.iter().enumerate() {
             if plate.is_oceanic {
                 oceanic += share;
@@ -446,6 +454,7 @@ impl Geology {
                 let contact = 4.0 * share * other_share;
                 let toward_other = (other.center - plate.center).normalize_or_zero();
                 let closing = (plate.velocity - other.velocity).dot(toward_other);
+                strain += contact * plate.velocity.distance(other.velocity);
                 // The sea floor goes down at an angle, so melt only rises some way inland.
                 let melting = match (plate.is_oceanic, other.is_oceanic) {
                     (false, false) => 0.0,
@@ -480,6 +489,7 @@ impl Geology {
             oceanic,
             uplift: uplift.min(1.25),
             arc,
+            strain,
         }
     }
 

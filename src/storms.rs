@@ -1,6 +1,16 @@
-//! Day to day weather, which follows the local climate. Big masses of warm, cold, damp and dry
-//! air drift over the land. Where the pressure is low the air rises and cools, and if there's
-//! enough vapour in it, that makes clouds and rain. Warm and humid afternoons bring thunder.
+//! Day to day weather, where everything has a cause. Only two things are left to chance, because
+//! they are in reality as well: how the great waves of high and low pressure wander, and where
+//! bubbles of warm air come loose from the ground. The rest follows:
+//!
+//! - Differences in pressure and the turning planet make the wind.
+//! - The wind carries air here from somewhere warmer or colder, and from sea or from dry land.
+//! - Air rises in lows, where cold air wedges under warm air, up slopes, and over sunny ground.
+//!   It sinks in highs and behind mountains, which warms and dries it.
+//! - Rising air cools. If it reaches its dew point there are clouds, and then rain.
+//! - Rain that falls through dry air evaporates and chills it, and that air crashes down as a
+//!   squall, which picks up dust from bare ground.
+//! - Where warm and cold air are close together, the wind changes with height. That sets
+//!   thunderstorms spinning, and those make tornadoes.
 
 use std::collections::HashMap;
 
@@ -10,7 +20,7 @@ use glam::{DVec2, IVec2, Vec2, Vec3, Vec4};
 use crate::{
     air,
     camera::Camera,
-    climate::signed_latitude,
+    climate::{signed_latitude, usual_at},
     cyclones::{self, Cyclone, EYE_WALL, HURRICANE, TURNING},
     geology::{SEA_LEVEL, smoothstep},
     moisture::{self, dew_point, saturation},
@@ -22,12 +32,25 @@ use crate::{
 const FRONT_SIZE: f32 = 1400.0;
 const FRONT_TIME: f32 = 260.0;
 
-/// Size of a mass of warm or cold air, and of a patch of thunder clouds, in blocks.
-const MASS_SIZE: f32 = 850.0;
+/// Size of a patch of thunder clouds, in blocks.
 const CELL_SIZE: f32 = 320.0;
-/// How far such a mass can be from the usual temperature, in degrees.
-const MASS_WARMTH: f32 = 20.0;
-const MOST_WARMTH: f32 = 10.0;
+/// How long ago the air here was somewhere else, in seconds, how much of its warmth or cold it
+/// keeps on the way, and how much of its vapour.
+const JOURNEY: f32 = 190.0;
+const KEEPS_WARMTH: f32 = 0.8;
+const KEEPS_VAPOUR: f32 = 0.55;
+/// Most that it can differ from the usual temperature, in degrees.
+const MOST_WARMTH: f32 = 11.0;
+/// Distance to either side at which masses of air are compared, in blocks.
+const CLASH_SPAN: f32 = 90.0;
+/// Seconds between fresh looks at the land that the wind blows over.
+const PLACE_INTERVAL: f32 = 1.0;
+/// How much warmer air gets where it sinks in a high, and behind mountains, in degrees.
+const SINKING_WARMTH: f32 = 3.0;
+const FOEHN_WARMTH: f32 = 6.0;
+/// How much height it takes to cool air to its dew point, compared to how far it rises, for
+/// each degree in between.
+const DRYNESS: f32 = 0.031;
 /// From this difference on, people would talk about it.
 const POCKET: f32 = 5.0;
 /// Colour of dust in the air.
@@ -45,7 +68,7 @@ const FORGOTTEN_AFTER: f32 = 90.0;
 /// along each side, and a few of them per frame.
 const SCAN_CELL: f32 = 150.0;
 const SCAN_SIDE: i32 = 13;
-const SCANS_PER_FRAME: i32 = 3;
+const SCANS_PER_FRAME: i32 = 1;
 /// Leaves and twigs, and clouds of spray, that a hurricane drives along.
 const MAX_DEBRIS: f32 = 130.0;
 const MAX_SPRAY: f32 = 46.0;
@@ -64,8 +87,26 @@ const BOX_WIDTH: f32 = 38.0;
 const BOX_HEIGHT: f32 = 28.0;
 /// Number of drops in the heaviest rain.
 const MAX_DROPS: f32 = 3600.0;
+/// Rain has this many times more, in a narrower box, because its drops are too small to see from
+/// further away.
+const RAIN_SHARE: f32 = 1.9;
+const RAIN_WIDTH: f32 = 25.0;
 /// Speeds in blocks per second.
-const RAIN_SPEED: f64 = 24.0;
+const HAIL_SPEED: f64 = 24.0;
+/// Small drops fall slowly and big ones faster, just like real ones.
+const DRIZZLE_SPEED: f64 = 5.5;
+const RAIN_SPEED: f64 = 9.5;
+/// Radius of the smallest and the biggest drops, in blocks. Real ones are smaller, but those
+/// would hardly fill a pixel.
+const SMALL_DROP: f32 = 0.013;
+const BIG_DROP: f32 = 0.034;
+/// Seconds of movement that blur into one look at a drop, and how long its splash lasts.
+const BLUR: f32 = 0.009;
+const SPLASH_TIME: f32 = 0.24;
+/// Drops closer than this throw up more beads when they land, in blocks.
+const DETAILED: f32 = 9.0;
+/// Marks water for the shader.
+const WATER: f32 = 2.0;
 const SNOW_SPEED: f64 = 2.4;
 /// How much of the wind's speed drops and flakes take on.
 const CARRIED: f64 = 0.75;
@@ -99,12 +140,13 @@ pub enum Forecast {
     ColdSnap,
     Blizzard,
     Sandstorm,
+    TropicalStorm,
     Hurricane,
 }
 
 impl Forecast {
     /// Their order is also the one they're picked in.
-    pub const ALL: [Forecast; 11] = [
+    pub const ALL: [Forecast; 12] = [
         Forecast::Natural,
         Forecast::Clear,
         Forecast::Rain,
@@ -115,6 +157,7 @@ impl Forecast {
         Forecast::ColdSnap,
         Forecast::Blizzard,
         Forecast::Sandstorm,
+        Forecast::TropicalStorm,
         Forecast::Hurricane,
     ];
 
@@ -136,6 +179,7 @@ impl Forecast {
             Forecast::ColdSnap => "COLD SNAP",
             Forecast::Blizzard => "BLIZZARD",
             Forecast::Sandstorm => "SANDSTORM",
+            Forecast::TropicalStorm => "TROPICAL STORM",
             Forecast::Hurricane => "HURRICANE",
         }
     }
@@ -168,8 +212,11 @@ pub struct Conditions {
     /// Share of the drops that are lumps of ice, and how likely lightning is.
     pub hail: f32,
     pub thunder: f32,
-    /// What to call it.
+    /// How much thunderstorms turn around themselves, which is what tornadoes come from.
+    pub spin: f32,
+    /// What to call it, and where it comes from.
     pub name: &'static str,
+    pub cause: &'static str,
     /// Pressure at sea level, in hectopascals.
     pub pressure: f32,
     /// Towards positive X and Z, in blocks per second.
@@ -213,6 +260,20 @@ impl ParticleVertex {
     };
 }
 
+/// What the land around a spot does to the air above it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Place {
+    /// The temperature on an average day, and how humid the climate is.
+    usual: f32,
+    damp: f32,
+    /// The same humidity where the air comes from.
+    upwind: f32,
+    /// How steeply the land rises towards positive X and Z, in blocks per block.
+    climb: Vec2,
+    /// Which way the land is, seen from the sea. Zero away from the coast.
+    shore: Vec2,
+}
+
 /// Where the weather is heading.
 #[derive(Clone, Copy, Debug, Default)]
 struct Outlook {
@@ -230,6 +291,16 @@ struct Outlook {
     /// Strength of the tropical storm that's right here, and whether this is its eye.
     cyclone: f32,
     is_eye: bool,
+    /// How strong it is at its strongest, which decides what it's called.
+    power: f32,
+    spin: f32,
+    /// Degrees between the temperature and the dew point.
+    gap: f32,
+    /// What makes air rise here the most, what makes it warm or cold, and what makes it windy.
+    lifted_by: &'static str,
+    warmed_by: &'static str,
+    driven_by: &'static str,
+    is_high: bool,
 }
 
 struct Bolt {
@@ -242,8 +313,10 @@ struct Bolt {
 pub struct Storms {
     fronts: Noise,
     random: Noise,
-    /// Masses of warm and cold air, of damp and dry air, and patches of thunder clouds.
+    /// Where bubbles of warm air come loose from the ground.
     masses: Noise,
+    place: Place,
+    place_timer: f32,
     lanes: Noise,
     cyclones: Vec<Cyclone>,
     cyclone_timer: f32,
@@ -281,6 +354,8 @@ impl Storms {
             fronts: Noise::new(seed.wrapping_add(60)),
             random: Noise::new(seed.wrapping_add(61)),
             masses: Noise::new(seed.wrapping_add(62)),
+            place: Place::default(),
+            place_timer: PLACE_INTERVAL,
             lanes: Noise::new(seed.wrapping_add(63)),
             cyclones: Vec::new(),
             cyclone_timer: CYCLONE_INTERVAL,
@@ -372,9 +447,16 @@ impl Storms {
             self.cyclones = cyclones::near(&self.lanes, world, self.clock, viewer);
         }
 
-        let (usual, damp) = world.climate(viewer);
+        self.place_timer += dt;
+        if self.place_timer >= PLACE_INTERVAL {
+            self.place_timer = 0.0;
+            self.place = self.look_around(world, viewer);
+        }
+        (self.place.usual, self.place.damp) = world.climate(viewer);
+        let usual = self.place.usual;
+        let is_natural = self.forecast == Forecast::Natural;
         let outlook = match self.forecast {
-            Forecast::Natural => self.outlook(viewer, usual, damp, time_of_day),
+            Forecast::Natural => self.outlook(viewer, &self.place, time_of_day),
             forecast => self.ordered(forecast, viewer, usual, time_of_day),
         };
         let temperature = usual + outlook.warmth + outlook.swing;
@@ -392,13 +474,17 @@ impl Storms {
         approach(&mut now.precipitation, outlook.falling * ready, 0.1);
         approach(&mut now.snow_share, 1.0 - smoothstep(-0.5, 2.5, temperature), 0.15);
         approach(&mut now.thunder, outlook.thunder, 0.1);
+        approach(&mut now.spin, outlook.spin, 0.05);
 
         let snowfall = now.precipitation * now.snow_share;
         let rainfall = now.precipitation - snowfall;
-        // Snow comes with cold air: always some degrees of frost, and colder than usual.
-        let frost = (-7.0 - usual).min(-6.0);
+        // Weather that was asked for brings its own frost. Otherwise, melting flakes use up the
+        // last bit of warmth, and drops cool the air as they dry up.
+        let frost = if is_natural { -1.0 - usual } else { (-7.0 - usual).min(-6.0) };
         let snowy = smoothstep(0.0, 0.35, snowfall);
-        let with_frost = |warmth: f32| warmth + (frost.min(warmth) - warmth) * snowy - 3.0 * rainfall;
+        let drying = if is_natural { 0.35 * outlook.gap.clamp(0.0, 20.0) } else { 3.0 };
+        let with_frost =
+            |warmth: f32| warmth + (frost.min(warmth) - warmth) * snowy - drying * rainfall;
         approach(&mut now.chill, with_frost(outlook.warmth + outlook.swing), 0.6);
         approach(&mut now.ground_chill, with_frost(outlook.warmth + outlook.swing * 0.3), 0.6);
 
@@ -422,6 +508,8 @@ impl Storms {
         // Strong updraughts carry drops up to where they freeze, and it comes down in bursts.
         let burst = smoothstep(0.0, 0.25, self.masses.fractal(burst_at(self.clock), 2));
         let hail = burst * smoothstep(0.55, 0.9, rainfall) * now.thunder * smoothstep(5.0, 12.0, temperature);
+        // Tropical storms are too warm for it all the way up.
+        let hail = hail * (1.0 - smoothstep(0.0, 0.2, outlook.cyclone));
         approach(&mut now.hail, hail * 0.5, 0.15);
 
         // Damp nights leave dew on the grass, or hoarfrost if it's cold enough.
@@ -444,56 +532,156 @@ impl Storms {
         }
 
         now.name = name_of(now, &outlook, temperature);
+        now.cause = if is_natural { cause_of(now, &outlook) } else { "YOU PICKED THIS WEATHER" };
         self.update_warnings(viewer, dt);
         self.update_lightning(world, viewer, rainfall, dt);
     }
 
-    /// Where the weather goes when it takes its natural course. `usual` is the temperature on
-    /// an average day, and `damp` tells how humid the climate is.
-    fn outlook(&self, spot: Vec3, usual: f32, damp: f32, time_of_day: f32) -> Outlook {
-        let front = self.front(spot);
-        let flat = Vec2::new(spot.x, spot.z);
-        let drift = (self.clock / FRONT_TIME as f64) as f32 * FRONT_SIZE * Vec2::new(1.0, 0.3);
-        let place = (flat - drift) / MASS_SIZE;
-        let warmth = self.masses.fractal(place, 2) * MASS_WARMTH;
-        let warmth = warmth.clamp(-MOST_WARMTH, MOST_WARMTH);
-        // Lows draw in damp air, and it stays humid for a while after rain.
-        let share = moisture::usual_share(damp)
-            + 0.4 * self.masses.fractal(place * 0.8 + 41.3, 2)
-            + 0.25 * front.max(0.0)
-            + 0.12 * self.conditions.wetness;
-        let share = share.clamp(0.06, 1.0);
-        let vapour = saturation(usual + warmth) * share;
+    /// Where the air at a spot was some time ago. It gets there with the wind on the way.
+    fn origin(&self, spot: Vec2) -> Vec2 {
+        let back = |at: Vec2| at - self.natural_wind(Vec3::new(at.x, 0.0, at.y)) * JOURNEY * 0.5;
+        back(back(spot))
+    }
 
-        // The further the air is from its dew point, the higher it has to rise to make clouds.
+    /// How much warmer it was there, in degrees.
+    fn brought(&self, spot: Vec2) -> f32 {
+        (usual_at(self.origin(spot).y) - usual_at(spot.y)).clamp(-16.0, 16.0)
+    }
+
+    fn look_around(&self, world: &World, spot: Vec3) -> Place {
+        let flat = Vec2::new(spot.x, spot.z);
+        let (usual, damp) = world.climate(spot);
+        let origin = self.origin(flat);
+        let (_, upwind) = world.climate(Vec3::new(origin.x, spot.y, origin.y));
+        let sea = SEA_LEVEL as f32;
+        let [east, west, south, north] = [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y]
+            .map(|side| world.rough_height(flat + side * SLOPE_SPAN));
+        let rise = |a: f32, b: f32| (a.max(sea) - b.max(sea)) / (2.0 * SLOPE_SPAN);
+        let land = |height: f32| smoothstep(sea - 3.0, sea + 3.0, height);
+        Place {
+            usual,
+            damp,
+            upwind,
+            climb: Vec2::new(rise(east, west), rise(south, north)),
+            shore: Vec2::new(land(east) - land(west), land(south) - land(north)) * 0.5,
+        }
+    }
+
+    /// Where the weather goes when it takes its natural course.
+    fn outlook(&self, spot: Vec3, place: &Place, time_of_day: f32) -> Outlook {
+        let flat = Vec2::new(spot.x, spot.z);
+        let usual = place.usual;
+        let front = self.front(spot);
+        let wind = self.natural_wind(spot);
+
+        // Warm or cold air that the wind has brought, and how much that changes nearby.
+        let brought = self.brought(flat);
+        let across = |side: Vec2| {
+            self.brought(flat + side * CLASH_SPAN) - self.brought(flat - side * CLASH_SPAN)
+        };
+        let clash = Vec2::new(across(Vec2::X), across(Vec2::Y));
+        // Blowing from the cold side to the warm one, it's a cold front.
+        let is_cold = 0.5 + 0.5 * clash.normalize_or_zero().dot(wind.normalize_or_zero());
+        let meeting = smoothstep(3.0, 11.0, clash.length()) * smoothstep(-0.05, 0.2, front);
+        let cold_front = 0.3 * meeting * is_cold;
+        let warm_front = 0.2 * meeting * (1.0 - is_cold);
+
+        // Up one side of the mountains, and down the other.
+        let slope = wind.dot(place.climb);
+        let uphill = 0.28 * smoothstep(0.1, 1.6, slope);
+        let foehn = smoothstep(0.1, 1.6, -slope);
+        let sinking = smoothstep(0.2, 0.55, -front);
+        let warmth = brought * KEEPS_WARMTH
+            + SINKING_WARMTH * sinking * smoothstep(-3.0, 1.0, brought)
+            + FOEHN_WARMTH * foehn;
+        let warmth = warmth.clamp(-MOST_WARMTH, MOST_WARMTH);
+
+        // Air takes the vapour of where it was along, and picks up more here. Lows gather it
+        // from all around, and it stays humid for a while after rain.
+        let most = saturation(usual + warmth);
+        let from_afar = moisture::usual_share(place.upwind) * saturation(usual + brought);
+        let from_here = moisture::usual_share(place.damp) * most;
+        let mixed = from_here + (from_afar - from_here) * KEEPS_VAPOUR;
+        // Where the air hardly moves, whatever plants and soil give off stays near the ground.
+        let still = 1.0 - smoothstep(1.5, 5.0, wind.length());
+        let moist = 1.0 + 0.5 * front.max(0.0) + 0.22 * still * place.damp.min(1.0);
+        let vapour = mixed * (moist - 0.2 * sinking - 0.3 * foehn)
+            + 0.1 * self.conditions.wetness * most;
+        let vapour = vapour.clamp(0.06 * most, 1.02 * most);
+        let share = vapour / most;
         let dew = dew_point(vapour);
-        let dryness = 0.028 * (usual + warmth - dew - 3.5).max(0.0);
-        // Afternoon sun makes warm and humid air rise all by itself, in patches.
+        let gap = usual + warmth - dew;
+
+        // The sun heats the ground, and land more than the sea, unless it's overcast.
         let sunshine = moisture::daily_swing(time_of_day, 0.0, 0.0) / 7.5;
-        let patch = self.masses.fractal((flat - drift * 0.8) / CELL_SIZE + 90.7, 2);
+        let sunshine = sunshine * (1.0 - 0.5 * smoothstep(0.05, 0.3, front));
+        let breeze = place.shore * sunshine * 4.0 + (place.climb * sunshine * 9.0).clamp_length_max(2.5);
+        let coast = 0.1 * place.shore.length() * sunshine.max(0.0);
+        // Bubbles of warm and humid air rise all by themselves, most easily where hills or a
+        // sea breeze give them a push. A layer of sinking air is a lid on top.
+        let drift = (self.clock / FRONT_TIME as f64) as f32 * FRONT_SIZE * Vec2::new(1.0, 0.3);
+        let bubbles = self.masses.fractal((flat - drift * 0.8) / CELL_SIZE + 90.7, 2)
+            + 1.2 * coast
+            + 0.5 * place.climb.length().min(0.3);
         let rising = smoothstep(13.0, 21.0, dew)
             * smoothstep(0.2, 0.9, sunshine)
-            * smoothstep(0.05, 0.3, patch);
-        let strength = front - dryness + 0.55 * rising;
-        let thunder = rising.max(smoothstep(0.25, 0.5, front) * smoothstep(4.0, 15.0, dew));
+            * smoothstep(0.05, 0.3, bubbles)
+            * (1.0 - sinking);
 
-        let is_dry = 1.0 - smoothstep(0.3, 0.5, damp);
-        let is_thawed = smoothstep(2.0, 10.0, usual + warmth);
+        // The further the air is from its dew point, the higher it has to rise to make clouds.
+        let dryness = DRYNESS * (gap - 3.5).max(0.0);
+        let lift = front + cold_front + warm_front + uphill + coast + 0.55 * rising;
+        let strength = lift - dryness;
         let clouds = smoothstep(-0.12, 0.2, strength);
         let falling = smoothstep(0.1, 0.36, strength);
-        let wind = self.natural_wind(spot);
-        // Where rain dries up before it lands, the cold air that falls instead whips up dust.
-        let squall = 5.0 * falling + 8.0 * is_dry * smoothstep(0.1, 0.35, front);
+        // Lumps of ice and drops have to rub against each other in a strong updraught.
+        let thunder = rising
+            .max(smoothstep(0.06, 0.2, cold_front) * smoothstep(4.0, 14.0, dew))
+            .max(0.8 * smoothstep(0.3, 0.5, front) * smoothstep(9.0, 16.0, dew));
+
+        let evaporating = smoothstep(4.0, 18.0, gap) * smoothstep(0.26, 0.55, lift);
+        let squall = 3.0 * falling + 10.0 * evaporating;
+        let steady = wind + breeze;
+        let is_dry = 1.0 - smoothstep(0.3, 0.5, place.damp);
+        let is_thawed = smoothstep(2.0, 10.0, usual + warmth);
+
+        let lifts = [
+            (front, "LOW PRESSURE DRAWS AIR IN AND UP"),
+            (cold_front * 2.0, "COLD AIR WEDGES UNDER WARM AIR"),
+            (warm_front * 2.0, "WARM AIR SLIDES UP OVER COLD AIR"),
+            (uphill * 1.5, "THE WIND PUSHES AIR UP THE SLOPES"),
+            (0.55 * rising, "THE SUN HEATS DAMP AIR AND IT RISES"),
+            (coast * 2.0, "A SEA BREEZE PUSHES AIR UP"),
+        ];
+        // On calm nights, the cold air stays at the bottom instead of mixing with what's above.
+        let swing = moisture::daily_swing(time_of_day, share, clouds);
+        let swing = if swing < 0.0 { swing * (1.0 + 0.5 * still) } else { swing };
+        let strongest = lifts.into_iter().max_by(|a, b| a.0.total_cmp(&b.0));
         let mut outlook = Outlook {
             clouds,
             falling,
             thunder,
             warmth,
-            swing: moisture::daily_swing(time_of_day, share, clouds),
+            swing,
             vapour,
             pressure: self.natural_pressure(spot),
-            wind: wind.normalize_or(Vec2::X) * (wind.length() + squall).min(air::STRONGEST),
+            wind: steady.normalize_or(Vec2::X) * (steady.length() + squall).min(air::STRONGEST),
             dustiness: is_dry * is_thawed,
+            spin: thunder * smoothstep(4.0, 12.0, clash.length()),
+            gap,
+            lifted_by: strongest.map_or("", |(_, cause)| cause),
+            warmed_by: match () {
+                _ if warmth < 0.0 => "THE WIND BRINGS AIR FROM NEAR THE POLE",
+                _ if FOEHN_WARMTH * foehn > 3.0 => "AIR WARMS UP SINKING DOWN THE MOUNTAINS",
+                _ if brought < 2.5 => "HIGH PRESSURE PRESSES AIR DOWN AND WARMS IT",
+                _ => "THE WIND BRINGS AIR FROM NEAR THE EQUATOR",
+            },
+            driven_by: if evaporating > 0.3 {
+                "RAIN DRIED UP HIGH ABOVE AND COLD AIR CRASHED DOWN"
+            } else {
+                "STRONG WIND BLOWS OVER BARE DRY GROUND"
+            },
+            is_high: front < -0.1,
             ..Default::default()
         };
         for storm in &self.cyclones {
@@ -511,6 +699,7 @@ impl Storms {
         let (clouds, falling, thunder, warmth, share, pressure, least, most) = match forecast {
             Forecast::Natural | Forecast::Clear => (0.0, 0.0, 0.0, 0.0, 0.45, 1031.0, 0.5, 4.0),
             Forecast::Rain => (0.9, 0.5, 0.0, warm_to(9.0), 0.9, 999.0, 5.0, 11.0),
+            // Matches the spin below.
             Forecast::Storm => (1.0, 1.0, 1.0, warm_to(12.0), 0.95, 974.0, 14.0, air::STRONGEST),
             Forecast::Snow => (0.9, 0.75, 0.0, cool_to(-5.0), 0.9, 995.0, 3.0, 8.0),
             Forecast::Fog => (0.1, 0.0, 0.0, 0.0, 1.3, 1022.0, 0.0, 1.5),
@@ -518,7 +707,9 @@ impl Storms {
             Forecast::ColdSnap => (0.1, 0.0, 0.0, cool_to(-14.0).min(-8.0), 0.6, 1041.0, 1.0, 5.0),
             Forecast::Blizzard => (1.0, 1.0, 0.0, cool_to(-14.0), 0.9, 982.0, 15.0, air::STRONGEST),
             Forecast::Sandstorm => (0.15, 0.0, 0.0, warm_to(31.0), 0.12, 1001.0, 16.0, air::STRONGEST),
-            Forecast::Hurricane => (0.6, 0.3, 0.3, warm_to(26.0), 0.95, 1000.0, 5.0, 12.0),
+            Forecast::TropicalStorm | Forecast::Hurricane => {
+                (0.6, 0.3, 0.3, warm_to(26.0), 0.95, 1000.0, 5.0, 12.0)
+            }
         };
         let natural = self.natural_wind(spot);
         let swing = moisture::daily_swing(time_of_day, share, clouds);
@@ -533,27 +724,32 @@ impl Storms {
             pressure,
             wind: natural.normalize_or(Vec2::X) * natural.length().clamp(least, most),
             dustiness: if forecast == Forecast::Sandstorm { 1.0 } else { 0.0 },
+            spin: if forecast == Forecast::Storm { 0.7 } else { 0.0 },
             ..Default::default()
         };
-        if forecast == Forecast::Hurricane {
+        if matches!(forecast, Forecast::TropicalStorm | Forecast::Hurricane) {
             let flat = Vec2::new(spot.x, spot.z);
-            outlook.add(&self.ordered_storm(spot), flat, self.clock, usual);
+            outlook.add(&self.ordered_storm(forecast, spot), flat, self.clock, usual);
         }
         outlook
     }
 
-    /// The hurricane that was asked for. It passes right overhead every few minutes, eye and all.
-    fn ordered_storm(&self, spot: Vec3) -> Cyclone {
+    /// The tropical storm or hurricane that was asked for. It passes right overhead every few
+    /// minutes.
+    fn ordered_storm(&self, forecast: Forecast, spot: Vec3) -> Cyclone {
         let passed = (self.clock / 240.0).fract() as f32 * 2.0 - 1.0;
         let center = Vec2::new(spot.x, spot.z) + Vec2::new(-passed * EYE_WALL * 5.0, 12.0);
-        Cyclone::new(center, 1.0, signed_latitude(spot.z) < 0.0)
+        let strength = if forecast == Forecast::Hurricane { 1.0 } else { 0.5 };
+        Cyclone::new(center, strength, signed_latitude(spot.z) < 0.0)
     }
 
     /// Every tropical storm that can be noticed from somewhere.
     pub fn cyclones_near(&self, viewer: Vec3) -> Vec<Cyclone> {
         match self.forecast {
             Forecast::Natural => self.cyclones.clone(),
-            Forecast::Hurricane => vec![self.ordered_storm(viewer)],
+            Forecast::TropicalStorm | Forecast::Hurricane => {
+                vec![self.ordered_storm(self.forecast, viewer)]
+            }
             _ => Vec::new(),
         }
     }
@@ -579,9 +775,9 @@ impl Storms {
             let at = (middle + (cell - SCAN_SIDE / 2).as_vec2()) * SCAN_CELL;
             let ground = world.surface(at.x as i32, at.y as i32).max(SEA_LEVEL);
             let point = Vec3::new(at.x, ground as f32, at.y);
-            let (usual, damp) = world.climate(point);
-            let outlook = self.outlook(point, usual, damp, time_of_day);
-            if let Some(name) = strong_name(&outlook, usual) {
+            let place = self.look_around(world, point);
+            let outlook = self.outlook(point, &place, time_of_day);
+            if let Some(name) = strong_name(&outlook, place.usual) {
                 self.scan_found.push((name, at));
             }
             self.scan_step += 1;
@@ -612,7 +808,7 @@ impl Storms {
             Some(storm) if storm.center.distance(now.storm_center) < 250.0 => {
                 now.storm_hand = storm.handedness();
                 let change = storm.strength - now.storm_strength;
-                now.storm_strength += change.clamp(-0.25 * dt, 0.25 * dt);
+                now.storm_strength += change.clamp(-0.1 * dt, 0.1 * dt);
                 now.storm_center = now.storm_center.lerp(storm.center, 1.0 - (-2.0 * dt).exp());
             }
             // Fade out before showing another one.
@@ -625,7 +821,10 @@ impl Storms {
         }
         // It's calm and bright inside the eye.
         let d = now.storm_center.distance(spot) / EYE_WALL;
-        now.menace = now.storm_strength * smoothstep(0.5, 1.1, d) * (1.0 - smoothstep(4.0, 10.0, d));
+        let form = cyclones::form(now.storm_strength);
+        let outside_eye = 1.0 - form * (1.0 - smoothstep(0.5, 1.1, d));
+        // Weaker storms are gray and wet rather than terrifying.
+        now.menace = now.storm_strength * (0.3 + 0.7 * form) * outside_eye * (1.0 - smoothstep(4.0, 10.0, d));
     }
 
     /// Pressure at sea level that belongs to the natural weather, without tropical storms.
@@ -693,7 +892,7 @@ impl Storms {
                 self.bolt = None;
             }
         }
-        let charge = 0.1 + 0.9 * self.conditions.thunder;
+        let charge = self.conditions.thunder;
         let chance_per_second = 0.16 * smoothstep(0.6, 0.95, rainfall) * charge;
         if !self.is_led && self.bolt.is_none() && self.roll() < chance_per_second * dt {
             let direction = Vec2::from_angle(self.roll() * std::f32::consts::TAU);
@@ -701,6 +900,7 @@ impl Storms {
             let (x, z) = (spot.x.floor() as i32, spot.y.floor() as i32);
             let top = world.roof(x, z).unwrap_or_else(|| world.surface(x, z) + 1);
             let target = Vec3::new(spot.x, top as f32, spot.y);
+            let target = world.rod_near(target).unwrap_or(target);
             self.strike = Some(target);
             self.bolt = Some(Bolt {
                 age: 0.0,
@@ -744,7 +944,8 @@ impl Storms {
     pub fn particles(&mut self, world: &World, camera: &Camera) -> Vec<ParticleVertex> {
         let mut vertices = Vec::new();
         let menace = self.conditions.menace;
-        let count = (MAX_DROPS * self.conditions.precipitation * (1.0 + 0.7 * menace)) as i32;
+        let more = 1.0 + (RAIN_SHARE - 1.0) * (1.0 - self.conditions.snow_share);
+        let count = (MAX_DROPS * more * self.conditions.precipitation * (1.0 + 0.5 * menace)) as i32;
         for i in 0..count {
             self.add_drop(world, camera, i, &mut vertices);
         }
@@ -868,16 +1069,23 @@ impl Storms {
         let eye = camera.position;
         let is_snow = self.noise(i, 0) < self.conditions.snow_share;
         let is_hail = !is_snow && self.noise(i, 5) < self.conditions.hail * 0.5;
+        let width = if is_snow { BOX_WIDTH } else { RAIN_WIDTH };
         let start = Vec3::new(
-            self.noise(i, 1) * BOX_WIDTH,
+            self.noise(i, 1) * width,
             self.noise(i, 2) * BOX_HEIGHT,
-            self.noise(i, 3) * BOX_WIDTH,
+            self.noise(i, 3) * width,
         );
         // Every drop follows a fixed path that repeats, shifted to stay near the viewer.
-        let speed = if is_snow { SNOW_SPEED } else { RAIN_SPEED };
+        // There are many small drops for every big one.
+        let bulk = self.noise(i, 8).powf(2.4);
+        let speed = match () {
+            _ if is_snow => SNOW_SPEED,
+            _ if is_hail => HAIL_SPEED,
+            _ => DRIZZLE_SPEED + (RAIN_SPEED - DRIZZLE_SPEED) * bulk.sqrt() as f64,
+        };
         let fallen = (self.clock * speed).rem_euclid(BOX_HEIGHT as f64) as f32;
         let y = eye.y + wrap(start.y - fallen - eye.y, BOX_HEIGHT);
-        let carried = (self.drift * CARRIED).rem_euclid(DVec2::splat(BOX_WIDTH as f64));
+        let carried = (self.drift * CARRIED).rem_euclid(DVec2::splat(width as f64));
         let mut sideways = carried.as_vec2();
         if is_snow {
             let time = (self.clock % 1000.0) as f32;
@@ -885,8 +1093,8 @@ impl Storms {
             sideways +=
                 Vec2::new((time * 0.9 + phase).sin(), (time * 0.7 + phase * 1.7).cos()) * 0.6;
         }
-        let x = eye.x + wrap(start.x + sideways.x - eye.x, BOX_WIDTH);
-        let z = eye.z + wrap(start.z + sideways.y - eye.z, BOX_WIDTH);
+        let x = eye.x + wrap(start.x + sideways.x - eye.x, width);
+        let z = eye.z + wrap(start.z + sideways.y - eye.z, width);
         let position = Vec3::new(x, y, z);
 
         let floor = self.floor_at(world, x, z);
@@ -894,8 +1102,8 @@ impl Storms {
 
         // Fade out towards the sides of the box, and right in front of the eyes.
         let distance = Vec2::new(x - eye.x, z - eye.z).length();
-        let fade = (1.0 - smoothstep(BOX_WIDTH * 0.32, BOX_WIDTH * 0.5, distance))
-            * smoothstep(0.4, 1.6 + 3.0 * self.conditions.menace, position.distance(eye));
+        let fade = (1.0 - smoothstep(width * 0.32, width * 0.5, distance))
+            * smoothstep(1.1, 2.6 + self.conditions.menace, position.distance(eye));
         let right = camera.right();
         if depth > 0.0 {
             if is_hail && depth < 8.0 {
@@ -907,14 +1115,21 @@ impl Storms {
                 add_lump(vertices, camera, middle, 0.04, fade);
                 return;
             }
-            // Rain that has just hit something splashes.
-            if !is_snow && depth < 2.6 {
-                let progress = depth / 2.6;
-                let size = 0.03 + 0.09 * progress;
+            // Rain that has just hit something bursts into beads, which hop up and outwards.
+            let age = depth / speed as f32;
+            if !is_snow && !is_hail && age < SPLASH_TIME {
                 let base = Vec3::new(x, floor as f32 + 0.01, z);
-                let (side, up) = (right * size, Vec3::Y * size * 1.2);
-                let alpha = 0.4 * (1.0 - progress) * fade;
-                add_quad(vertices, [base - side, base + side, base + side + up, base - side + up], alpha, 0.0);
+                let beads = if distance < DETAILED { 5 } else { 2 };
+                for bead in 0..beads {
+                    let around = (bead as f32 + self.noise(i, 41 + bead)) * std::f32::consts::TAU / beads as f32;
+                    let push = 0.4 + 0.5 * self.noise(i, 51 + bead);
+                    let lift = (0.7 + 0.5 * self.noise(i, 61 + bead)) * (0.7 + 0.6 * bulk);
+                    let height = (lift - 0.5 * lift / (SPLASH_TIME * 0.5) * age) * age;
+                    let hop = Vec3::new(around.cos() * push * age, height.max(0.0), around.sin() * push * age);
+                    let radius = (0.007 + 0.009 * bulk) * (1.0 - 0.4 * age / SPLASH_TIME);
+                    let alpha = 0.8 * (1.0 - smoothstep(0.7, 1.0, age / SPLASH_TIME)) * fade;
+                    add_water(vertices, camera, base + hop, Vec3::Y, radius, radius, alpha);
+                }
             }
         } else if is_hail {
             add_lump(vertices, camera, position, 0.045, fade);
@@ -934,25 +1149,18 @@ impl Storms {
                 0.0,
             );
         } else {
-            let slant = self.conditions.wind * (CARRIED / RAIN_SPEED) as f32;
-            // In a hurricane it comes in long, thick sheets.
-            let menace = self.conditions.menace;
-            let along = Vec3::new(-slant.x, 1.0, -slant.y) * (0.75 + 0.3 * menace);
-            let side = along.cross(position - eye).normalize_or_zero() * (0.011 + 0.002 * menace);
-            add_quad(
-                vertices,
-                [
-                    position - side,
-                    position + side,
-                    position + side + along,
-                    position - side + along,
-                ],
-                (0.3 + 0.12 * menace) * fade,
-                0.0,
-            );
+            let sideways = self.conditions.wind * CARRIED as f32;
+            let movement = Vec3::new(sideways.x, -speed as f32, sideways.y);
+            let radius = SMALL_DROP + (BIG_DROP - SMALL_DROP) * bulk;
+            // Big drops wobble as they fall. They're wider than they're tall, but moving that
+            // fast smears them out.
+            let time = (self.clock % 1000.0) as f32;
+            let wobble = 1.0 + 0.16 * bulk * (time * 34.0 + i as f32).sin();
+            let half_length = radius / wobble + movement.length() * BLUR * 0.5;
+            let up = -movement.normalize();
+            add_water(vertices, camera, position, up, radius * wobble, half_length, 0.8 * fade);
         }
     }
-
     fn add_bolt(&self, camera: &Camera, vertices: &mut Vec<ParticleVertex>) {
         let Some(bolt) = self.bolt.as_ref().filter(|bolt| bolt.age < BOLT_TIME) else {
             return;
@@ -1003,6 +1211,7 @@ impl Outlook {
         self.wind = self.wind * keep + felt.wind;
         self.pressure -= felt.pressure_drop;
         self.dustiness *= keep;
+        self.spin *= keep;
         self.swing *= keep;
         // It brings the air of the tropics along.
         self.warmth = self.warmth * keep + (22.0 - usual).clamp(0.0, 8.0) * felt.share;
@@ -1011,6 +1220,7 @@ impl Outlook {
         let core = storm.strength * smoothstep(0.35, 0.8, felt.share);
         if core > self.cyclone {
             (self.cyclone, self.is_eye) = (core, felt.is_eye);
+            self.power = storm.strength;
         }
     }
 }
@@ -1049,7 +1259,7 @@ fn name_of(now: &Conditions, outlook: &Outlook, temperature: f32) -> &'static st
     let wind = now.wind.length();
     match () {
         _ if outlook.cyclone > 0.2 && outlook.is_eye => "EYE OF THE STORM",
-        _ if outlook.cyclone > 0.2 => cyclone_name(outlook.cyclone),
+        _ if outlook.cyclone > 0.2 => cyclone_name(outlook.power),
         _ if now.dust > 0.35 => "SANDSTORM",
         _ if now.precipitation > 0.06 => match () {
             _ if now.snow_share > 0.7 && wind > 8.5 && snowfall > 0.4 => "BLIZZARD",
@@ -1073,6 +1283,23 @@ fn name_of(now: &Conditions, outlook: &Outlook, temperature: f32) -> &'static st
         _ => "CLEAR",
     }
 }
+
+/// Why the weather is the way it is, in one line.
+fn cause_of(now: &Conditions, outlook: &Outlook) -> &'static str {
+    match now.name {
+        "EYE OF THE STORM" => "AIR SINKS IN THE MIDDLE AND DRIES OUT",
+        "HURRICANE" | "TROPICAL STORM" => "VAPOUR FROM WARM SEA FEEDS THE STORM",
+        "SANDSTORM" => outlook.driven_by,
+        "FOG" | "MIST" if outlook.warmth > 2.5 => "WARM DAMP AIR DRIFTED OVER COOLER GROUND",
+        "FOG" | "MIST" => "DAMP AIR COOLED DOWN TO ITS DEW POINT",
+        "HEAT WAVE" | "WARM POCKET" | "COLD SNAP" | "COLD POCKET" => outlook.warmed_by,
+        "MUGGY" => "WARM AIR HOLDS A LOT OF VAPOUR",
+        "CLEAR" if outlook.is_high => "HIGH PRESSURE - AIR SINKS AND CLOUDS DRY UP",
+        "CLEAR" => "THE AIR IS TOO DRY OR TOO STILL FOR CLOUDS",
+        _ => outlook.lifted_by,
+    }
+}
+
 /// Shifts a value by whole periods until it's within half a period of zero.
 fn wrap(value: f32, period: f32) -> f32 {
     (value + period * 0.5).rem_euclid(period) - period * 0.5
@@ -1086,6 +1313,31 @@ fn add_quad(vertices: &mut Vec<ParticleVertex>, corners: [Vec3; 4], alpha: f32, 
         color,
         glow,
         offset: Vec2::ZERO,
+    }));
+}
+
+/// Adds a drop of water that's `half_length` long to either side along `up`.
+fn add_water(
+    vertices: &mut Vec<ParticleVertex>,
+    camera: &Camera,
+    position: Vec3,
+    up: Vec3,
+    radius: f32,
+    half_length: f32,
+    alpha: f32,
+) {
+    // The same way round as in particles.wgsl.
+    let side = up.cross(camera.position - position).normalize_or(camera.right()) * radius;
+    let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    vertices.extend([0, 1, 2, 0, 2, 3].map(|i| {
+        let (x, y) = corners[i];
+        ParticleVertex {
+            position: position + side * x + up * half_length * y,
+            alpha,
+            color: up,
+            glow: WATER,
+            offset: Vec2::new(x, y),
+        }
     }));
 }
 
@@ -1186,7 +1438,8 @@ mod tests {
             .map(|i| {
                 storms.clock = i as f64 * 20.0;
                 let time_of_day = (i as f32 * 20.0 / 1200.0).fract();
-                storms.outlook(Vec3::ZERO, place.0, place.1, time_of_day)
+                let place = Place { usual: place.0, damp: place.1, upwind: place.1, ..Default::default() };
+                storms.outlook(Vec3::ZERO, &place, time_of_day)
             })
             .collect()
     }
@@ -1244,11 +1497,51 @@ mod tests {
         assert!(grassland[0] > desert[0] && rainforest[0] > grassland[0]);
         assert!((0.1..0.55).contains(&rainforest[0]));
         assert!(rainforest[1] > 0.01 && rainforest[1] > desert[1]);
+        assert!(grassland[2] > 0.002, "calm nights should bring fog");
         assert!(desert[2] < 0.01 && (0.005..0.3).contains(&rainforest[2]));
         assert!(desert[3] > 0.005 && rainforest[3] == 0.0);
         for climate in all {
             assert!((0.01..0.3).contains(&climate[4]) && (0.01..0.3).contains(&climate[5]));
         }
+    }
+
+    #[test]
+    fn weather_follows_from_its_causes() {
+        let mut storms = Storms::new(crate::SEED);
+        let flat = Place { usual: 14.0, damp: 0.8, upwind: 0.8, ..Default::default() };
+        let (mut spinning, mut from_south, mut from_north) = (0, 0.0, 0.0);
+        let mut causes: HashMap<&str, u32> = HashMap::new();
+        for i in 0..4000 {
+            storms.clock = i as f64 * 31.0;
+            let time_of_day = (i as f32 * 31.0 / 1200.0).fract();
+            let wind = storms.natural_wind(Vec3::ZERO);
+            let day = storms.outlook(Vec3::ZERO, &flat, time_of_day);
+            // South is towards the equator here, and Y is negative for wind towards the north.
+            if wind.y < -3.0 { from_south += day.warmth } else if wind.y > 3.0 { from_north += day.warmth }
+            spinning += (day.spin > 0.5 && day.falling > 0.5) as u32;
+            if day.falling > 0.2 {
+                *causes.entry(day.lifted_by).or_default() += 1;
+            }
+            if wind.length() < 2.0 {
+                continue;
+            }
+            // The same air, pushed up a slope, and coming down behind one.
+            let along = wind.normalize() * 0.3;
+            let up = storms.outlook(Vec3::ZERO, &Place { climb: along, ..flat }, 0.25);
+            let down = storms.outlook(Vec3::ZERO, &Place { climb: -along, ..flat }, 0.25);
+            assert!(up.falling >= down.falling && up.gap <= down.gap + 0.01);
+            // And air that comes from the sea, or from a desert.
+            let wet = storms.outlook(Vec3::ZERO, &Place { upwind: 1.3, ..flat }, 0.25);
+            let dry = storms.outlook(Vec3::ZERO, &Place { upwind: 0.1, ..flat }, 0.25);
+            assert!(wet.clouds >= dry.clouds && wet.vapour > dry.vapour);
+        }
+        println!("{causes:?}, spinning {spinning} times of 4000");
+        assert!(from_south > 0.0 && from_north < 0.0);
+        assert!(causes.len() >= 3 && (1..400).contains(&spinning));
+        // By day the wind comes off the sea, and at night off the land.
+        let coast = Place { shore: Vec2::X, ..flat };
+        let wind = |time| storms.outlook(Vec3::ZERO, &coast, time).wind - storms.outlook(Vec3::ZERO, &flat, time).wind;
+        assert!(wind(0.6).x > 0.0 && wind(0.15).x < 0.0);
     }
 
     #[test]
@@ -1260,7 +1553,7 @@ mod tests {
         let clock = std::time::Instant::now();
         for hour in 0..150 {
             storms.clock = hour as f64 * 97.0;
-            for _ in 0..60 {
+            for _ in 0..180 {
                 storms.scan(&world, viewer, 0.6);
             }
             for &(name, at) in storms.strong_weather() {
@@ -1268,7 +1561,7 @@ mod tests {
                 assert!(at.distance(Vec2::new(viewer.x, viewer.z)) < SCAN_CELL * SCAN_SIDE as f32);
             }
         }
-        println!("{seen:?}, {:?} per frame", clock.elapsed() / 9000);
+        println!("{seen:?}, {:?} per frame", clock.elapsed() / 27000);
         assert!(seen.contains_key("THUNDERSTORM"));
         storms.set_forecast(Forecast::Clear);
         storms.scan(&world, viewer, 0.6);
@@ -1293,6 +1586,27 @@ mod tests {
             storms.update(&world, viewer, 0.5, 0.1);
         }
         assert_eq!(storms.conditions().storm_strength, 0.0);
+    }
+
+    #[test]
+    fn tropical_storms_are_calmer_than_hurricanes() {
+        let world = World::new(crate::SEED);
+        let viewer = world.start();
+        let most = |forecast| {
+            let mut storms = Storms::new(crate::SEED);
+            storms.set_forecast(forecast);
+            let (mut menace, mut wind) = (0.0f32, 0.0f32);
+            for _ in 0..2400 {
+                storms.update(&world, viewer, 0.5, 0.1);
+                let now = storms.conditions();
+                assert!(forecast == Forecast::Hurricane || now.name != "EYE OF THE STORM");
+                (menace, wind) = (menace.max(now.menace), wind.max(now.wind.length()));
+            }
+            (menace, wind)
+        };
+        let (weak, strong) = (most(Forecast::TropicalStorm), most(Forecast::Hurricane));
+        println!("tropical storm {weak:?}, hurricane {strong:?}");
+        assert!(weak.0 < 0.25 && strong.0 > 0.9 && weak.1 < strong.1 * 0.8);
     }
 
     #[test]

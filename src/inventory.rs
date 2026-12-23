@@ -4,12 +4,13 @@ use glam::{Vec2, Vec4};
 
 use crate::{
     chunk::Block,
+    circuits::Part,
     hotbar::{self, SLOT_PITCH, SLOT_SIZE},
     hud::{Hud, LETTER_HEIGHT},
     mods,
 };
 
-const BLOCKS: [Block; 38] = [
+const BLOCKS: [Block; 63] = [
     Block::Grass,
     Block::ForestGrass,
     Block::DryGrass,
@@ -37,6 +38,10 @@ const BLOCKS: [Block; 38] = [
     Block::Obsidian,
     Block::Crystal,
     Block::Wood,
+    Block::Planks,
+    Block::Workbench,
+    Block::Furnace,
+    Block::Lamp,
     Block::Cactus,
     Block::CoalOre,
     Block::IronOre,
@@ -48,12 +53,33 @@ const BLOCKS: [Block; 38] = [
     Block::OakLeaves,
     Block::PineLeaves,
     Block::Tnt,
+    Block::Part(Part::Cable, 0),
+    Block::Part(Part::Switch, 0),
+    Block::Part(Part::Button, 0),
+    Block::Part(Part::PressurePlate, 0),
+    Block::Part(Part::Battery, 0xF0),
+    Block::Part(Part::SolarPanel, 0),
+    Block::Part(Part::WindTurbine, 0),
+    Block::Part(Part::WaterWheel, 0),
+    Block::Part(Part::SteamEngine, 0),
+    Block::Part(Part::LightningRod, 0),
+    Block::Part(Part::ElectricLamp, 0),
+    Block::Part(Part::NotGate, 0),
+    Block::Part(Part::AndGate, 0),
+    Block::Part(Part::OrGate, 0),
+    Block::Part(Part::XorGate, 0),
+    Block::Part(Part::DelayGate, 0),
+    Block::Part(Part::MemoryCell, 0),
+    Block::Part(Part::Relay, 0),
+    Block::Part(Part::LightSensor, 0),
+    Block::Part(Part::RainSensor, 0),
+    Block::Part(Part::Piston, 0),
 ];
 
 /// Sizes in units of a letter's pixels.
 const COLUMNS: usize = 9;
 /// Rows on the screen at once. The rest can be scrolled to.
-const ROWS: usize = 6;
+const ROWS: usize = 7;
 const MARGIN: f32 = 6.0;
 /// Room for the line above the blocks and the one below them.
 const LINE: f32 = LETTER_HEIGHT as f32 + 6.0;

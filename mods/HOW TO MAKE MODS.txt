@@ -24,7 +24,7 @@ Lines that start with # are notes to yourself. These are all the settings:
     side = wall.png
     bottom = floor.png
     color = #c03050            Instead of a picture.
-    sound = stone              Or soil, sand, wood, leaves or glass.
+    sound = stone              Or soil, sand, gravel, snow, wood, leaves or glass.
     light = warm               Shines. Can be warm or violet.
     glints = yes               Sparkles, like gold and diamonds.
     leafy = yes                Sways in the wind and lets light through.

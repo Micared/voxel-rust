@@ -6,7 +6,8 @@ use winit::keyboard::KeyCode;
 use crate::{
     chunk::Block,
     hud::{Hud, LETTER_HEIGHT},
-    mods,
+    life::{self, Survivor},
+    mods, pack,
 };
 
 pub const SLOTS: usize = 12;
@@ -80,6 +81,10 @@ impl Hotbar {
         }
     }
 
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
     pub fn block(&self) -> Block {
         self.slots[self.selected]
     }
@@ -130,7 +135,7 @@ impl Hotbar {
     }
 
     /// Size of a letter's pixels, and the top left corner of the first slot.
-    fn layout(hud: &Hud) -> (f32, Vec2) {
+    pub fn layout(hud: &Hud) -> (f32, Vec2) {
         let window = hud.size();
         let width = SLOT_PITCH * SLOTS as f32;
         // Shrink to fit narrow windows.
@@ -144,30 +149,55 @@ impl Hotbar {
     }
 
     /// `note` is shown above the left end.
+    #[cfg(test)]
     pub fn draw(&self, hud: &mut Hud, note: Option<&str>) {
+        self.draw_with(hud, note, None);
+    }
+
+    /// The same, but in survival it shows what's in the pack instead.
+    pub fn draw_with(&self, hud: &mut Hud, note: Option<&str>, survivor: Option<&Survivor>) {
         let (scale, corner) = Self::layout(hud);
         for (i, (&block, (_, label))) in self.slots.iter().zip(KEYS).enumerate() {
             let corner = corner + Vec2::X * i as f32 * SLOT_PITCH * scale;
             let is_selected = i == self.selected;
-            draw_slot(hud, corner, scale, block, is_selected);
+            match survivor {
+                Some(survivor) => pack::draw_slot(hud, corner, scale, survivor.pack.stack(i), is_selected),
+                None => draw_slot(hud, corner, scale, block, is_selected),
+            }
             let brightness = if is_selected { 1.0 } else { 0.6 };
             let color = Vec4::new(brightness, brightness, brightness, 1.0);
             hud.letters(corner + Vec2::splat(1.5 * scale).floor(), scale, label, color);
         }
 
+        let mut above = (LETTER_HEIGHT as f32 + 6.0) * scale;
+        if let Some(survivor) = survivor {
+            let width = (SLOT_PITCH * SLOTS as f32 - 1.0) * scale;
+            let protection = survivor.pack.protection();
+            survivor.life.draw(hud, corner, width, scale, protection);
+            above += life::BARS * scale;
+        }
         if let Some(note) = note {
-            let above = (LETTER_HEIGHT as f32 + 6.0) * scale;
             hud.text(corner + Vec2::new(2.0 * scale, -above), scale, note);
         }
 
         let opacity = (self.name_seconds / NAME_FADE).min(1.0);
         if opacity > 0.0 {
-            let name = name(self.block());
-            let above = (LETTER_HEIGHT as f32 + 6.0) * scale;
+            let name = match survivor {
+                Some(survivor) => match survivor.pack.item(self.selected) {
+                    Some(item) => item.name(),
+                    None => return,
+                },
+                None => name(self.block()),
+            };
             let start = ((hud.size().x - Hud::text_width(scale, &name)) / 2.0).round();
             hud.faded_text(Vec2::new(start, corner.y - above), scale, &name, opacity);
         }
     }
+}
+
+/// Whether a key picks a slot.
+pub fn is_slot_key(key: KeyCode) -> bool {
+    KEYS.iter().any(|(other, _)| *other == key)
 }
 
 /// Draws a box with a block in it.
@@ -190,7 +220,11 @@ pub fn name(block: Block) -> String {
         return mods::get(number).name.clone();
     }
     let mut name = String::new();
-    for letter in format!("{block:?}").chars() {
+    let words = match block {
+        Block::Part(part, _) => format!("{part:?}"),
+        _ => format!("{block:?}"),
+    };
+    for letter in words.chars() {
         if letter.is_uppercase() && !name.is_empty() {
             name.push(' ');
         }

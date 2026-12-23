@@ -1,5 +1,7 @@
-//! Tornadoes, earthquakes, tsunamis and meteors. They happen by themselves once in a while, and
-//! then they leave whatever someone has built alone. Those that a player asks for don't.
+//! Tornadoes, earthquakes, tsunamis and meteors. Spinning thunderstorms make tornadoes, plates
+//! that grind past each other make earthquakes, and those make tsunamis if they're under the
+//! sea. Only meteors come out of nowhere. When they happen by themselves, they leave whatever
+//! someone has built alone. Those that a player asks for don't.
 //!
 //! Everything that can be seen of them follows from a few numbers, so others who play in the same
 //! world only have to be told those. What happens to the land is up to the host.
@@ -20,6 +22,13 @@ use crate::{
 
 /// Shortest and longest time between disasters that happen by themselves, in seconds.
 const QUIET_TIME: (f32, f32) = (900.0, 2100.0);
+/// How much a thunderstorm has to spin to make a tornado, the chance of that per second, and
+/// the seconds before there can be another one.
+const SPIN_FROM: f32 = 0.45;
+const TORNADO_CHANCE: f32 = 0.012;
+const TORNADO_REST: f32 = 420.0;
+/// Where plates move past each other this much, stress is sure to snap a fault.
+const SURE_STRAIN: f32 = 1.0;
 /// How far away those are, in blocks.
 const WILD_DISTANCE: (f32, f32) = (130.0, 190.0);
 
@@ -259,6 +268,8 @@ pub struct Disasters {
     now: Option<(Sight, Work)>,
     /// Seconds until the next one that happens by itself.
     wait: f32,
+    /// The same until there can be another tornado.
+    tornado_wait: f32,
     /// What the player gets when asking for one.
     chosen: Kind,
     warning: Option<String>,
@@ -271,6 +282,7 @@ impl Disasters {
         let mut disasters = Self {
             now: None,
             wait: 0.0,
+            tornado_wait: 60.0,
             chosen: Kind::Tornado,
             warning: None,
             blasts: Vec::new(),
@@ -400,40 +412,61 @@ impl Disasters {
         self.wait = self.between(QUIET_TIME.0, QUIET_TIME.1);
     }
 
-    /// Starts something that suits the place and the weather, unless it would hit a home.
-    fn begin_wild(&mut self, world: &World, viewer: Vec3, weather: &Conditions) {
+    /// Lets a thunderstorm that spins reach down to the ground.
+    fn begin_tornado(&mut self, world: &World, viewer: Vec3) {
+        let away = self.somewhere(WILD_DISTANCE.0, WILD_DISTANCE.1);
+        let aside = away.perp().normalize_or(Vec2::X);
+        let heading = (aside * 45.0 - away).normalize_or(Vec2::X);
+        self.tornado_wait = TORNADO_REST;
+        self.begin_nearby(world, Kind::Tornado, viewer, away, heading);
+    }
+
+    fn begin_nearby(&mut self, world: &World, kind: Kind, viewer: Vec3, away: Vec2, heading: Vec2) {
+        let spot = Vec2::new(viewer.x, viewer.z);
+        self.begin(world, kind, spot + away, heading, true);
+        self.warning = Some(self.describe(spot));
+    }
+
+    /// Lets a fault slip that's under enough stress, or a meteor come down, unless that would
+    /// hit a home.
+    fn begin_wild(&mut self, world: &World, viewer: Vec3) {
         self.wait = self.between(QUIET_TIME.0, QUIET_TIME.1);
         let spot = Vec2::new(viewer.x, viewer.z);
-        let away = Vec2::from_angle(self.between(0.0, std::f32::consts::TAU))
-            * self.between(WILD_DISTANCE.0, WILD_DISTANCE.1);
-        let start = spot + away;
-        // Tornadoes come out of thunderstorms.
-        let is_stormy = weather.thunder > 0.4 && weather.precipitation > 0.4;
-        let roll = self.roll();
-        let kind = match () {
-            _ if is_stormy => Kind::Tornado,
-            _ if roll < 0.45 => Kind::Earthquake,
-            _ if roll < 0.75 => Kind::Tsunami,
-            _ => Kind::Meteor,
-        };
-        let aside = away.perp().normalize_or(Vec2::X);
-        let (start, heading) = match kind {
-            Kind::Tornado => (start, (aside * 45.0 - away).normalize_or(Vec2::X)),
-            Kind::Earthquake => (start, aside),
-            Kind::Meteor => {
-                let reach = CRATER_RADIUS * 3.0;
-                if world.built_columns().iter().any(|&column| middle(column).distance(start) < reach) {
-                    return;
-                }
-                (start, aside)
+        if self.roll() < 0.25 {
+            let away = self.somewhere(WILD_DISTANCE.0, WILD_DISTANCE.1);
+            let reach = CRATER_RADIUS * 3.0;
+            let hits = |&column: &IVec2| middle(column).distance(spot + away) < reach;
+            if !world.built_columns().iter().any(hits) {
+                self.begin_nearby(world, Kind::Meteor, viewer, away, away.perp().normalize_or(Vec2::X));
             }
-            Kind::Tsunami => match find_sea(world, spot) {
-                Some(sea) => wave_from(sea, spot),
-                None => return,
-            },
-        };
-        self.begin(world, kind, start, heading, true);
-        self.warning = Some(self.describe(spot));
+            return;
+        }
+        if let Some((away, heading, strain)) = self.find_fault(world, spot)
+            && self.roll() < strain / SURE_STRAIN
+        {
+            self.begin_nearby(world, Kind::Earthquake, viewer, away, heading);
+        }
+    }
+
+    /// The spot nearby where plates grind past each other the most, which way their border
+    /// runs there, and how fast they move.
+    fn find_fault(&mut self, world: &World, spot: Vec2) -> Option<(Vec2, Vec2, f32)> {
+        let spots: Vec<Vec2> = (0..24).map(|_| self.somewhere(60.0, WILD_DISTANCE.1)).collect();
+        let strain = |away: Vec2| world.strain(spot + away);
+        let (away, most) = spots
+            .into_iter()
+            .map(|away| (away, strain(away)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))?;
+        // Along the border it stays the same, and across it, it drops.
+        let along = |direction: Vec2| strain(away + direction * 70.0) + strain(away - direction * 70.0);
+        let heading = (0..8)
+            .map(|i| Vec2::from_angle(i as f32 * std::f32::consts::PI / 8.0))
+            .max_by(|a, b| along(*a).total_cmp(&along(*b)))?;
+        Some((away, heading, most))
+    }
+
+    fn somewhere(&mut self, nearest: f32, furthest: f32) -> Vec2 {
+        Vec2::from_angle(self.between(0.0, std::f32::consts::TAU)) * self.between(nearest, furthest)
     }
 
     /// Moves everything on. Only whoever `leads` changes the land.
@@ -450,8 +483,12 @@ impl Disasters {
         self.strip_trees(world, viewer, weather, dt);
         let Some((mut sight, mut work)) = self.now.take() else {
             self.wait -= dt;
-            if self.wait <= 0.0 {
-                self.begin_wild(world, viewer, weather);
+            self.tornado_wait -= dt;
+            let chance = smoothstep(SPIN_FROM, 1.0, weather.spin) * weather.precipitation * TORNADO_CHANCE;
+            if self.tornado_wait <= 0.0 && self.roll() < chance * dt {
+                self.begin_tornado(world, viewer);
+            } else if self.wait <= 0.0 {
+                self.begin_wild(world, viewer);
             }
             return;
         };
@@ -1321,14 +1358,46 @@ mod tests {
     }
 
     #[test]
+    fn faults_run_along_the_borders_of_plates() {
+        let world = World::new(crate::SEED);
+        let mut disasters = Disasters::new(crate::SEED);
+        let mut strains: Vec<f32> = Vec::new();
+        for i in 0..400 {
+            let spot = (Vec2::new((i % 20) as f32, (i / 20) as f32) - 10.0) * 400.0;
+            let Some((away, heading, strain)) = disasters.find_fault(&world, spot) else {
+                continue;
+            };
+            strains.push(strain);
+            if strain > SURE_STRAIN {
+                let near = |direction: Vec2| {
+                    world.strain(spot + away + direction * 70.0) + world.strain(spot + away - direction * 70.0)
+                };
+                assert!(near(heading) >= near(heading.perp()) - 0.001);
+            }
+        }
+        let active = strains.iter().filter(|&&strain| strain > SURE_STRAIN).count();
+        let quiet = strains.iter().filter(|&&strain| strain < 0.1).count();
+        println!("{active} active and {quiet} quiet spots of {}", strains.len());
+        assert!(active > 20 && quiet > 20);
+    }
+
+    #[test]
     fn they_happen_by_themselves_and_can_be_stopped() {
         let mut world = World::new(crate::SEED);
         let viewer = world.start();
         load(&mut world, viewer);
         let mut disasters = Disasters::new(crate::SEED);
-        let stormy = Conditions { thunder: 1.0, precipitation: 1.0, ..Default::default() };
-        disasters.wait = 0.01;
-        disasters.update(&mut world, viewer, &stormy, true, DT);
+        // Thunder alone isn't enough. It also has to spin.
+        let still = Conditions { thunder: 1.0, precipitation: 1.0, ..Default::default() };
+        let spinning = Conditions { spin: 1.0, ..still };
+        disasters.tornado_wait = 0.0;
+        for _ in 0..60 * 600 {
+            disasters.update(&mut world, viewer, &still, true, DT);
+        }
+        assert!(disasters.sight().is_none());
+        while disasters.sight().is_none() {
+            disasters.update(&mut world, viewer, &spinning, true, DT);
+        }
         assert_eq!(disasters.sight().unwrap().kind, Kind::Tornado);
         assert!(disasters.take_warning().unwrap().starts_with("TORNADO"));
         assert!(disasters.unleash(&mut world, viewer, Vec3::X).ends_with("IS OVER"));

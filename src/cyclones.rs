@@ -39,6 +39,12 @@ const BEND: f32 = 1.3;
 const PER_DEGREE: f32 = 6000.0 / 90.0;
 const START_LATITUDE: f32 = 40.0;
 
+/// How well a storm has pulled itself together, from 0 for a ragged and lopsided tropical storm
+/// to 1 for a hurricane with a ring of cloud around an eye. Matches atmosphere.wgsl.
+pub fn form(strength: f32) -> f32 {
+    smoothstep(0.5, 0.68, strength)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Cyclone {
     /// Tells storms apart.
@@ -83,22 +89,32 @@ impl Cyclone {
             return Felt::default();
         }
         let handedness = self.handedness();
+        let form = form(self.strength);
+        let blend = |loose: f32, tight: f32| loose + (tight - loose) * form;
         let outside_eye = smoothstep(0.45, 0.95, d);
         // Bands of rain spiral in towards the ring of cloud around the eye.
         let turned = (clock * TURNING % TAU) as f32;
         let spiral = 2.0 * offset.to_angle() * handedness + 5.0 * d.ln() + turned;
         let bands = (0.5 + 0.5 * spiral.sin()) * (1.0 - smoothstep(3.5, 7.0, d)) * 0.8;
         let wall = (-(d - 1.0) * (d - 1.0) * 1.6).exp();
+        let tight_rain = (0.55 + 0.6 * self.strength).min(1.0) * wall.max(bands) * outside_eye;
+        // Weaker ones have one loose arm, most of their rain on one side, and no eye at all.
+        let turned = (clock * TURNING * 0.5 % TAU) as f32;
+        let arm = 0.5 + 0.5 * (offset.to_angle() * handedness + 1.1 * d.ln() + turned).sin();
+        let side = 0.5 + 0.5 * offset.x / offset.length().max(0.01);
+        let arm = arm * (0.35 + 0.65 * side);
+        let loose_rain =
+            0.85 * (-d * d * 0.3).exp().max(0.15 + 0.85 * arm) * (1.0 - smoothstep(3.5, 7.0, d));
         let speed = if d < 1.0 { d * d } else { d.powf(-0.6) };
         let speed = speed * (1.0 - smoothstep(5.0, 9.0, d));
         let direction = Vec2::from_angle(BEND * handedness).rotate(-offset.normalize_or(Vec2::X));
         Felt {
             share: 1.0 - smoothstep(4.0, 9.0, d),
-            clouds: (1.0 - smoothstep(4.5, 8.5, d)) * (0.15 + 0.85 * outside_eye),
-            rain: (0.55 + 0.6 * self.strength).min(1.0) * wall.max(bands) * outside_eye,
+            clouds: (1.0 - smoothstep(4.5, 8.5, d)) * blend(0.7 + 0.25 * arm, 0.15 + 0.85 * outside_eye),
+            rain: blend(loose_rain, tight_rain),
             wind: direction * speed * FASTEST * self.strength,
             pressure_drop: DEEPEST * self.strength * (1.0 - (-1.0 / d.powf(1.3)).exp()),
-            is_eye: d < 0.6,
+            is_eye: d < 0.6 && form > 0.5,
         }
     }
 }
@@ -148,7 +164,7 @@ pub fn near(random: &Noise, world: &World, clock: f64, viewer: Vec3) -> Vec<Cycl
                 })
                 .sum::<f32>();
             let grown = smoothstep(0.0, 0.2, age) * (1.0 - smoothstep(0.82, 1.0, age));
-            let strength = grown * (0.3 + 0.7 * fuel) * (0.7 + 0.3 * roll(slot, 3));
+            let strength = grown * (0.12 + 0.88 * fuel) * (0.7 + 0.3 * roll(slot, 3));
             if strength > LEAST {
                 storms.push(Cyclone {
                     id: (slot, lane, is_south),
@@ -179,6 +195,17 @@ mod tests {
         let south = Cyclone::new(Vec2::ZERO, 1.0, true);
         assert!(south.felt(Vec2::new(EYE_WALL, 0.0), 0.0).wind.y > 20.0);
         assert_eq!(storm.felt(Vec2::new(900.0, 0.0), 0.0).share, 0.0);
+    }
+
+    #[test]
+    fn tropical_storms_have_no_eye_and_are_lopsided() {
+        let storm = Cyclone::new(Vec2::ZERO, 0.5, false);
+        let middle = storm.felt(Vec2::new(5.0, 0.0), 0.0);
+        assert!(!middle.is_eye && middle.rain > 0.6 && middle.clouds > 0.6);
+        let rain = |x: f32| {
+            (0..100).map(|i| storm.felt(Vec2::new(x, 0.0), i as f64).rain).sum::<f32>() / 100.0
+        };
+        assert!(rain(200.0) > rain(-200.0) * 1.3);
     }
 
     #[test]

@@ -33,7 +33,8 @@ const WARNING: Vec4 = Vec4::new(1.0, 0.45, 0.1, 1.0);
 #[derive(Debug, PartialEq)]
 pub enum Choice {
     Open(PathBuf),
-    Create(PathBuf),
+    /// With whether it's for survival.
+    Create(PathBuf, bool),
     /// Show the folder with the mods.
     Mods,
     /// Play in someone else's world.
@@ -57,6 +58,8 @@ enum Button {
     World(usize),
     New,
     Mods,
+    /// Switches between survival and creative.
+    Mode,
     Create,
     Cancel,
     /// Opens the form for joining someone.
@@ -75,6 +78,8 @@ pub struct Menu {
     scrolled: usize,
     /// The name being typed, while making a new world.
     naming: Option<String>,
+    /// Whether the new world is only for building.
+    is_creative: bool,
     joining: Option<JoinForm>,
     message: Option<String>,
 }
@@ -87,6 +92,7 @@ impl Menu {
             folder,
             scrolled: 0,
             naming: None,
+            is_creative: false,
             joining: None,
         }
     }
@@ -226,9 +232,10 @@ impl Menu {
                 return form.filter(|form| form.is_waiting).map(|_| Choice::GiveUp);
             }
             Button::Cancel => self.naming = None,
+            Button::Mode => self.is_creative = !self.is_creative,
             Button::Create => {
                 match save::new_file(self.folder.as_deref()?, self.naming.as_deref()?) {
-                    Ok(file) => return Some(Choice::Create(file)),
+                    Ok(file) => return Some(Choice::Create(file, !self.is_creative)),
                     Err(problem) => self.message = Some(problem.to_string()),
                 }
             }
@@ -272,6 +279,8 @@ impl Menu {
             return buttons;
         }
         if self.naming.is_some() {
+            let (corner, size) = place(0.0, 3, inner);
+            buttons.push((Button::Mode, corner, size));
             for (button, x) in [(Button::Create, 0.0), (Button::Cancel, half + 2.0)] {
                 let (corner, size) = place(x, ROWS, half);
                 buttons.push((button, corner, size));
@@ -339,6 +348,14 @@ impl Menu {
             hud.letters(line(MARGIN, middle + 8.0), scale, "NO WORLDS YET", GRAY);
         }
 
+        if self.naming.is_some() {
+            let about = if self.is_creative {
+                "ENDLESS BLOCKS - FLYING - NOTHING HURTS"
+            } else {
+                "HEALTH - HUNGER - TOOLS - MONSTERS AT NIGHT"
+            };
+            hud.letters(line(MARGIN, middle + 4.0 * ROW_PITCH + 5.0), scale, about, GRAY);
+        }
         let pointed = self.button_at(hud, mouse);
         let now = SystemTime::now();
         for (button, corner, size) in self.buttons(hud) {
@@ -379,6 +396,8 @@ impl Menu {
                 Button::Back => "BACK",
                 Button::New => "NEW WORLD",
                 Button::Mods => "MODS",
+                Button::Mode if self.is_creative => "MODE: CREATIVE",
+                Button::Mode => "MODE: SURVIVAL",
                 Button::Create => "CREATE",
                 Button::Cancel => "CANCEL",
             };
@@ -495,7 +514,7 @@ mod tests {
             menu.key(KeyCode::KeyA, Some(letter));
         }
         let choice = menu.key(KeyCode::Enter, Some("\r"));
-        let Some(Choice::Create(file)) = choice else {
+        let Some(Choice::Create(file, true)) = choice else {
             panic!("got {choice:?}");
         };
         assert_eq!(file.file_name().unwrap(), "Hi 2.sav");

@@ -187,6 +187,14 @@ impl Terrain {
         self.weather.climate(&self.geology, p)
     }
 
+    pub fn rough_height(&self, p: Vec2) -> f32 {
+        self.geology.rough_height(p)
+    }
+
+    pub fn strain(&self, p: Vec2) -> f32 {
+        self.geology.strain(p)
+    }
+
     pub fn vents(&self, p: Vec2, radius: f32) -> Vec<Vent> {
         self.geology.vents(p, radius)
     }
@@ -212,6 +220,32 @@ impl Terrain {
                 (SEA_LEVEL + 4..SEA_LEVEL + 40).contains(&column.height) && !column.is_barren()
             })
             .unwrap_or(IVec2::ZERO)
+    }
+
+    /// Whether someone with nothing could make a living around the start: plenty of land,
+    /// mild weather, and enough trees.
+    pub fn is_good_start(&self) -> bool {
+        use rayon::prelude::*;
+        const LEAST_WOOD: usize = 60;
+        let start = self.start();
+        let is_land = |i: &i32| {
+            let spot = start + IVec2::new(i % 9 - 4, i / 9 - 4) * 16;
+            self.surface(spot.x, spot.y) > SEA_LEVEL
+        };
+        let temperature = self.climate(start.as_vec2()).temperature(self.surface(start.x, start.y) as f32);
+        if !(4.0..27.0).contains(&temperature) || (0..81).filter(is_land).count() < 55 {
+            return false;
+        }
+        let first = start.div_euclid(IVec2::splat(SIZE)) - 1;
+        let wood = (0..9).into_par_iter().map(|i| {
+            let chunk = self.generate(first + IVec2::new(i % 3, i / 3));
+            let spots = (0..SIZE * SIZE).map(|i| IVec3::new(i % SIZE, 0, i / SIZE));
+            let above = SEA_LEVEL..crate::chunk::HEIGHT;
+            spots.flat_map(|spot| above.clone().map(move |y| spot.with_y(y)))
+                .filter(|&pos| chunk.get(pos) == Block::Wood)
+                .count()
+        });
+        wood.sum::<usize>() >= LEAST_WOOD
     }
 
     fn ground(&self, survey: &Survey, x: i32, z: i32) -> Ground {
@@ -802,6 +836,13 @@ mod tests {
 
     /// Draws a map of the world. Run it with the MAP environment variable set to the
     /// path of the BMP file to write.
+    #[test]
+    fn good_places_to_start_are_easy_to_find() {
+        let clock = std::time::Instant::now();
+        let good = (0..300u32).filter(|i| Terrain::new(i * 7919 + 3, EDITION).is_good_start()).count();
+        println!("{good} of 300 seeds have a good start, {:?} each", clock.elapsed() / 300);
+        assert!(good >= 12);
+    }
     #[test]
     #[ignore = "writes a file"]
     fn draw_map() {

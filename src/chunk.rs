@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use glam::IVec3;
 
 use crate::{
+    circuits::Part,
     mods,
     shape::Remains,
     textures::{Layer, Texture},
@@ -60,12 +61,21 @@ pub enum Block {
     Gravel,
     BandedIron,
     Sulfur,
+    Planks,
+    /// For making tools and armour.
+    Workbench,
+    /// For smelting and cooking.
+    Furnace,
+    /// Keeps the dark away, and whatever lives in it.
+    Lamp,
     /// A spring, or part of a lake or sea. Never runs out.
     Water,
     /// Running water and its amount, from 1 to 64.
     Flow(u8),
     /// A block from a mod, by its number.
     Mod(u8),
+    /// Part of an electric circuit, and its state.
+    Part(Part, u8),
 }
 
 /// Light that a block gives off by itself.
@@ -96,6 +106,7 @@ impl Block {
             Block::Grass | Block::ForestGrass => (3.0, 0.28, Block::Dirt),
             Block::DryGrass => (3.0, 0.55, Block::Dirt),
             Block::Wood => (16.0, 0.3, Block::Air),
+            Block::Planks | Block::Workbench => (12.0, 0.4, Block::Air),
             Block::OakLeaves => (5.0, 0.7, Block::Air),
             // Full of resin.
             Block::PineLeaves => (5.0, 0.85, Block::Air),
@@ -122,6 +133,8 @@ impl Block {
     pub fn shine(self) -> Option<Shine> {
         match self {
             Block::Crystal => Some(Shine::Violet),
+            Block::Lamp => Some(Shine::Warm),
+            Block::Part(part, state) if part.shines(state) => Some(Shine::Warm),
             Block::Mod(number) => mods::get(number).shine,
             _ => None,
         }
@@ -146,6 +159,14 @@ impl Block {
             ..=0 => Block::Air,
             CAPACITY.. => Block::Lava,
             _ => Block::LavaFlow(amount as u8),
+        }
+    }
+
+    /// The block to put down for someone who looks some way, because some have a front.
+    pub fn turned(self, looking: glam::Vec3) -> Self {
+        match self {
+            Block::Part(part, state) => Block::Part(part, part.turned(state, looking)),
+            _ => self,
         }
     }
 
@@ -243,6 +264,7 @@ impl Block {
                     _ => bottom,
                 });
             }
+            Block::Part(part, state) => part.texture(state, normal),
             Block::Grass => faces(Texture::GrassTop, Texture::GrassSide, Texture::Dirt),
             Block::ForestGrass => faces(Texture::ForestTop, Texture::ForestSide, Texture::Dirt),
             Block::DryGrass => faces(Texture::DryTop, Texture::DrySide, Texture::Dirt),
@@ -280,6 +302,10 @@ impl Block {
             Block::Gravel => Texture::Gravel,
             Block::BandedIron => Texture::BandedIron,
             Block::Sulfur => Texture::Sulfur,
+            Block::Planks => Texture::Planks,
+            Block::Workbench => faces(Texture::BenchTop, Texture::BenchSide, Texture::Planks),
+            Block::Furnace => faces(Texture::FurnaceTop, Texture::FurnaceSide, Texture::FurnaceTop),
+            Block::Lamp => Texture::Lamp,
             Block::Water | Block::Flow(_) => Texture::Water,
         };
         Some(texture.into())

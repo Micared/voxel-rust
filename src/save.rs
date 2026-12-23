@@ -16,6 +16,7 @@ use crate::{
     chunk::{Block, HEIGHT, SIZE},
     eruptions::{Chamber, Chambers},
     hotbar::SLOTS,
+    life::Survivor,
     mods,
     mobs::{Animal, Herds, Kind},
     shape::Remains,
@@ -25,9 +26,9 @@ use crate::{
 
 const MAGIC: &[u8; 4] = b"VOXW";
 /// Goes up whenever the format changes. The first one didn't store the edition of the land,
-/// the second one had no animals, the third one had volcanoes that never ran dry, and the
-/// fourth one had no blocks from mods.
-const VERSION: u32 = 5;
+/// the second one had no animals, the third one had volcanoes that never ran dry, the
+/// fourth one had no blocks from mods, and the fifth one had no survival.
+const VERSION: u32 = 6;
 const CHECKSUM_BYTES: usize = 8;
 
 /// Everything that makes up a saved game.
@@ -47,6 +48,7 @@ pub struct Save {
     pub herds: Herds,
     /// The volcanoes that aren't full.
     pub chambers: Chambers,
+    pub survivor: Survivor,
 }
 
 impl Save {
@@ -62,6 +64,7 @@ impl Save {
                 Block::Mod(number) => Some(number),
                 _ => None,
             })
+            .chain(self.survivor.pack.mod_blocks())
             .collect()
     }
 
@@ -123,6 +126,8 @@ impl Save {
             bytes.extend(chamber.fill.to_le_bytes());
             bytes.extend(chamber.level.to_le_bytes());
         }
+
+        self.survivor.put(&mut bytes);
 
         let checksum = checksum(&bytes);
         bytes.extend(checksum.to_le_bytes());
@@ -209,6 +214,8 @@ impl Save {
             }
         }
 
+        let survivor = if version >= 6 { Survivor::read(&mut reader)? } else { Survivor::default() };
+
         let is_sound = reader.0.is_empty() && (selected as usize) < SLOTS && looking != Vec3::ZERO;
         is_sound.then_some(Self {
             edition,
@@ -222,6 +229,7 @@ impl Save {
             changes,
             herds,
             chambers,
+            survivor,
         })
     }
 }
@@ -264,7 +272,7 @@ fn unpack(number: u32) -> Option<IVec3> {
 
 /// Every kind of block and its number in saved worlds. These numbers can never change, so
 /// new blocks go at the end.
-pub const BLOCKS: [Block; 39] = [
+pub const BLOCKS: [Block; 43] = [
     Block::Air,
     Block::Grass,
     Block::ForestGrass,
@@ -304,6 +312,10 @@ pub const BLOCKS: [Block; 39] = [
     Block::Gravel,
     Block::BandedIron,
     Block::Sulfur,
+    Block::Planks,
+    Block::Workbench,
+    Block::Furnace,
+    Block::Lamp,
 ];
 /// Number for running water, which is followed by its amount.
 const FLOW: u8 = 255;
@@ -311,12 +323,15 @@ const FLOW: u8 = 255;
 const LAVA_FLOW: u8 = 254;
 /// And for blocks from mods, followed by their number.
 const MOD: u8 = 253;
+/// Electric parts begin here, each followed by its state.
+const PARTS: u8 = 200;
 
 pub fn encode_block(block: Block) -> [u8; 2] {
     match block {
         Block::Flow(amount) => [FLOW, amount],
         Block::LavaFlow(amount) => [LAVA_FLOW, amount],
         Block::Mod(number) => [MOD, number],
+        Block::Part(part, state) => [PARTS + part as u8, state],
         _ => {
             let number = BLOCKS.iter().position(|&other| other == block);
             [number.expect("every block has a number") as u8, 0]
@@ -377,6 +392,10 @@ impl<'a> Reader<'a> {
             [FLOW, amount @ 1..=64] => Some(Block::Flow(amount)),
             [LAVA_FLOW, amount @ 1..=63] => Some(Block::LavaFlow(amount)),
             [MOD, number] => self.1.get(&number).copied(),
+            [number @ PARTS..MOD, state] => {
+                let part = crate::circuits::Part::ALL.get((number - PARTS) as usize)?;
+                Some(Block::Part(*part, state))
+            }
             [number, _] => BLOCKS.get(number as usize).copied(),
         }
     }
@@ -590,6 +609,16 @@ fn write(file: &Path, bytes: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn survivor() -> Survivor {
+        use crate::items::{Item, Thing, Tier, ToolKind};
+        let mut survivor = Survivor { is_on: true, ..Survivor::default() };
+        survivor.life.health = 41.5;
+        survivor.pack.add(Item::Tool(ToolKind::Axe, Tier::Steel), 1);
+        survivor.pack.add(Thing::Arrow.into(), 120);
+        survivor.pack.wear(0);
+        survivor
+    }
+
     fn example() -> Save {
         let mut changes = Changes::default();
         let edits = changes.edits.entry(IVec2::new(-3, 7)).or_default();
@@ -627,6 +656,7 @@ mod tests {
                 settled: [IVec2::new(-9, 4), IVec2::ZERO].into(),
             },
             chambers: [(IVec2::new(-70, 900), Chamber { fill: 0.4, level: 56 })].into(),
+            survivor: survivor(),
         }
     }
 
@@ -662,25 +692,34 @@ mod tests {
     #[test]
     fn older_worlds_still_open() {
         let full = Save {
+            survivor: Survivor::default(),
             chambers: Chambers::new(),
             ..example()
         };
         let save = Save {
+            survivor: Survivor::default(),
             herds: Herds::default(),
             chambers: Chambers::new(),
             ..example()
         };
         let seal = |bytes: &[u8]| [bytes, &checksum(bytes).to_le_bytes()].concat();
+        // The fifth version ended before everything about survival.
+        let mut survival = Vec::new();
+        Survivor::default().put(&mut survival);
+        let mut bytes = full.encode();
+        bytes.truncate(bytes.len() - CHECKSUM_BYTES - survival.len());
+        bytes[4] = 5;
+        assert_eq!(Save::decode(&seal(&bytes)), Some(full.clone()));
         // The third version ended before the count of volcanoes, and the second one before
         // the two counts of the herds as well.
         let mut bytes = full.encode();
-        bytes.truncate(bytes.len() - CHECKSUM_BYTES - 4);
+        bytes.truncate(bytes.len() - CHECKSUM_BYTES - survival.len() - 4);
         // None of them had the count of blocks from mods.
         assert_eq!(bytes.remove(8), 0);
         bytes[4] = 3;
         assert_eq!(Save::decode(&seal(&bytes)), Some(full));
         let mut bytes = save.encode();
-        bytes.truncate(bytes.len() - CHECKSUM_BYTES - 12);
+        bytes.truncate(bytes.len() - CHECKSUM_BYTES - survival.len() - 12);
         bytes.remove(8);
         bytes[4] = 2;
         assert_eq!(Save::decode(&seal(&bytes)), Some(save.clone()));

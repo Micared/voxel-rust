@@ -1533,7 +1533,7 @@ mod tests {
         // Up in the air over the start, where nothing is in the way.
         let stage = world.start() + Vec3::new(0.0, 30.0, 0.0);
         let mut mobs = Mobs::new(crate::SEED, Herds::default());
-        for (i, kind) in Kind::ALL.into_iter().enumerate() {
+        for (i, kind) in Kind::ANIMALS.into_iter().enumerate() {
             let spot = stage + Vec3::X * [0.0, 1.9, 3.3, 4.4, 5.3][i];
             mobs.add(kind, spot, 0.5, false);
             mobs.add(kind, spot + Vec3::Z * -2.6, 2.3, true);
@@ -1547,7 +1547,7 @@ mod tests {
 
         // Then some that settled by themselves, after a few minutes of wandering about.
         let mut wild = Mobs::new(crate::SEED, Herds::default());
-        let mut wanted = Kind::ALL.to_vec();
+        let mut wanted = Kind::ANIMALS.to_vec();
         for viewer in crate::mobs::inland(&world, 6).into_iter().chain([world.start()]) {
             let mut last_change = Instant::now();
             while last_change.elapsed() < Duration::from_secs(1) {
@@ -1654,6 +1654,11 @@ mod tests {
             ("weather blizzard", Forecast::Blizzard, eye, ahead, 0.4, 60),
             ("weather sandstorm", Forecast::Sandstorm, eye, ahead, 0.45, 60),
             ("weather hail", Forecast::Storm, eye, ahead, 0.45, 60),
+            ("weather rain", Forecast::Rain, eye, ahead, 0.45, 60),
+            ("weather tropical", Forecast::TropicalStorm, eye, ahead, 0.45, 95),
+            ("weather tropical up", Forecast::TropicalStorm, eye, Vec3::new(1.0, 0.7, 0.3), 0.45, 60),
+            ("weather tropical far", Forecast::Clear, high, Vec3::new(1.0, 0.15, -1.0), 0.45, 60),
+            ("weather tropical middle", Forecast::TropicalStorm, eye, Vec3::new(0.5, 1.5, -0.5), 0.45, 120),
             ("weather hurricane", Forecast::Hurricane, eye, ahead, 0.45, 95),
             ("weather hurricane up", Forecast::Hurricane, eye, Vec3::new(1.0, 0.7, 0.3), 0.45, 60),
             ("weather hurricane far", Forecast::Clear, high, Vec3::new(1.0, 0.15, -1.0), 0.45, 60),
@@ -1672,9 +1677,10 @@ mod tests {
                 storms.update(&world, position, time_of_day, 1.0 / 30.0);
             }
             let mut weather = storms.conditions();
-            if name == "weather hurricane far" {
+            if name.ends_with("far") {
                 weather.storm_center = Vec2::new(position.x + 520.0, position.z - 520.0);
-                (weather.storm_strength, weather.storm_hand) = (1.0, 1.0);
+                let strength = if name.contains("tropical") { 0.5 } else { 1.0 };
+                (weather.storm_strength, weather.storm_hand) = (strength, 1.0);
             }
             let mut hud = crate::hud::Hud::new(SIZE);
             let mut reader = crate::reader::Reader::new();
@@ -1788,6 +1794,189 @@ mod tests {
                 let name = format!("{kind:?} {wanted:.0}.bmp");
                 take_picture(&device, &queue, &mut scene, &moment, &folder.join(name));
             }
+        }
+    }
+
+    /// Takes pictures of everything that has to do with survival.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_survival_pictures() {
+        use crate::{
+            chunk::Block,
+            hotbar::Hotbar,
+            hud::Hud,
+            items::{Item, Piece, Plate, Thing, Tier, ToolKind},
+            life::Survivor,
+            mobs::{Herds, Kind, Mobs},
+            pack::Screen,
+            player::{Gear, Player},
+        };
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        let shoot = |scene: &mut Scene, camera: &Camera, name: &str, time_of_day: f32| {
+            let moment = Moment {
+                camera,
+                time: 20.0,
+                time_of_day,
+                underwater: false,
+                weather: Conditions::default(),
+            };
+            take_picture(&device, &queue, scene, &moment, &folder.join(name).with_extension("bmp"));
+        };
+        let start = world.start();
+        let stage = start + Vec3::new(0.0, 30.0, 0.0);
+        let mut mobs = Mobs::new(crate::SEED, Herds::default());
+        for (i, kind) in [Kind::Gloam, Kind::Slinger, Kind::Crawler].into_iter().enumerate() {
+            mobs.add(kind, stage + Vec3::X * (i as f32 * 1.7), 0.35, false);
+        }
+        scene.set_animals(&device, &mobs.mesh(stage));
+        let middle = stage + Vec3::new(1.8, 0.85, 0.0);
+        let front = Camera::looking_at(middle + Vec3::new(0.9, 0.5, -4.2), middle);
+        shoot(&mut scene, &front, "monsters", 0.42);
+        shoot(&mut scene, &front, "monsters night", 0.95);
+
+        // Two people in armour with something in their hands.
+        let mut others = crate::mesh::MeshData::default();
+        for (i, plate) in Plate::ALL.into_iter().enumerate() {
+            let mut friend = Player::new(stage + Vec3::X * i as f32 * 1.05);
+            let held = [
+                Item::Tool(ToolKind::Pickaxe, Tier::Copper),
+                Item::Tool(ToolKind::Axe, Tier::Stone),
+                Thing::Bow.into(),
+                Block::Lamp.into(),
+                Item::Tool(ToolKind::Sword, Tier::Steel),
+            ][i];
+            friend.gear = Gear { held: Some(held), armor: [Some(plate); 4] };
+            friend.add_to(&mut others, &Camera::facing(Vec3::ZERO, 0.5, 0.0), 1.0);
+        }
+        scene.set_animals(&device, &others);
+        let middle = stage + Vec3::new(2.1, 1.0, 0.0);
+        shoot(&mut scene, &Camera::looking_at(middle + Vec3::new(1.0, 0.4, -4.4), middle), "armor", 0.42);
+
+        // The new blocks, seen by someone with a pickaxe in hand.
+        let corner = start + Vec3::new(3.5, 5.0, -3.5);
+        for (i, block) in [Block::Planks, Block::Workbench, Block::Furnace, Block::Lamp].into_iter().enumerate() {
+            world.place(corner + Vec3::new(i as f32, 0.0, i as f32 * 0.4), Vec3::NEG_Y, block, |_| false);
+        }
+        for _ in 0..100 {
+            for update in world.update(start, 0.0) {
+                if let MeshUpdate::Upload(pos, mesh) = update {
+                    scene.upload_chunk(&device, pos, &mesh);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let mut survivor = Survivor { is_on: true, ..Survivor::default() };
+        (survivor.life.health, survivor.life.food, survivor.life.breath) = (64.0, 38.0, 70.0);
+        let pack = &mut survivor.pack;
+        for kind in ToolKind::ALL {
+            pack.add(Item::Tool(kind, Tier::Iron), 1);
+        }
+        for _ in 0..90 {
+            pack.wear(0);
+        }
+        for piece in Piece::ALL {
+            pack.add(Item::Armor(piece, Plate::Copper), 1);
+            pack.put_on(4);
+            pack.add(Item::Armor(piece, Plate::Chitin), 1);
+        }
+        pack.add(Block::Wood.into(), 7);
+        pack.add(Block::Stone.into(), 80);
+        for thing in Thing::ALL {
+            pack.add(thing.into(), if thing == Thing::Bow { 1 } else { 12 });
+        }
+        for tier in Tier::ALL {
+            pack.add(Item::Tool(ToolKind::Sword, tier), 1);
+        }
+        let eye = start + Vec3::new(1.2, 1.7, 2.2);
+        let camera = Camera::looking_at(eye, corner + Vec3::new(1.2, -3.8, 0.4));
+        let mut hotbar = Hotbar::new();
+        for (name, key, time_of_day) in [
+            ("hand pickaxe", winit::keyboard::KeyCode::Digit1, 0.42),
+            ("hand sword night", winit::keyboard::KeyCode::Digit4, 0.95),
+        ] {
+            hotbar.press(key);
+            let mut player = Player::new(start);
+            player.gear.held = survivor.pack.item(hotbar.selected());
+            let mut hand = crate::mesh::MeshData::default();
+            player.add_hand(&mut hand, &camera, 1.0);
+            scene.set_animals(&device, &hand);
+            let mut hud = Hud::new(SIZE);
+            hotbar.draw_with(&mut hud, None, Some(&survivor));
+            scene.set_hud(&device, &hud.vertices);
+            shoot(&mut scene, &camera, name, time_of_day);
+        }
+        let screen = Screen::open(&survivor.pack, vec![Block::Workbench]);
+        let mut hud = Hud::new(SIZE);
+        screen.draw(&survivor.pack, 0, &mut hud, Vec2::new(930.0, 330.0));
+        scene.set_hud(&device, &hud.vertices);
+        shoot(&mut scene, &camera, "pack", 0.42);
+        let mut menu = crate::menu::Menu::example(&["world"]);
+        menu.start_naming();
+        let mut hud = Hud::new(SIZE);
+        menu.draw(&mut hud, Vec2::ZERO);
+        scene.set_hud(&device, &hud.vertices);
+        shoot(&mut scene, &camera, "mode", 0.42);
+    }
+
+    /// Takes pictures of all the electric parts, with some of them at work.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_circuit_pictures() {
+        use crate::{chunk::Block, circuits::Part};
+        use glam::IVec3;
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        let start = world.start();
+        let base = start.floor().as_ivec3() + IVec3::new(0, 25, 0);
+        for i in 0..14 * 9 {
+            world.place_at(base + IVec3::new(i % 14 - 1, -1, i / 14 - 1), Block::Slate, |_| false);
+        }
+        let mut put = |x: i32, y: i32, z: i32, part: Part, looking: Vec3| {
+            let block = Block::Part(part, part.fresh()).turned(looking);
+            assert!(world.place_at(base + IVec3::new(x, y, z), block, |_| false));
+        };
+        // One of each at the back, and a circuit in front.
+        for (i, part) in Part::ALL.into_iter().take(21).enumerate() {
+            put(i as i32 % 11, i as i32 / 11 * 2, 5, part, Vec3::X);
+        }
+        put(0, 0, 1, Part::Battery, Vec3::X);
+        for x in 1..8 {
+            put(x, 0, 1, if x == 3 { Part::Switch } else { Part::Cable }, Vec3::X);
+        }
+        put(5, 0, 2, Part::ElectricLamp, Vec3::X);
+        put(8, 0, 1, Part::Piston, Vec3::Y);
+        put(7, 0, 0, Part::ElectricLamp, Vec3::X);
+        world.place_at(base + IVec3::new(8, 1, 1), Block::Planks, |_| false);
+        world.press_at(base + IVec3::new(3, 0, 1));
+        world.set_sun(1.0);
+        for _ in 0..400 {
+            for update in world.update(start, 0.02) {
+                if let MeshUpdate::Upload(pos, mesh) = update {
+                    scene.upload_chunk(&device, pos, &mesh);
+                }
+            }
+            world.power(0.02, |_| false);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let middle = base.as_vec3() + Vec3::new(5.0, 0.8, 2.5);
+        let camera = Camera::looking_at(middle + Vec3::new(1.0, 5.0, -7.0), middle);
+        let mut hud = crate::hud::Hud::new(SIZE);
+        crate::inventory::draw(&mut hud, Vec2::ZERO, 0);
+        for (name, time_of_day) in [("circuit day", 0.42), ("circuit night", 0.95), ("circuit inventory", 0.42)] {
+            if name.ends_with("inventory") {
+                scene.set_hud(&device, &hud.vertices);
+            }
+            let moment = Moment {
+                camera: &camera,
+                time: 20.0,
+                time_of_day,
+                underwater: false,
+                weather: Conditions::default(),
+            };
+            take_picture(&device, &queue, &mut scene, &moment, &folder.join(name).with_extension("bmp"));
         }
     }
 

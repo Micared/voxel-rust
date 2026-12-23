@@ -23,11 +23,13 @@ use crate::{
     disasters::{self, Disasters},
     eruptions::{Chambers, Eruptions, Sight},
     hotbar::Hotbar,
+    items::{Item, Plate},
+    life::Survivor,
     mesh::MeshData,
     mobs::{Herds, Kind, Mobs, Sighting},
     mods,
     net::{Event, HOST, Link, PeerId, spaced_code},
-    player::Player,
+    player::{Gear, Player},
     save::{self, Reader, Save, put_mod_blocks, put_u32},
     shape::{CELLS, Remains},
     sound::Effect,
@@ -36,7 +38,7 @@ use crate::{
 };
 
 /// Has to go up whenever the messages change, or the land that comes from a seed.
-const VERSION: u32 = 3;
+const VERSION: u32 = 7;
 /// Players in one world, including the host.
 const MOST_PLAYERS: usize = 8;
 /// Longest name of a player, in letters.
@@ -62,9 +64,11 @@ const FINENESS: f32 = 128.0;
 /// Seconds between fresh looks at how much daylight reaches someone.
 const LIGHT_INTERVAL: f32 = 0.4;
 const EYE_HEIGHT: f32 = 1.62;
+/// Most damage that a guest can say it did in one go.
+const STRONGEST_BLOW: u8 = 60;
 
 /// Sounds of blocks, by the number they're sent with.
-const KNOCKS: [Effect; 8] = [
+const KNOCKS: [Effect; 18] = [
     Effect::Stone,
     Effect::Soil,
     Effect::Sand,
@@ -73,6 +77,16 @@ const KNOCKS: [Effect; 8] = [
     Effect::Glass,
     Effect::Splash,
     Effect::Hiss,
+    Effect::Gravel,
+    Effect::Snow,
+    Effect::StoneStep,
+    Effect::SoilStep,
+    Effect::SandStep,
+    Effect::GravelStep,
+    Effect::SnowStep,
+    Effect::WoodStep,
+    Effect::LeavesStep,
+    Effect::GlassStep,
 ];
 
 /// The parts of the game that playing together has to do with.
@@ -96,6 +110,12 @@ pub enum News {
     /// The sound of a block, and how loud it is.
     Knock(Vec3, Effect, f32),
     Tell(String),
+    /// A blow from a monster, with where it stood.
+    Hurt(f32, Vec3),
+    /// Something that this player gets for a kill.
+    Loot(Item, u16),
+    /// A stone that a monster threw, with its speed.
+    Throw(Vec3, Vec3),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,6 +125,7 @@ pub struct Pose {
     pitch: f32,
     on_ground: bool,
     swings: u8,
+    gear: Gear,
 }
 
 impl Pose {
@@ -115,6 +136,11 @@ impl Pose {
             pitch: camera.pitch(),
             on_ground: player.is_on_ground(),
             swings: player.swings(),
+            gear: Gear {
+                // Others may not know blocks from mods by the same number.
+                held: player.gear.held.filter(|item| !matches!(item, Item::Block(Block::Mod(_)))),
+                ..player.gear
+            },
         }
     }
 
@@ -133,17 +159,21 @@ pub enum Action {
     Ignite(IVec3),
     /// Prodded an animal.
     Prod(u32),
+    /// Hit an animal or monster, with the damage.
+    Hit(u32, u8),
     /// Woke up a volcano.
     Wake,
+    /// Flipped a switch or pressed a button.
+    Press(IVec3),
 }
 
 impl Action {
     /// The block it's about.
     fn target(&self) -> Option<IVec3> {
         match *self {
-            Action::Dig(pos) | Action::Place(pos, _) | Action::Ignite(pos) => Some(pos),
+            Action::Dig(pos) | Action::Place(pos, _) | Action::Ignite(pos) | Action::Press(pos) => Some(pos),
             Action::Chisel(cell) => Some(cell.div_euclid(IVec3::splat(CELLS))),
-            Action::Prod(_) | Action::Wake => None,
+            Action::Prod(_) | Action::Hit(..) | Action::Wake => None,
         }
     }
 
@@ -224,7 +254,11 @@ fn put_text(bytes: &mut Vec<u8>, text: &str) {
 
 fn put_pose(bytes: &mut Vec<u8>, pose: &Pose) {
     put_f32s(bytes, pose.position.to_array().into_iter().chain([pose.yaw, pose.pitch]));
-    bytes.extend([pose.on_ground as u8, pose.swings]);
+    bytes.extend([pose.on_ground as u8, pose.swings, pose.gear.held.is_some() as u8]);
+    if let Some(held) = pose.gear.held {
+        bytes.extend(held.encode());
+    }
+    bytes.extend(pose.gear.armor.map(|plate| plate.map_or(0, |plate| plate as u8 + 1)));
 }
 
 fn put_blocks(bytes: &mut Vec<u8>, blocks: impl Iterator<Item = Block>) {
@@ -258,13 +292,19 @@ fn point_from(reader: &mut Reader) -> Option<Vec3> {
 fn pose_from(reader: &mut Reader) -> Option<Pose> {
     let position = point_from(reader)?;
     let (yaw, pitch) = (reader.f32()?, reader.f32()?);
-    let [on_ground, swings] = reader.take()?;
+    let [on_ground, swings, holds] = reader.take()?;
+    let held = if holds == 0 { None } else { Some(Item::decode(reader)?) };
+    let armor = reader.take::<4>()?.map(|number| {
+        let number = usize::from(number).checked_sub(1)?;
+        Plate::ALL.get(number).copied()
+    });
     Some(Pose {
         position,
         yaw: yaw % std::f32::consts::TAU,
         pitch,
         on_ground: on_ground != 0,
         swings,
+        gear: Gear { held, armor },
     })
 }
 
@@ -325,6 +365,15 @@ impl GuestMessage {
                         put_u32(&mut bytes, id);
                     }
                     Action::Wake => bytes.push(5),
+                    Action::Press(pos) => {
+                        bytes.push(7);
+                        put_pos(&mut bytes, pos);
+                    }
+                    Action::Hit(id, damage) => {
+                        bytes.push(6);
+                        put_u32(&mut bytes, id);
+                        bytes.push(damage);
+                    }
                 }
             }
         }
@@ -364,6 +413,12 @@ impl GuestMessage {
                     [3] => Action::Ignite(pos_from(&mut reader)?),
                     [4] => Action::Prod(reader.u32()?),
                     [5] => Action::Wake,
+                    [7] => Action::Press(pos_from(&mut reader)?),
+                    [6] => {
+                        let id = reader.u32()?;
+                        let [damage] = reader.take()?;
+                        Action::Hit(id, damage.min(STRONGEST_BLOW))
+                    }
                     _ => return None,
                 };
                 GuestMessage::Act(number, action)
@@ -438,6 +493,22 @@ impl HostMessage {
                         put_text(&mut bytes, text);
                         return bytes;
                     }
+                    News::Hurt(damage, from) => {
+                        bytes.push(5);
+                        put_f32s(&mut bytes, [*damage].into_iter().chain(from.to_array()));
+                        return bytes;
+                    }
+                    News::Loot(item, count) => {
+                        bytes.push(6);
+                        bytes.extend(item.encode());
+                        bytes.extend(count.to_le_bytes());
+                        return bytes;
+                    }
+                    News::Throw(from, velocity) => {
+                        bytes.push(7);
+                        put_f32s(&mut bytes, from.to_array().into_iter().chain(velocity.to_array()));
+                        return bytes;
+                    }
                 };
                 bytes.push(kind);
                 put_f32s(&mut bytes, point.to_array());
@@ -504,6 +575,12 @@ impl HostMessage {
                     News::Knock(point, *KNOCKS.get(number as usize)?, volume)
                 }
                 [4] => News::Tell(reader.text()?.to_string()),
+                [5] => News::Hurt(reader.f32()?.clamp(0.0, 200.0), point_from(&mut reader)?),
+                [6] => News::Loot(Item::decode(&mut reader)?, u16::from_le_bytes(reader.take()?).min(99)),
+                [7] => {
+                    let (from, velocity) = (point_from(&mut reader)?, point_from(&mut reader)?);
+                    News::Throw(from, velocity.clamp_length_max(60.0))
+                }
                 _ => return None,
             }),
             _ => return None,
@@ -656,6 +733,7 @@ impl Peer {
             self.player.swing_arm();
         }
         self.glide.aim(pose.position);
+        self.player.gear = pose.gear;
         self.pose = pose;
     }
 
@@ -674,7 +752,7 @@ impl Peer {
             self.daylight = world.daylight(self.player.eye());
         }
         let ground = world.footing(position).filter(|_| self.player.take_step())?;
-        Some(News::Knock(position, Effect::of(ground), 0.13))
+        Some(News::Knock(position, Effect::step(ground), 0.17))
     }
 
     pub fn position(&self) -> Vec3 {
@@ -769,6 +847,8 @@ struct Seat {
 }
 
 pub struct Host {
+    /// Whether guests have to survive as well.
+    pub is_survival: bool,
     link: Link,
     name: String,
     seed: u32,
@@ -788,6 +868,7 @@ pub struct Host {
 impl Host {
     pub fn new(link: Link, name: String, seed: u32, edition: u32) -> Self {
         Self {
+            is_survival: false,
             link,
             name,
             seed,
@@ -845,6 +926,13 @@ impl Host {
     /// Tells everyone that something happened.
     pub fn shout(&self, news: News) {
         self.send_others(HOST, &HostMessage::News(news));
+    }
+
+    /// Tells one guest something, by their place among the others.
+    pub fn tell(&self, i: usize, news: News) {
+        if let Some(peer) = self.peers().nth(i) {
+            self.send(peer.id, &HostMessage::News(news));
+        }
     }
 
     /// Call once per frame. Gives what the host should see and hear of it.
@@ -985,6 +1073,7 @@ impl Host {
             changes: stage.world.changes(),
             herds: Herds::default(),
             chambers: Chambers::new(),
+            survivor: Survivor { is_on: self.is_survival, ..Survivor::default() },
         };
         self.send(
             id,
@@ -1058,7 +1147,15 @@ impl Host {
             Action::Ignite(pos) => {
                 stage.world.ignite_at(pos);
             }
+            Action::Press(pos) => {
+                stage.world.press_at(pos);
+            }
             Action::Prod(animal) => stage.mobs.startle(animal, eye),
+            Action::Hit(animal, damage) => {
+                for (item, count) in stage.mobs.hurt(animal, damage as f32, eye).unwrap_or_default() {
+                    self.send(id, &HostMessage::News(News::Loot(item, count)));
+                }
+            }
             Action::Wake => {
                 let was_quiet = stage.eruptions.sight().is_none();
                 let text = stage.eruptions.wake(stage.world, feet);
@@ -1415,6 +1512,7 @@ mod tests {
                 changes: Default::default(),
                 herds: Herds::default(),
                 chambers: Chambers::new(),
+                survivor: Survivor::default(),
             };
             let mut here = Side::new(save, Role::Host);
             // Something from before the guest came.
@@ -1459,6 +1557,7 @@ mod tests {
             here.storms.update(&here.world, feet[0], here.time_of_day, DT);
             here.mobs.update(&here.world, &feet, false, DT);
             here.world.update(feet[0], DT);
+            here.world.power(DT, |_| false);
             self.host.update(&mut here.stage(), DT);
             there.world.update(feet[1], DT);
             self.news.extend(self.guest.update(&mut there.stage(), DT).unwrap());
@@ -1553,6 +1652,21 @@ mod tests {
         assert_eq!(game.there.world.block(inside), Some(Block::Air));
         assert_eq!(game.there.world.block(far), game.here.world.block(far));
 
+        // A guest can build something electric at the host's, and switch it on.
+        use crate::circuits::Part;
+        let bench = on_top(&game, 3, -3) + IVec3::Y * 9;
+        for (i, part) in [Part::Battery, Part::Switch, Part::ElectricLamp].into_iter().enumerate() {
+            let (pos, block) = (bench + IVec3::X * i as i32, Block::Part(part, part.fresh()));
+            game.there.world.place_at(pos, block, |_| false);
+            game.guest.act(Action::Place(pos, block));
+        }
+        let lamp = bench + IVec3::X * 2;
+        game.until(|game| game.guest.pending.is_empty() && game.agrees());
+        assert!(game.there.world.block(lamp).unwrap().shine().is_none());
+        assert!(game.there.world.press_at(bench + IVec3::X));
+        game.guest.act(Action::Press(bench + IVec3::X));
+        game.until(|game| game.there.world.block(lamp).unwrap().shine().is_some());
+
         // Water, fire and explosions happen at the host's, and reach the guest.
         let spring = on_top(&game, -6, 0) + IVec3::Y;
         let wood = on_top(&game, 0, 8) + IVec3::Y * 9;
@@ -1643,6 +1757,10 @@ mod tests {
             pitch: -0.5,
             on_ground: true,
             swings: 200,
+            gear: Gear {
+                held: Some(Block::Granite.into()),
+                armor: [None, Some(Plate::Steel), Some(Plate::Leather), None],
+            },
         };
         let pos = IVec3::new(-5, 60, 77);
         for action in [
@@ -1651,6 +1769,8 @@ mod tests {
             Action::Place(pos, Block::Tnt),
             Action::Ignite(pos),
             Action::Prod(u32::MAX),
+            Action::Hit(12, 32),
+            Action::Press(pos),
             Action::Wake,
         ] {
             let message = GuestMessage::Act(7, action);
@@ -1678,6 +1798,9 @@ mod tests {
             HostMessage::Embers(vec![(pos, 0x83)]),
             HostMessage::News(News::Knock(Vec3::ONE, Effect::Wood, 0.5)),
             HostMessage::News(News::Tell("HI".to_string())),
+            HostMessage::News(News::Hurt(14.0, Vec3::ONE)),
+            HostMessage::News(News::Loot(Block::Clay.into(), 3)),
+            HostMessage::News(News::Throw(Vec3::ONE, Vec3::X * 9.0)),
             HostMessage::Snapshot(Snapshot {
                 number: 5,
                 echo: 4,

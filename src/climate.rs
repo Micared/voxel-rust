@@ -70,7 +70,7 @@ impl Weather {
 
     pub fn climate(&self, geology: &Geology, p: Vec2) -> Climate {
         let latitude = latitude(p.y);
-        let mut sea_temperature = 28.0 - 42.0 * latitude.sin().powi(3)
+        let mut sea_temperature = usual_at(p.y)
             + self.variation.fractal(p / 700.0, 2) * 10.0;
 
         // Air circulates in three belts per hemisphere. Winds blow from the east in the
@@ -129,6 +129,11 @@ impl Weather {
             sea,
         }
     }
+}
+
+/// Average temperature at sea level for how far north or south somewhere is.
+pub fn usual_at(z: f32) -> f32 {
+    28.0 - 42.0 * latitude(z).sin().powi(3)
 }
 
 /// How much water air can carry. Each degree of warmth adds about 7%.

@@ -9,6 +9,7 @@ use crate::{
     camera::Camera,
     chunk::Block,
     controls::Input,
+    items::{self, Item, Plate},
     mesh::MeshData,
     shape,
     textures::Texture,
@@ -37,7 +38,16 @@ const CLIMB_SPEED: f32 = 7.0;
 /// How long one swing of the arm takes, in seconds.
 const SWING_TIME: f32 = 0.28;
 
+/// What a player holds and wears, for everyone to see.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Gear {
+    pub held: Option<Item>,
+    /// From top to bottom.
+    pub armor: [Option<Plate>; 4],
+}
+
 pub struct Player {
+    pub gear: Gear,
     body: Body,
     pub is_flying: bool,
     /// How far through a pair of steps the legs are, in radians.
@@ -56,6 +66,7 @@ pub struct Player {
 impl Player {
     pub fn new(position: Vec3) -> Self {
         Self {
+            gear: Gear::default(),
             body: Body::new(position, HALF_WIDTH, HEIGHT),
             is_flying: false,
             stride: 0.0,
@@ -294,6 +305,27 @@ impl Player {
             daylight,
         );
 
+        let [helmet, chestplate, leggings, boots] =
+            self.gear.armor.map(|plate| plate.map(|plate| wrap(plate.texture())));
+        if let Some(metal) = helmet {
+            let head = hinged(Vec3::Y * 1.36, camera.pitch() * 0.8);
+            for (a, b) in [
+                ([-0.25, 0.27, -0.25], [0.25, 0.47, 0.25]),
+                ([-0.25, 0.06, -0.06], [0.25, 0.27, 0.25]),
+                ([-0.03, 0.12, -0.26], [0.03, 0.27, -0.22]),
+            ] {
+                mesh.add_box(head, a.into(), b.into(), metal, daylight);
+            }
+        }
+        if let Some(metal) = chestplate {
+            let (a, b) = (Vec3::new(-0.27, 0.8, -0.165), Vec3::new(0.27, 1.38, 0.165));
+            mesh.add_box(body, a, b, metal, daylight);
+        }
+        if let Some(metal) = leggings {
+            let (a, b) = (Vec3::new(-0.26, 0.66, -0.15), Vec3::new(0.26, 0.8, 0.15));
+            mesh.add_box(body, a, b, metal, daylight);
+        }
+
         let step = self.stride.sin() * self.effort * 0.75;
         let chop = (self.swing / SWING_TIME * PI).sin() * 1.5;
         for side in [-1.0, 1.0] {
@@ -306,6 +338,12 @@ impl Player {
                 wrap(Texture::PlayerLeg),
                 daylight,
             );
+            for (metal, low, high) in [(leggings, -0.42, -0.02), (boots, -0.73, -0.46)] {
+                if let Some(metal) = metal {
+                    let (a, b) = (Vec3::new(-0.135, low, -0.145), Vec3::new(0.135, high, 0.14));
+                    mesh.add_box(leg, a, b, metal, daylight);
+                }
+            }
             let reach = if side > 0.0 { chop } else { 0.0 };
             let arm = hinged(Vec3::new(side * 0.335, 1.28, 0.0), -step * side + reach);
             mesh.add_box(
@@ -315,6 +353,41 @@ impl Player {
                 wrap(Texture::PlayerArm),
                 daylight,
             );
+            if let Some(metal) = chestplate {
+                let (a, b) = (Vec3::new(-0.115, -0.2, -0.125), Vec3::new(0.115, 0.1, 0.125));
+                mesh.add_box(arm, a, b, metal, daylight);
+            }
+            if let Some(held) = self.gear.held.filter(|_| side > 0.0) {
+                let hand = arm
+                    * Mat4::from_translation(Vec3::new(0.0, -0.54, -0.06))
+                    * Mat4::from_rotation_x(-1.15);
+                items::add_model(mesh, hand, held, daylight);
+            }
+        }
+    }
+
+    /// Adds the arm and whatever it holds as the player sees it. It's small and close by, so
+    /// that it hardly ever sticks into a wall.
+    pub fn add_hand(&self, mesh: &mut MeshData, camera: &Camera, daylight: f32) {
+        let view = Mat4::from_translation(camera.position)
+            * Mat4::from_rotation_y(-camera.yaw())
+            * Mat4::from_rotation_x(camera.pitch());
+        let chop = (self.swing / SWING_TIME * PI).sin();
+        let bob = Vec3::new(self.stride.cos() * 0.4, self.stride.sin().abs(), 0.0) * self.effort * 0.014;
+        let place = Vec3::new(0.27 - 0.1 * chop, -0.25 + 0.04 * chop, -0.42 - 0.07 * chop) - bob;
+        let hand = view * Mat4::from_translation(place) * Mat4::from_rotation_x(-0.75 * chop);
+        let forearm = hand * Mat4::from_rotation_y(0.25) * Mat4::from_rotation_x(0.35);
+        let (skin, shirt) = ([Texture::PlayerSkin; 6], [Texture::PlayerShirt; 6]);
+        let half = Vec3::new(0.04, 0.04, 0.0);
+        mesh.add_box(forearm, -half - Vec3::Z * 0.04, half + Vec3::Z * 0.14, skin, daylight);
+        let half = half * 1.15;
+        mesh.add_box(forearm, -half + Vec3::Z * 0.14, half + Vec3::Z * 0.4, shirt, daylight);
+        if let Some(held) = self.gear.held {
+            let grip = hand
+                * Mat4::from_rotation_y(0.2)
+                * Mat4::from_rotation_x(-0.45)
+                * Mat4::from_scale(Vec3::splat(0.42));
+            items::add_model(mesh, grip, held, daylight);
         }
     }
 }

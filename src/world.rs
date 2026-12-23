@@ -10,6 +10,7 @@ use glam::{IVec2, IVec3, Vec2, Vec3};
 
 use crate::{
     chunk::{Block, Chunk, HEIGHT, SIZE},
+    circuits::{self, Circuits, Part},
     climate::Climate,
     geology::{SEA_LEVEL, Vent},
     heat::{self, Heat},
@@ -81,6 +82,19 @@ const SURFACE_RADIUS: i32 = 56;
 const SURFACE_TRIES: u32 = 260;
 /// Weather can't be felt further below sea level than this.
 const WEATHER_DEPTH: f32 = 12.0;
+/// Most blocks that a piston can push at once.
+const MOST_PUSHED: usize = 10;
+/// How far a lightning rod protects, in blocks.
+const ROD_REACH: f32 = 45.0;
+/// Watts of a wind turbine for each cube of the wind's speed, the most it gives, and the wind
+/// in which it has to stop before it falls apart.
+const WIND_POWER: f32 = 0.024;
+const MOST_WIND_POWER: f32 = 40.0;
+const TOO_MUCH_WIND: f32 = 28.0;
+/// Watts of a solar panel at noon, of a steam engine, and of a water wheel.
+const SUN_POWER: f32 = 5.0;
+const STEAM_POWER: f32 = 25.0;
+const MOST_WATER_POWER: f32 = 12.0;
 /// Warming per block below sea level, from the heat inside the planet.
 const GEOTHERMAL: f32 = 0.6;
 
@@ -233,6 +247,11 @@ pub struct World {
     wind: Vec2,
     rainfall: f32,
     wetness: f32,
+    circuits: Circuits,
+    circuit_timer: f32,
+    /// How bright the sun is, from 0 to 1, and where pistons have just moved.
+    sun: f32,
+    clanks: Vec<Vec3>,
     /// Where water has just boiled away.
     steams: Vec<Vec3>,
     random: u32,
@@ -295,6 +314,10 @@ impl World {
             rainfall: 0.0,
             wetness: 0.0,
             steams: Vec::new(),
+            circuits: Circuits::default(),
+            circuit_timer: 0.0,
+            sun: 0.0,
+            clanks: Vec::new(),
             // Xorshift can't start from zero.
             random: seed | 1,
             dirty: HashSet::new(),
@@ -573,6 +596,17 @@ impl World {
         lava::splash(self, pos, amount, temperature);
         self.restless.extend([pos, pos + IVec3::Y]);
     }
+
+    /// Height of the land without its details, which is what steers the wind.
+    pub fn rough_height(&self, spot: Vec2) -> f32 {
+        self.terrain.rough_height(spot)
+    }
+
+    /// How hard plates grind past each other below a spot, from 0 up to about 2.
+    pub fn strain(&self, spot: Vec2) -> f32 {
+        self.terrain.strain(spot)
+    }
+
     /// Average temperature at a point, and how humid the climate is there.
     pub fn climate(&self, point: Vec3) -> (f32, f32) {
         let climate = self.terrain.climate(Vec2::new(point.x, point.z));
@@ -1047,6 +1081,7 @@ impl World {
         if before.cells == WHOLE && block.is_solid() {
             // The hollow part starts out empty. Any water around will find its way in.
             chunk.set(local, Block::Air);
+            self.circuits.remove(pos);
             self.edits
                 .entry(chunk_pos)
                 .or_default()
@@ -1190,6 +1225,11 @@ impl World {
             return;
         }
         let top = target.floor().as_ivec3() - IVec3::Y;
+        if matches!(self.block(top), Some(Block::Part(Part::LightningRod, _))) {
+            // It goes through the rod without heating anything.
+            self.circuits.surge(top);
+            return;
+        }
         let mut spots = vec![(top, 3500.0), (top - IVec3::Y, 2600.0)];
         // The heat branches out unevenly, so every scar has its own shape.
         for z in -2..=2i32 {
@@ -1401,6 +1441,10 @@ impl World {
             self.flowing.insert(pos);
         } else {
             self.flowing.remove(&pos);
+        }
+        match block {
+            Block::Part(part, state) => self.circuits.set(pos, part, state),
+            _ => self.circuits.remove(pos),
         }
         self.note(pos);
         self.wake(pos, changes_light(old, block));
@@ -1647,6 +1691,7 @@ impl World {
         for (&local, &block) in edits.into_iter().flatten() {
             awake.push(origin + local);
             match block {
+                Block::Part(part, state) => self.circuits.set(origin + local, part, state),
                 Block::Flow(_) => {
                     self.flowing.insert(origin + local);
                 }
@@ -1766,6 +1811,7 @@ impl World {
         self.flowing.retain(|&pos| near.contains(split(pos).0));
         self.drawn_water.retain(|&pos, _| near.contains(split(pos).0));
         self.climates.retain(|&pos, _| near.contains(pos));
+        self.circuits.retain(|pos| near.contains(split(pos).0));
         // The host only tells guests about these once.
         if self.role != Role::Guest {
             self.heat.retain(|pos| near.contains(split(pos).0));
@@ -1900,6 +1946,209 @@ impl World {
         rayon::spawn(move || {
             let _ = sender.send(JobResult::Meshed(pos, neighborhood.mesh(pos, &hot, &fires)));
         });
+    }
+}
+
+/// Everything electric.
+impl World {
+    /// Tells how bright the sun is, from 0 to 1.
+    pub fn set_sun(&mut self, sun: f32) {
+        self.sun = sun;
+    }
+
+    /// Flips a switch or presses a button, and tells whether there is one.
+    pub fn press_at(&mut self, pos: IVec3) -> bool {
+        let Some(Block::Part(part @ (Part::Switch | Part::Button), _)) = self.block(pos) else {
+            return false;
+        };
+        if self.role != Role::Guest
+            && let Some(state) = self.circuits.press(pos)
+        {
+            self.set_part(pos, part, state);
+        }
+        true
+    }
+
+    /// Where pistons moved since the last time this was asked.
+    pub fn take_clanks(&mut self) -> Vec<Vec3> {
+        std::mem::take(&mut self.clanks)
+    }
+
+    /// What a meter says about the part that someone looks at, if it's one.
+    pub fn reading(&self, eye: Vec3, direction: Vec3) -> Option<String> {
+        self.circuits.describe(self.raycast(eye, direction)?.pos())
+    }
+
+    /// The top of the closest lightning rod that protects a spot.
+    pub fn rod_near(&self, spot: Vec3) -> Option<Vec3> {
+        let away = |top: &Vec3| Vec2::new(top.x - spot.x, top.z - spot.z).length();
+        self.circuits
+            .all(Part::LightningRod)
+            .filter(|&(pos, _)| self.is_under_sky(pos))
+            .map(|(pos, _)| pos.as_vec3() + Vec3::new(0.5, 1.0, 0.5))
+            .filter(|top| away(top) < ROD_REACH)
+            .min_by(|a, b| away(a).total_cmp(&away(b)))
+    }
+
+    fn is_under_sky(&self, pos: IVec3) -> bool {
+        self.roof(pos.x, pos.z) == Some(pos.y + 1)
+    }
+
+    /// Lets electricity do its work. `is_taken` tells where someone is standing.
+    pub fn power(&mut self, dt: f32, is_taken: impl Fn(IVec3) -> bool) {
+        if self.role == Role::Guest || self.circuits.is_empty() {
+            return;
+        }
+        self.circuit_timer += dt;
+        if self.circuit_timer < circuits::TICK {
+            return;
+        }
+        self.circuit_timer = (self.circuit_timer - circuits::TICK).min(circuits::TICK);
+        let mut circuits = std::mem::take(&mut self.circuits);
+        let outcome = circuits.step(
+            |pos, part| self.watts(pos, part),
+            |pos, part| match part {
+                Part::PressurePlate => is_taken(pos + IVec3::Y),
+                Part::LightSensor => self.sun > 0.2 && self.is_under_sky(pos),
+                _ => self.rainfall > 0.1 && self.is_under_sky(pos),
+            },
+            circuits::TICK,
+        );
+        let arms: Vec<(IVec3, u8)> = circuits.all(Part::PistonArm).collect();
+        self.circuits = circuits;
+        for (pos, state) in outcome.states {
+            if let Some(Block::Part(part, _)) = self.block(pos) {
+                self.set_part(pos, part, state);
+            }
+        }
+        for pos in outcome.live {
+            for next in circuits::DIRECTIONS.map(|step| pos + step) {
+                if self.block(next) == Some(Block::Tnt) && !self.fuses.contains_key(&next) {
+                    self.light_fuse(next, FUSE_SECONDS);
+                }
+            }
+        }
+        for (pos, state) in arms {
+            // Without its piston, an arm falls apart.
+            let is_held = |block| {
+                matches!(block, Block::Part(Part::Piston, other)
+                    if other & circuits::ON != 0 && circuits::facing(other) == circuits::facing(state))
+            };
+            let holder = self.block(pos - circuits::facing(state));
+            if holder.is_some_and(|block| !is_held(block)) {
+                self.set_block(pos, Block::Air);
+            }
+        }
+        for (pos, has_power) in outcome.pistons {
+            self.drive_piston(pos, has_power, &is_taken);
+        }
+    }
+
+    /// Power that a generator gets out of its surroundings, in watts.
+    fn watts(&self, pos: IVec3, part: Part) -> f32 {
+        let around = || circuits::DIRECTIONS.map(|step| pos + step).into_iter();
+        match part {
+            Part::SolarPanel if self.is_under_sky(pos) => SUN_POWER * self.sun,
+            // There's eight times as much power in wind that's twice as fast.
+            Part::WindTurbine if self.is_under_sky(pos) => match self.wind.length() {
+                TOO_MUCH_WIND.. => 0.0,
+                speed => (WIND_POWER * speed.powi(3)).min(MOST_WIND_POWER),
+            },
+            Part::WaterWheel => {
+                let current = |pos| self.currents.get(&pos).copied().unwrap_or(0) as f32;
+                (around().map(current).sum::<f32>() * 0.4).min(MOST_WATER_POWER)
+            }
+            // Something hot to boil the water, and something cold to turn it back.
+            Part::SteamEngine => {
+                let is_hot = |pos: IVec3| {
+                    self.fires.contains_key(&pos) || self.block(pos).is_some_and(Block::is_lava)
+                };
+                let is_wet = |pos: IVec3| self.block(pos).is_some_and(Block::is_water);
+                if around().any(is_hot) && around().any(is_wet) { STEAM_POWER } else { 0.0 }
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Changes the state of an electric part, without disturbing anything around it.
+    fn set_part(&mut self, pos: IVec3, part: Part, state: u8) {
+        let (chunk_pos, local) = split(pos);
+        let Some(chunk) = self.chunks.get_mut(&chunk_pos) else {
+            return;
+        };
+        let (old, new) = (chunk.get(local), Block::Part(part, state));
+        if old == new {
+            return;
+        }
+        Arc::make_mut(chunk).set(local, new);
+        self.edits.entry(chunk_pos).or_default().insert(local, new);
+        self.circuits.set(pos, part, state);
+        self.note(pos);
+        self.redraw(pos, changes_light(old, new));
+    }
+
+    /// Whether a piston can move what's somewhere.
+    fn is_movable(&self, pos: IVec3) -> bool {
+        let Some((block, WHOLE)) = self.space(pos) else {
+            return false;
+        };
+        let is_stuck = match block {
+            Block::Obsidian | Block::Part(Part::PistonArm, _) => true,
+            Block::Part(Part::Piston, state) => state & circuits::ON != 0,
+            _ => !block.is_solid(),
+        };
+        !is_stuck && (1..HEIGHT - 1).contains(&pos.y) && !self.fuses.contains_key(&pos)
+    }
+
+    fn drive_piston(&mut self, pos: IVec3, has_power: bool, is_taken: &impl Fn(IVec3) -> bool) {
+        let Some(Block::Part(Part::Piston, state)) = self.block(pos) else {
+            return;
+        };
+        let front = circuits::facing(state);
+        let head = pos + front;
+        let is_out = state & circuits::ON != 0;
+        let is_arm = |block| matches!(block, Block::Part(Part::PistonArm, _));
+        if is_out && self.block(head).is_some_and(|block| !is_arm(block)) {
+            self.set_part(pos, Part::Piston, state & !circuits::ON);
+            return;
+        }
+        if has_power == is_out {
+            return;
+        }
+        if has_power {
+            let mut pushed = Vec::new();
+            let mut end = head;
+            while self.is_movable(end) {
+                pushed.push(end);
+                end += front;
+                if pushed.len() > MOST_PUSHED {
+                    return;
+                }
+            }
+            // It never squashes anyone. It waits for them to get out of the way.
+            let is_free = matches!(self.space(end), Some((block, 0)) if block == Block::Air || block.is_water());
+            if !is_free || !(1..HEIGHT).contains(&end.y) || is_taken(end) {
+                return;
+            }
+            for from in pushed.into_iter().rev() {
+                if let Some(block) = self.block(from) {
+                    self.set_block(from + front, block);
+                }
+            }
+            self.set_block(head, Block::Part(Part::PistonArm, state & !circuits::ON));
+            self.set_part(pos, Part::Piston, state | circuits::ON);
+        } else {
+            self.set_block(head, Block::Air);
+            self.set_part(pos, Part::Piston, state & !circuits::ON);
+            // The arm holds on to what's in front of it.
+            if self.is_movable(head + front)
+                && let Some(block) = self.block(head + front)
+            {
+                self.set_block(head + front, Block::Air);
+                self.set_block(head, block);
+            }
+        }
+        self.clanks.push(pos.as_vec3() + 0.5);
     }
 }
 
@@ -2099,6 +2348,89 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(30), "world is stuck");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn electricity_moves_blocks_lights_lamps_and_sets_off_explosives() {
+        let mut world = World::new(crate::SEED);
+        let start = world.start();
+        settle(&mut world, start);
+        let base = start.floor().as_ivec3() + IVec3::Y * 40;
+        let part = |part: Part| Block::Part(part, part.fresh());
+        let put = |world: &mut World, x: i32, y: i32, block: Block| {
+            assert!(world.place_at(base + IVec3::new(x, y, 0), block, |_| false));
+        };
+        let at = |world: &World, x: i32, y: i32| world.block(base + IVec3::new(x, y, 0)).unwrap();
+        let run = |world: &mut World, seconds: f32, is_taken: &dyn Fn(IVec3) -> bool| {
+            for _ in 0..(seconds / 0.05) as i32 {
+                world.update(start, 0.05);
+                world.power(0.05, is_taken);
+            }
+        };
+        let nobody = |_: IVec3| false;
+        put(&mut world, 0, 0, part(Part::Battery));
+        put(&mut world, 1, 0, part(Part::Switch));
+        put(&mut world, 2, 0, part(Part::Piston).turned(Vec3::Y));
+        put(&mut world, 2, 1, Block::Stone);
+        put(&mut world, 2, 2, Block::Planks);
+        put(&mut world, 1, 1, part(Part::ElectricLamp));
+        run(&mut world, 0.5, &nobody);
+        assert_eq!(at(&world, 2, 1), Block::Stone);
+        assert!(world.press_at(base + IVec3::X));
+        // It won't move while someone is in the way.
+        let above = base + IVec3::new(2, 3, 0);
+        run(&mut world, 0.5, &|pos| pos == above);
+        assert_eq!(at(&world, 2, 1), Block::Stone);
+        assert!(at(&world, 1, 1).shine().is_some());
+        run(&mut world, 0.5, &nobody);
+        assert!(matches!(at(&world, 2, 1), Block::Part(Part::PistonArm, _)));
+        assert_eq!((at(&world, 2, 2), at(&world, 2, 3)), (Block::Stone, Block::Planks));
+        assert_eq!(world.take_clanks().len(), 1);
+        // Back in, it pulls one block along.
+        world.press_at(base + IVec3::X);
+        run(&mut world, 0.5, &nobody);
+        assert_eq!((at(&world, 2, 1), at(&world, 2, 2)), (Block::Stone, Block::Air));
+        assert_eq!(at(&world, 2, 3), Block::Planks);
+        assert!(at(&world, 1, 1).shine().is_none());
+
+        // Everything is still there after saving, and no arm is left without its piston.
+        world.press_at(base + IVec3::X);
+        run(&mut world, 0.5, &nobody);
+        let mut again = World::with_changes(crate::SEED, EDITION, world.changes());
+        settle(&mut again, start);
+        run(&mut again, 0.5, &nobody);
+        assert!(matches!(at(&again, 2, 1), Block::Part(Part::PistonArm, _)));
+        assert!(again.dig_at(base + IVec3::X * 2).is_some());
+        run(&mut again, 0.5, &nobody);
+        assert_eq!(at(&again, 2, 1), Block::Air);
+
+        // Someone who steps on a plate sets off what's next to it.
+        put(&mut world, 0, 1, part(Part::PressurePlate));
+        put(&mut world, -1, 1, Block::Tnt);
+        run(&mut world, 0.5, &nobody);
+        assert!(world.fuses.is_empty());
+        run(&mut world, 0.5, &|pos| pos == base + IVec3::Y * 2);
+        assert_eq!(world.fuses.len(), 1);
+        world.dig_at(base + IVec3::new(-1, 1, 0));
+
+        // Lightning goes for the rod.
+        put(&mut world, 0, 6, part(Part::LightningRod));
+        let top = world.rod_near(base.as_vec3() + Vec3::new(20.0, 0.0, 9.0)).unwrap();
+        assert_eq!(top, base.as_vec3() + Vec3::new(0.5, 7.0, 0.5));
+        world.strike(top);
+        run(&mut world, 0.3, &nobody);
+        assert!(world.circuits.describe(base + IVec3::Y * 6).unwrap().contains("300"));
+
+        // The sun and the wind only get to what's outside.
+        world.set_sun(1.0);
+        world.set_weather(Vec2::new(10.0, 0.0), 0.0, 0.0);
+        let (panel, turbine) = (base + IVec3::X * 4, base + IVec3::X * 6);
+        put(&mut world, 4, 0, part(Part::SolarPanel));
+        put(&mut world, 6, 0, part(Part::WindTurbine));
+        assert_eq!(world.watts(panel, Part::SolarPanel), SUN_POWER);
+        assert!((world.watts(turbine, Part::WindTurbine) - 24.0).abs() < 0.1);
+        put(&mut world, 4, 2, Block::Stone);
+        assert_eq!(world.watts(panel, Part::SolarPanel), 0.0);
     }
 
     #[test]
