@@ -114,6 +114,12 @@ struct FrameUniform {
     fog_base: f32,
     dust: f32,
     shimmer: f32,
+    storm_center: Vec2,
+    storm_strength: f32,
+    storm_hand: f32,
+    storm_turn: f32,
+    menace: f32,
+    padding: [f32; 2],
 }
 
 /// Matches `Cascade` in shadow.wgsl.
@@ -541,6 +547,12 @@ impl Scene {
             fog_base: weather.fog_base,
             dust: weather.dust,
             shimmer: weather.shimmer,
+            storm_center: weather.storm_center,
+            storm_strength: weather.storm_strength,
+            storm_hand: weather.storm_hand,
+            storm_turn: weather.storm_turn,
+            menace: weather.menace,
+            padding: [0.0; 2],
         };
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame));
 
@@ -1597,7 +1609,9 @@ mod tests {
             ("weather sandstorm", Forecast::Sandstorm, eye, ahead, 0.45, 60),
             ("weather hail", Forecast::Storm, eye, ahead, 0.45, 60),
             ("weather hurricane", Forecast::Hurricane, eye, ahead, 0.45, 95),
-            ("weather eye", Forecast::Hurricane, eye, Vec3::new(1.0, 0.35, -1.0), 0.45, 120),
+            ("weather hurricane up", Forecast::Hurricane, eye, Vec3::new(1.0, 0.7, 0.3), 0.45, 60),
+            ("weather hurricane far", Forecast::Clear, high, Vec3::new(1.0, 0.15, -1.0), 0.45, 60),
+            ("weather eye", Forecast::Hurricane, eye, Vec3::new(0.5, 1.5, -0.5), 0.45, 120),
         ] {
             let camera = Camera::looking_at(position, position + direction);
             let mut storms = Storms::new(crate::SEED);
@@ -1611,7 +1625,17 @@ mod tests {
                 }
                 storms.update(&world, position, time_of_day, 1.0 / 30.0);
             }
-            let weather = storms.conditions();
+            let mut weather = storms.conditions();
+            if name == "weather hurricane far" {
+                weather.storm_center = Vec2::new(position.x + 520.0, position.z - 520.0);
+                (weather.storm_strength, weather.storm_hand) = (1.0, 1.0);
+            }
+            let mut hud = crate::hud::Hud::new(SIZE);
+            let mut reader = crate::reader::Reader::new();
+            let friend = ("ANNA".to_string(), position + Vec3::new(30.0, 0.0, -90.0));
+            reader.update(&world, &storms, None, vec![friend], position, 0.1);
+            reader.draw(&mut hud, position, direction);
+            scene.set_hud(&device, &hud.vertices);
             println!(
                 "{name}: {}, fog {:.2}, dust {:.2}, wind {:.0}, pressure {:.0}",
                 weather.name, weather.fog, weather.dust, weather.wind.length(), weather.pressure

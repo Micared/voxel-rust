@@ -11,8 +11,8 @@ use crate::{
     air,
     camera::Camera,
     climate::signed_latitude,
-    cyclones::{self, Cyclone, EYE_WALL, HURRICANE},
-    geology::smoothstep,
+    cyclones::{self, Cyclone, EYE_WALL, HURRICANE, TURNING},
+    geology::{SEA_LEVEL, smoothstep},
     moisture::{self, dew_point, saturation},
     noise::Noise,
     world::World,
@@ -41,6 +41,14 @@ const CYCLONE_INTERVAL: f32 = 1.0;
 const WARNED_FROM: f32 = 1000.0;
 /// Seconds that remarkable weather has to be gone before it's worth telling about again.
 const FORGOTTEN_AFTER: f32 = 90.0;
+/// The world reader looks for strong weather at the corners of squares this big, this many
+/// along each side, and a few of them per frame.
+const SCAN_CELL: f32 = 150.0;
+const SCAN_SIDE: i32 = 13;
+const SCANS_PER_FRAME: i32 = 3;
+/// Leaves and twigs, and clouds of spray, that a hurricane drives along.
+const MAX_DEBRIS: f32 = 130.0;
+const MAX_SPRAY: f32 = 46.0;
 /// Weather that deserves a message.
 const REMARKABLE: [&str; 6] = [
     "BLIZZARD",
@@ -168,6 +176,14 @@ pub struct Conditions {
     pub wind: Vec2,
     /// How far the wind has carried the clouds, in units of their pattern.
     pub cloud_drift: Vec2,
+    /// The tropical storm that shapes the clouds: its middle, how strong it looks, which way
+    /// round it goes, and how far it has turned, in radians.
+    pub storm_center: Vec2,
+    pub storm_strength: f32,
+    pub storm_hand: f32,
+    pub storm_turn: f32,
+    /// How dark and wild that storm makes everything here.
+    pub menace: f32,
 }
 
 #[repr(C)]
@@ -247,6 +263,11 @@ pub struct Storms {
     roof_timer: f32,
     /// Whether the weather follows another computer's, which also decides where lightning goes.
     is_led: bool,
+    /// How far the search for strong weather has got, what it has found so far, and the
+    /// closest of each kind from the last complete one.
+    scan_step: i32,
+    scan_found: Vec<(&'static str, Vec2)>,
+    strong: Vec<(&'static str, Vec2)>,
 }
 
 impl Storms {
@@ -277,6 +298,9 @@ impl Storms {
             roofs: HashMap::new(),
             roof_timer: 0.0,
             is_led: false,
+            scan_step: 0,
+            scan_found: Vec::new(),
+            strong: Vec::new(),
         }
     }
 
@@ -350,6 +374,8 @@ impl Storms {
         };
         let temperature = usual + outlook.warmth + outlook.swing;
         self.update_wind(viewer, &outlook, dt);
+        self.update_storm_view(viewer, dt);
+        self.scan(world, viewer, time_of_day);
 
         let now = &mut self.conditions;
         let approach = |value: &mut f32, target: f32, rate: f32| {
@@ -505,14 +531,96 @@ impl Storms {
             ..Default::default()
         };
         if forecast == Forecast::Hurricane {
-            // It passes right overhead every few minutes, eye and all.
-            let passed = (self.clock / 240.0).fract() as f32 * 2.0 - 1.0;
             let flat = Vec2::new(spot.x, spot.z);
-            let center = flat + Vec2::new(-passed * EYE_WALL * 5.0, 12.0);
-            let storm = Cyclone::new(center, 1.0, signed_latitude(spot.z) < 0.0);
-            outlook.add(&storm, flat, self.clock, usual);
+            outlook.add(&self.ordered_storm(spot), flat, self.clock, usual);
         }
         outlook
+    }
+
+    /// The hurricane that was asked for. It passes right overhead every few minutes, eye and all.
+    fn ordered_storm(&self, spot: Vec3) -> Cyclone {
+        let passed = (self.clock / 240.0).fract() as f32 * 2.0 - 1.0;
+        let center = Vec2::new(spot.x, spot.z) + Vec2::new(-passed * EYE_WALL * 5.0, 12.0);
+        Cyclone::new(center, 1.0, signed_latitude(spot.z) < 0.0)
+    }
+
+    /// Every tropical storm that can be noticed from somewhere.
+    pub fn cyclones_near(&self, viewer: Vec3) -> Vec<Cyclone> {
+        match self.forecast {
+            Forecast::Natural => self.cyclones.clone(),
+            Forecast::Hurricane => vec![self.ordered_storm(viewer)],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The closest strong weather of each kind, other than tropical storms.
+    pub fn strong_weather(&self) -> &[(&'static str, Vec2)] {
+        &self.strong
+    }
+
+    /// Looks for strong weather around the viewer, a few places at a time.
+    fn scan(&mut self, world: &World, viewer: Vec3, time_of_day: f32) {
+        if self.forecast != Forecast::Natural {
+            // Weather that was asked for is the same everywhere.
+            self.scan_step = 0;
+            self.scan_found.clear();
+            self.strong.clear();
+            return;
+        }
+        let spot = Vec2::new(viewer.x, viewer.z);
+        let middle = (spot / SCAN_CELL).round();
+        for _ in 0..SCANS_PER_FRAME {
+            let cell = IVec2::new(self.scan_step % SCAN_SIDE, self.scan_step / SCAN_SIDE);
+            let at = (middle + (cell - SCAN_SIDE / 2).as_vec2()) * SCAN_CELL;
+            let ground = world.surface(at.x as i32, at.y as i32).max(SEA_LEVEL);
+            let point = Vec3::new(at.x, ground as f32, at.y);
+            let (usual, damp) = world.climate(point);
+            let outlook = self.outlook(point, usual, damp, time_of_day);
+            if let Some(name) = strong_name(&outlook, usual) {
+                self.scan_found.push((name, at));
+            }
+            self.scan_step += 1;
+            if self.scan_step < SCAN_SIDE * SCAN_SIDE {
+                continue;
+            }
+            self.scan_step = 0;
+            let mut found = std::mem::take(&mut self.scan_found);
+            found.sort_by(|a, b| a.1.distance(spot).total_cmp(&b.1.distance(spot)));
+            self.strong.clear();
+            for (name, at) in found {
+                if self.strong.iter().all(|other| other.0 != name) {
+                    self.strong.push((name, at));
+                }
+            }
+        }
+    }
+
+    /// Moves the big spiral in the sky along with the storm that matters most here.
+    fn update_storm_view(&mut self, viewer: Vec3, dt: f32) {
+        let spot = Vec2::new(viewer.x, viewer.z);
+        let weight = |storm: &Cyclone| storm.strength / (1.0 + storm.center.distance(spot) / 400.0);
+        let storms = self.cyclones_near(viewer).into_iter();
+        let storm = storms.max_by(|a, b| weight(a).total_cmp(&weight(b)));
+        let now = &mut self.conditions;
+        now.storm_turn = (self.clock * TURNING % (2.0 * std::f64::consts::TAU)) as f32;
+        match storm {
+            Some(storm) if storm.center.distance(now.storm_center) < 250.0 => {
+                now.storm_hand = storm.handedness();
+                let change = storm.strength - now.storm_strength;
+                now.storm_strength += change.clamp(-0.25 * dt, 0.25 * dt);
+                now.storm_center = now.storm_center.lerp(storm.center, 1.0 - (-2.0 * dt).exp());
+            }
+            // Fade out before showing another one.
+            _ => {
+                now.storm_strength = (now.storm_strength - 0.5 * dt).max(0.0);
+                if let Some(storm) = storm.filter(|_| now.storm_strength == 0.0) {
+                    now.storm_center = storm.center;
+                }
+            }
+        }
+        // It's calm and bright inside the eye.
+        let d = now.storm_center.distance(spot) / EYE_WALL;
+        now.menace = now.storm_strength * smoothstep(0.5, 1.1, d) * (1.0 - smoothstep(4.0, 10.0, d));
     }
 
     /// Pressure at sea level that belongs to the natural weather, without tropical storms.
@@ -630,15 +738,89 @@ impl Storms {
     /// Triangles for everything in the air around the camera.
     pub fn particles(&mut self, world: &World, camera: &Camera) -> Vec<ParticleVertex> {
         let mut vertices = Vec::new();
-        let count = (MAX_DROPS * self.conditions.precipitation) as i32;
+        let menace = self.conditions.menace;
+        let count = (MAX_DROPS * self.conditions.precipitation * (1.0 + 0.7 * menace)) as i32;
         for i in 0..count {
             self.add_drop(world, camera, i, &mut vertices);
         }
         for i in 0..(MAX_GRAINS * self.conditions.dust) as i32 {
             self.add_grain(camera, i, &mut vertices);
         }
+        for i in 0..(MAX_SPRAY * smoothstep(0.25, 0.9, menace)) as i32 {
+            self.add_spray(world, camera, i, &mut vertices);
+        }
+        for i in 0..(MAX_DEBRIS * smoothstep(0.35, 0.95, menace)) as i32 {
+            self.add_debris(world, camera, i, &mut vertices);
+        }
         self.add_bolt(camera, &mut vertices);
         vertices
+    }
+
+    /// Lowest height under the open sky.
+    fn floor_at(&mut self, world: &World, x: f32, z: f32) -> i32 {
+        let column = IVec2::new(x.floor() as i32, z.floor() as i32);
+        let look = || world.roof(column.x, column.y).unwrap_or(i32::MAX);
+        *self.roofs.entry(column).or_insert_with(look)
+    }
+
+    /// Where something that the wind carries is right now, close to the camera.
+    fn blown(&self, camera: &Camera, i: i32, kind: i32, share: f64) -> Vec2 {
+        let carried = (self.drift * share).rem_euclid(DVec2::splat(BOX_WIDTH as f64)).as_vec2();
+        let eye = camera.position;
+        let start = Vec2::new(self.noise(i, kind), self.noise(i, kind + 1)) * BOX_WIDTH + carried;
+        let away = Vec2::new(wrap(start.x - eye.x, BOX_WIDTH), wrap(start.y - eye.z, BOX_WIDTH));
+        Vec2::new(eye.x, eye.z) + away
+    }
+
+    /// Sheets of spray that sweep over the ground.
+    fn add_spray(&mut self, world: &World, camera: &Camera, i: i32, vertices: &mut Vec<ParticleVertex>) {
+        let spot = self.blown(camera, i, 21, 0.8);
+        let floor = self.floor_at(world, spot.x, spot.y);
+        if floor == i32::MAX {
+            return;
+        }
+        let position = Vec3::new(spot.x, floor as f32 + 0.6 + 2.6 * self.noise(i, 23), spot.y);
+        let distance = position.distance(camera.position);
+        let fade = (1.0 - smoothstep(BOX_WIDTH * 0.3, BOX_WIDTH * 0.5, distance))
+            * smoothstep(3.0, 8.0, distance);
+        let size = 2.0 + 2.2 * self.noise(i, 24);
+        add_puff(vertices, camera, position, size, Vec3::splat(0.7), 0.13 * fade, 0.0);
+    }
+
+    /// Leaves and twigs that tumble past.
+    fn add_debris(&mut self, world: &World, camera: &Camera, i: i32, vertices: &mut Vec<ParticleVertex>) {
+        let spot = self.blown(camera, i, 31, 0.65 + 0.3 * self.noise(i, 33) as f64);
+        let floor = self.floor_at(world, spot.x, spot.y);
+        if floor == i32::MAX {
+            return;
+        }
+        let time = (self.clock % 1000.0) as f32 * (3.0 + 5.0 * self.noise(i, 34)) + i as f32;
+        let height = 0.3 + 7.0 * self.noise(i, 35) + 0.5 * (time * 0.6).sin();
+        let position = Vec3::new(spot.x, floor as f32 + height.max(0.1), spot.y);
+        let distance = position.distance(camera.position);
+        let fade = (1.0 - smoothstep(BOX_WIDTH * 0.35, BOX_WIDTH * 0.5, distance))
+            * smoothstep(0.7, 2.0, distance);
+        let is_twig = self.noise(i, 36) < 0.3;
+        let (length, width) = if is_twig { (0.26, 0.025) } else { (0.09, 0.07) };
+        let along = Vec3::new(time.cos(), (time * 1.3).sin(), time.sin()).normalize_or(Vec3::X);
+        let across = along.cross(Vec3::new((time * 0.7).sin(), 0.5, 0.3)).normalize_or(Vec3::Y);
+        let (along, across) = (along * length, across * width);
+        let first = vertices.len();
+        let corners = [
+            position - along - across,
+            position + along - across,
+            position + along + across,
+            position - along + across,
+        ];
+        add_quad(vertices, corners, fade, 0.0);
+        let color = if is_twig {
+            Vec3::new(0.16, 0.1, 0.05)
+        } else {
+            Vec3::new(0.1, 0.2, 0.04).lerp(Vec3::new(0.28, 0.2, 0.05), self.noise(i, 37))
+        };
+        for vertex in &mut vertices[first..] {
+            vertex.color = color;
+        }
     }
 
     /// Dust and sand that race past with the wind.
@@ -671,7 +853,8 @@ impl Storms {
         }
     }
 
-    fn add_drop(        &mut self,
+    fn add_drop(
+        &mut self,
         world: &World,
         camera: &Camera,
         i: i32,
@@ -701,17 +884,13 @@ impl Storms {
         let z = eye.z + wrap(start.z + sideways.y - eye.z, BOX_WIDTH);
         let position = Vec3::new(x, y, z);
 
-        let column = IVec2::new(x.floor() as i32, z.floor() as i32);
-        let floor = *self
-            .roofs
-            .entry(column)
-            .or_insert_with(|| world.roof(column.x, column.y).unwrap_or(i32::MAX));
+        let floor = self.floor_at(world, x, z);
         let depth = floor as f32 - y;
 
         // Fade out towards the sides of the box, and right in front of the eyes.
         let distance = Vec2::new(x - eye.x, z - eye.z).length();
         let fade = (1.0 - smoothstep(BOX_WIDTH * 0.32, BOX_WIDTH * 0.5, distance))
-            * smoothstep(0.4, 1.6, position.distance(eye));
+            * smoothstep(0.4, 1.6 + 3.0 * self.conditions.menace, position.distance(eye));
         let right = camera.right();
         if depth > 0.0 {
             if is_hail && depth < 8.0 {
@@ -751,8 +930,10 @@ impl Storms {
             );
         } else {
             let slant = self.conditions.wind * (CARRIED / RAIN_SPEED) as f32;
-            let along = Vec3::new(-slant.x, 1.0, -slant.y) * 0.75;
-            let side = along.cross(position - eye).normalize_or_zero() * 0.011;
+            // In a hurricane it comes in long, thick sheets.
+            let menace = self.conditions.menace;
+            let along = Vec3::new(-slant.x, 1.0, -slant.y) * (0.75 + 0.3 * menace);
+            let side = along.cross(position - eye).normalize_or_zero() * (0.011 + 0.002 * menace);
             add_quad(
                 vertices,
                 [
@@ -761,7 +942,7 @@ impl Storms {
                     position + side + along,
                     position - side + along,
                 ],
-                0.3 * fade,
+                (0.3 + 0.12 * menace) * fade,
                 0.0,
             );
         }
@@ -813,7 +994,7 @@ impl Outlook {
         // The eye clears up whatever else there was.
         self.clouds = (self.clouds * keep).max(felt.clouds);
         self.falling = (self.falling * keep).max(felt.rain);
-        self.thunder = (self.thunder * keep).max(0.45 * felt.share);
+        self.thunder = (self.thunder * keep).max(0.8 * felt.share);
         self.wind = self.wind * keep + felt.wind;
         self.pressure -= felt.pressure_drop;
         self.dustiness *= keep;
@@ -831,6 +1012,24 @@ impl Outlook {
 
 fn cyclone_name(strength: f32) -> &'static str {
     if strength > HURRICANE { "HURRICANE" } else { "TROPICAL STORM" }
+}
+
+/// What to call weather that's worth knowing about from far away, if it is.
+fn strong_name(outlook: &Outlook, usual: f32) -> Option<&'static str> {
+    let temperature = usual + outlook.warmth + outlook.swing;
+    let wind = outlook.wind.length();
+    match () {
+        // The reader shows these by themselves.
+        _ if outlook.cyclone > 0.1 => None,
+        _ if outlook.dustiness * smoothstep(9.0, 16.0, wind) > 0.35 => Some("SANDSTORM"),
+        _ if outlook.falling > 0.5 && temperature < 0.5 && wind > 8.5 => Some("BLIZZARD"),
+        _ if outlook.falling > 0.65 && temperature > 1.5 && outlook.thunder > 0.4 => {
+            Some("THUNDERSTORM")
+        }
+        _ if outlook.warmth > POCKET && temperature > 30.0 => Some("HEAT WAVE"),
+        _ if outlook.warmth < -POCKET && temperature < -2.0 => Some("COLD SNAP"),
+        _ => None,
+    }
 }
 
 /// Where to look for bursts of hail.
@@ -1023,6 +1222,50 @@ mod tests {
         for climate in all {
             assert!((0.01..0.3).contains(&climate[4]) && (0.01..0.3).contains(&climate[5]));
         }
+    }
+
+    #[test]
+    fn strong_weather_is_found_from_afar() {
+        let world = World::new(crate::SEED);
+        let viewer = world.start();
+        let mut storms = Storms::new(crate::SEED);
+        let mut seen: HashMap<&str, u32> = HashMap::new();
+        let clock = std::time::Instant::now();
+        for hour in 0..150 {
+            storms.clock = hour as f64 * 97.0;
+            for _ in 0..60 {
+                storms.scan(&world, viewer, 0.6);
+            }
+            for &(name, at) in storms.strong_weather() {
+                *seen.entry(name).or_default() += 1;
+                assert!(at.distance(Vec2::new(viewer.x, viewer.z)) < SCAN_CELL * SCAN_SIDE as f32);
+            }
+        }
+        println!("{seen:?}, {:?} per frame", clock.elapsed() / 9000);
+        assert!(seen.contains_key("THUNDERSTORM"));
+        storms.set_forecast(Forecast::Clear);
+        storms.scan(&world, viewer, 0.6);
+        assert!(storms.strong_weather().is_empty());
+    }
+
+    #[test]
+    fn hurricanes_look_menacing_except_in_the_eye() {
+        let world = World::new(crate::SEED);
+        let viewer = world.start();
+        let mut storms = Storms::new(crate::SEED);
+        storms.set_forecast(Forecast::Hurricane);
+        let mut most = 0.0f32;
+        for _ in 0..1200 {
+            storms.update(&world, viewer, 0.5, 0.1);
+            most = most.max(storms.conditions().menace);
+        }
+        let eye = storms.conditions();
+        assert!(most > 0.9 && eye.menace < 0.1 && eye.storm_strength > 0.95, "{most} {}", eye.menace);
+        storms.set_forecast(Forecast::Clear);
+        for _ in 0..50 {
+            storms.update(&world, viewer, 0.5, 0.1);
+        }
+        assert_eq!(storms.conditions().storm_strength, 0.0);
     }
 
     #[test]

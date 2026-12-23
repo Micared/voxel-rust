@@ -39,6 +39,66 @@ fn sky_murk(direction: vec3<f32>) -> vec2<f32> {
     ) * slant;
 }
 
+// Distance from the middle of a tropical storm to its strongest wind. Matches cyclones.rs.
+const EYE_WALL: f32 = 70.0;
+
+// What a tropical storm does to the clouds somewhere.
+struct Swirl {
+    // How much it takes over from other clouds.
+    share: f32,
+    // From 0 between the bands to 1 in the middle of one.
+    band: f32,
+    // Distance from the middle, in widths of the eye.
+    distance: f32,
+    // The place that the clouds here came from, before the storm wound them up.
+    origin: vec2<f32>,
+}
+
+fn swirl_at(p: vec2<f32>) -> Swirl {
+    var swirl: Swirl;
+    if frame.storm_strength <= 0.01 {
+        return swirl;
+    }
+    let offset = p - frame.storm_center;
+    let d = max(length(offset) / EYE_WALL, 0.02);
+    swirl.distance = d;
+    swirl.share = smoothstep(0.0, 0.5, frame.storm_strength) * (1.0 - smoothstep(5.5, 9.0, d));
+    // The same spiral as the rain in cyclones.rs.
+    let turn = 2.5 * log(d) + 0.5 * frame.storm_turn;
+    swirl.band = 0.5 + 0.5 * sin(2.0 * (atan2(offset.y, offset.x) * frame.storm_hand + turn));
+    let c = cos(turn * frame.storm_hand);
+    let s = sin(turn * frame.storm_hand);
+    swirl.origin = vec2<f32>(c * offset.x - s * offset.y, s * offset.x + c * offset.y);
+    return swirl;
+}
+
+// How much of the sky in some direction is hidden by the wall of cloud around a tropical
+// storm, which can be seen from far away.
+fn storm_bank(direction: vec3<f32>) -> f32 {
+    if frame.storm_strength <= 0.01 {
+        return 0.0;
+    }
+    let offset = frame.storm_center - frame.camera_position.xz;
+    let distance = length(offset);
+    let along = max(length(direction.xz), 0.001);
+    let facing = dot(direction.xz / along, offset / max(distance, 1.0));
+    let radius = 300.0;
+    let share = min(distance, radius) / max(distance, radius);
+    let side = sqrt(max(1.0 - share * share, 0.0));
+    let edge = select(-1.6 * side, side, distance > radius);
+    // Ragged at the top, and turning slowly.
+    let spin = frame.time * 0.03 * frame.storm_hand;
+    let h = direction.xz / along;
+    let turned = vec2<f32>(cos(spin) * h.x + sin(spin) * h.y, cos(spin) * h.y - sin(spin) * h.x);
+    let ragged = fractal_noise(turned * 5.0 + direction.y * 3.0);
+    let top = min(230.0 / max(distance - 130.0, 1.0), 1.5) * (0.65 + 0.7 * ragged);
+    let slope = direction.y / along;
+    return smoothstep(0.0, 0.5, frame.storm_strength)
+        * smoothstep(edge - 0.3, edge + 0.12, facing + (ragged - 0.5) * 0.2)
+        * (1.0 - smoothstep(top * 0.55, top, slope))
+        * (1.0 - smoothstep(900.0, 1500.0, distance));
+}
+
 // Colour of clear sky, without the sun itself.
 fn clear_sky(direction: vec3<f32>) -> vec3<f32> {
     let sun_height = frame.sun_direction.y;
@@ -61,8 +121,17 @@ fn clear_sky(direction: vec3<f32>) -> vec3<f32> {
     color += haze_color * haze * 0.6;
     // A closed layer of cloud hides all of that, and is brightest overhead.
     let overcast = frame.ambient * (0.95 + 0.25 * up);
+    color = mix(color, overcast, frame.cloudiness * 0.95);
+    let bank = storm_bank(direction);
+    if bank > 0.0 {
+        let gray = dot(frame.ambient, vec3<f32>(0.21, 0.72, 0.07));
+        let streaks = 0.75 + 0.5 * value_noise(vec2<f32>(dot(direction.xz, vec2<f32>(5.0, 3.0)), up * 9.0));
+        // Darkest at the bottom, where the rain is.
+        let wall = gray * vec3<f32>(0.42, 0.5, 0.53) * streaks * (0.8 + 0.9 * up);
+        color = mix(color, wall, bank * 0.93);
+    }
     let murk = sky_murk(direction);
-    return add_murk(mix(color, overcast, frame.cloudiness * 0.95), murk.x, murk.y);
+    return add_murk(color, murk.x, murk.y);
 }
 
 fn add_clouds(direction: vec3<f32>, sky: vec3<f32>) -> vec3<f32> {
@@ -84,12 +153,41 @@ fn add_clouds(direction: vec3<f32>, sky: vec3<f32>) -> vec3<f32> {
 const CLOUD_BASE: f32 = 225.0;
 const CLOUD_TOP: f32 = 285.0;
 const CLOUD_STEPS: i32 = 20;
+// The clouds of a hurricane hang lower, which takes a closer look.
+const STORM_STEPS: i32 = 30;
+
+fn cloud_base() -> f32 {
+    return CLOUD_BASE - 55.0 * smoothstep(0.0, 0.8, frame.storm_strength)
+        * (1.0 - smoothstep(300.0, 700.0, distance(frame.storm_center, frame.camera_position.xz)));
+}
+// The same where a tropical storm winds the clouds up into bands around a clear eye.
+fn storm_density(p: vec3<f32>, height: f32, swirl: Swirl) -> f32 {
+    let d = swirl.distance;
+    let wall = exp(-(d - 1.0) * (d - 1.0) * 1.6);
+    // The eye gets wider towards the top, like a stadium.
+    let eye = 1.0 - smoothstep(0.45 + 0.3 * height, 0.7 + 0.45 * height, d);
+    let storm_edge = 0.4 - 0.3 * swirl.band - 0.35 * wall + 1.3 * eye;
+    let usual_edge = 0.5 - 0.36 * frame.cloudiness + 0.2 * height * height;
+    var thickness = fractal_noise(swirl.origin * 0.013);
+    if swirl.share < 1.0 {
+        thickness = mix(fractal_noise(p.xz * 0.0042 + frame.cloud_drift), thickness, swirl.share);
+    }
+    // Ragged scraps hang down from the base.
+    let billow = value_noise(p.xz * 0.045 + vec2<f32>(p.y * 0.05, -p.y * 0.035));
+    let edge = mix(usual_edge, storm_edge, swirl.share) + billow * 0.12;
+    return smoothstep(0.0, 0.16, thickness - edge) * smoothstep(0.0, 0.25, height + billow * 0.1);
+}
 
 // How thick the cloud is at a point, from 0 to 1.
 fn cloud_density(p: vec3<f32>) -> f32 {
-    let height = (p.y - CLOUD_BASE) / (CLOUD_TOP - CLOUD_BASE);
+    let base = cloud_base();
+    let height = (p.y - base) / (CLOUD_TOP - base);
     if height < 0.0 || height > 1.0 {
         return 0.0;
+    }
+    let swirl = swirl_at(p.xz);
+    if swirl.share > 0.0 {
+        return storm_density(p, height, swirl);
     }
     // This is `fractal_noise`, but it stops once even the finest detail couldn't make
     // the cloud thick enough to see.
@@ -119,14 +217,16 @@ fn deep_clouds(direction: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     if abs(direction.y) < 0.02 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    let to_base = (CLOUD_BASE - eye.y) / direction.y;
+    let base = cloud_base();
+    let to_base = (base - eye.y) / direction.y;
     let to_top = (CLOUD_TOP - eye.y) / direction.y;
     let start = max(min(to_base, to_top), 0.0);
     let end = min(max(to_base, to_top), start + 420.0);
     if end <= start {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    let step = (end - start) / f32(CLOUD_STEPS);
+    let steps = select(CLOUD_STEPS, STORM_STEPS, frame.storm_strength > 0.01);
+    let step = (end - start) / f32(steps);
     let jitter = fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
     // Thin edges light up when the sun is behind them.
     let toward = max(dot(direction, frame.light_direction), 0.0);
@@ -134,13 +234,20 @@ fn deep_clouds(direction: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
 
     var light = vec3<f32>(0.0);
     var through = 1.0;
-    for (var i = 0; i < CLOUD_STEPS; i++) {
+    for (var i = 0; i < steps; i++) {
         let p = eye + direction * (start + (f32(i) + jitter) * step);
         let density = cloud_density(p);
         if density > 0.01 {
             let shade = exp(-1.9 * cloud_density(p + frame.light_direction * 16.0));
-            let height = (p.y - CLOUD_BASE) / (CLOUD_TOP - CLOUD_BASE);
-            let lit = frame.ambient * (0.62 + 0.4 * height) + frame.light_color * 0.55 * shade * silver;
+            let height = (p.y - base) / (CLOUD_TOP - base);
+            var lit = frame.ambient * (0.62 + 0.4 * height) + frame.light_color * 0.55 * shade * silver;
+            let swirl = swirl_at(p.xz);
+            if swirl.share > 0.0 {
+                // Thick bands let little light through, and streaks show which way it turns.
+                let streaks = fractal_noise(swirl.origin * 0.03);
+                let dark = (0.52 + 0.55 * height) * (1.2 - 0.6 * swirl.band) * (0.35 + 1.4 * streaks);
+                lit *= mix(1.0, dark, swirl.share);
+            }
             let blocked = 1.0 - exp(-density * step * 0.07);
             light += lit * blocked * through;
             through *= 1.0 - blocked;
@@ -166,7 +273,7 @@ fn add_fog(color: vec3<f32>, position: vec3<f32>, daylight: f32) -> vec3<f32> {
     let offset = position - frame.camera_position;
     let distance = length(offset.xz);
     let end = frame.view_distance;
-    let haze = 1.0 - exp(-length(offset) * (0.0009 + 0.0065 * frame.precipitation));
+    let haze = 1.0 - exp(-length(offset) * (0.0009 + 0.0065 * frame.precipitation + 0.006 * frame.menace));
     let far = 1.0 - exp(-pow(distance / (end * 0.72), 3.0));
     let edge = smoothstep(end * 0.8, end * 0.97, distance);
     let direction = normalize(vec3<f32>(offset.x, max(offset.y, 0.0) + 0.001, offset.z));

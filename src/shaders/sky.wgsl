@@ -9,7 +9,7 @@ fn fs_sky(in: Fullscreen) -> @location(0) vec4<f32> {
     var color = clear_sky(direction);
 
     let murk = sky_murk(direction);
-    let clear = pow(1.0 - frame.cloudiness, 2.0) * exp(-murk.x - murk.y);
+    let clear = pow(1.0 - frame.cloudiness, 2.0) * exp(-murk.x - murk.y) * (1.0 - storm_bank(direction));
     let night = smoothstep(0.05, -0.2, frame.sun_direction.y) * clear;
     if night > 0.0 && direction.y > 0.0 {
         // Each star sits somewhere inside its own cell of the sky.

@@ -46,6 +46,8 @@ impl Sky {
         // Clouds block direct light and scatter some of it, which turns everything grey.
         let gray = Vec3::new(0.95, 1.0, 1.08) * self.ambient.dot(Vec3::new(0.21, 0.72, 0.07));
         let dimming = 0.9 - 0.4 * weather.precipitation;
+        // Deep in a hurricane it's like dusk, with the sickly green of very thick cloud.
+        let gloom = Vec3::ONE.lerp(Vec3::new(0.76, 0.87, 0.83), weather.menace);
         // Kept gentle by day and night, because bright flashes are hard on the eyes.
         let flash = (self.ambient * 0.45 + Vec3::new(0.03, 0.035, 0.05)) * weather.lightning;
         Self {
@@ -53,7 +55,7 @@ impl Sky {
                 * (1.0 - 0.95 * weather.cloudiness)
                 * (1.0 - 0.7 * weather.fog)
                 * (1.0 - 0.6 * weather.dust),
-            ambient: self.ambient.lerp(gray * dimming, weather.cloudiness.max(weather.fog * 0.8))
+            ambient: self.ambient.lerp(gray * dimming, weather.cloudiness.max(weather.fog * 0.8)) * gloom
                 + flash,
             ..self
         }

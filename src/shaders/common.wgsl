@@ -35,6 +35,14 @@ struct Frame {
     dust: f32,
     // How much hot air shimmers.
     shimmer: f32,
+    // The tropical storm that shapes the clouds: its middle, how strong it is from 0 to 1,
+    // which way round it goes as 1 or -1, and how far it has turned in radians.
+    storm_center: vec2<f32>,
+    storm_strength: f32,
+    storm_hand: f32,
+    storm_turn: f32,
+    // How dark and wild it makes everything around the camera.
+    menace: f32,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;

@@ -20,7 +20,9 @@ const LIFETIME: f64 = 1500.0;
 const LANE: f32 = 4200.0;
 /// Share of the time that there really is one.
 const CHANCE: f32 = 0.75;
-/// Distance from the middle to the strongest wind, in blocks.
+/// How fast the bands of rain turn, in radians per second. They come in pairs.
+pub const TURNING: f64 = 0.15;
+/// Distance from the middle to the strongest wind, in blocks. Matches atmosphere.wgsl.
 pub const EYE_WALL: f32 = 70.0;
 /// Storms further away than this don't matter to anyone.
 const NOTICED_FROM: f32 = 1600.0;
@@ -68,6 +70,11 @@ impl Cyclone {
         }
     }
 
+    /// 1 for storms that turn like those in the north, and -1 for the south.
+    pub fn handedness(&self) -> f32 {
+        if self.id.2 { -1.0 } else { 1.0 }
+    }
+
     pub fn felt(&self, spot: Vec2, clock: f64) -> Felt {
         let offset = spot - self.center;
         // In widths of the eye.
@@ -75,10 +82,10 @@ impl Cyclone {
         if d > 9.0 {
             return Felt::default();
         }
-        let handedness = if self.id.2 { -1.0 } else { 1.0 };
+        let handedness = self.handedness();
         let outside_eye = smoothstep(0.45, 0.95, d);
         // Bands of rain spiral in towards the ring of cloud around the eye.
-        let turned = (clock * 0.05 % TAU) as f32;
+        let turned = (clock * TURNING % TAU) as f32;
         let spiral = 2.0 * offset.to_angle() * handedness + 5.0 * d.ln() + turned;
         let bands = (0.5 + 0.5 * spiral.sin()) * (1.0 - smoothstep(3.5, 7.0, d)) * 0.8;
         let wall = (-(d - 1.0) * (d - 1.0) * 1.6).exp();

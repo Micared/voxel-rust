@@ -25,6 +25,7 @@ mod net;
 mod noise;
 mod party;
 mod player;
+mod reader;
 mod renderer;
 mod save;
 mod scene;
@@ -68,6 +69,7 @@ use mobs::{Herds, Kind, Mobs};
 use net::Link;
 use party::{Action, Guest, Host, News, Peer, Stage, Waiting};
 use player::Player;
+use reader::Reader;
 use renderer::Renderer;
 use save::{Save, Store};
 use scene::Moment;
@@ -211,6 +213,7 @@ struct App {
     storms: Storms,
     eruptions: Eruptions,
     mobs: Mobs,
+    reader: Reader,
     /// Something to tell the player, and the seconds it stays.
     message: (String, f32),
     frame_counter: FrameCounter,
@@ -275,6 +278,7 @@ impl App {
             storms,
             eruptions: Eruptions::new(save.seed ^ save.time_of_day.to_bits(), save.chambers),
             mobs: Mobs::new(save.seed, save.herds),
+            reader: Reader::new(),
             message: (String::new(), 0.0),
             frame_counter: FrameCounter::default(),
             shows_frame_rate: true,
@@ -296,6 +300,7 @@ impl App {
 
     /// Leaves the first screen and goes into a world.
     fn enter(&mut self, store: Store, save: Save) {
+        let reads_world = self.reader.is_open;
         let mut renderer = self.renderer.take();
         if let Some(renderer) = &mut renderer {
             renderer.remove_all_chunks();
@@ -307,6 +312,7 @@ impl App {
             mouse: self.mouse,
             ..Self::playing(store, save)
         };
+        self.reader.is_open = reads_world;
         self.capture_mouse();
         self.update_title();
     }
@@ -787,6 +793,11 @@ impl App {
                 let message = if is_muted { "SOUND OFF" } else { "SOUND ON" };
                 self.message = (message.to_string(), MESSAGE_TIME * 0.4);
             }
+            KeyCode::KeyN => {
+                self.reader.is_open = !self.reader.is_open;
+                let message = if self.reader.is_open { "WORLD READER ON" } else { "WORLD READER OFF" };
+                self.message = (message.to_string(), MESSAGE_TIME * 0.4);
+            }
             KeyCode::KeyV => self.view = self.view.next(),
             KeyCode::F3 => self.shows_frame_rate = !self.shows_frame_rate,
             KeyCode::KeyR if self.guest.is_some() => {
@@ -1013,6 +1024,12 @@ impl App {
         let mut hud = Hud::new(size);
         if self.menu.is_none() {
             self.draw_names(&mut hud, &camera);
+            let friends = self.peers().map(|peer| (peer.name.clone(), peer.position())).collect();
+            let erupting = self.eruptions.sight().map(|sight| sight.middle);
+            self.reader.update(&self.world, &self.storms, erupting, friends, feet, dt);
+            if !self.is_inventory_open {
+                self.reader.draw(&mut hud, feet, self.camera.forward());
+            }
         }
         let party = match (&self.host, &self.guest) {
             (Some(host), _) => host.invitation(),
