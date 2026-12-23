@@ -1,5 +1,5 @@
-//! Draws the world. Each frame goes through these steps: shadow maps, blocks and sky,
-//! water, the glow around bright things, and finally colour adjustment.
+//! Draws the world. Each frame goes through these steps: shadow maps, blocks, clouds, sky,
+//! water, shafts of light, the glow around bright things, and finally colour adjustment.
 
 use std::{collections::HashMap, ops::Range};
 
@@ -10,16 +10,21 @@ use wgpu::util::DeviceExt;
 use crate::{
     camera::Camera,
     chunk::{HEIGHT, SIZE},
-    mesh::{MeshData, Vertex},
-    shadows::{self, CASCADES},
+    hud::HudVertex,
+    mesh::{MeshData, Section, Vertex},
+    shadows::{self, CASCADES, Cascade},
     sky::Sky,
-    textures::{self, Texture},
-    world::VIEW_DISTANCE,
+    storms::{Conditions, ParticleVertex},
+    textures,
+    visibility::{self, Links, SECTIONS},
+    world::{VIEW_DISTANCE, VIEW_RADIUS},
 };
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Holds light much brighter than a screen can show, until the last step.
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Holds a single number from 0 to 1.
+const SHARE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 /// Matches `BLOOM_LEVELS` in final.wgsl.
 const BLOOM_LEVELS: usize = 6;
 
@@ -29,11 +34,33 @@ const BLOCK_SHADER: &str = concat!(
     include_str!("shaders/sway.wgsl"),
     include_str!("shaders/blocks.wgsl"),
 );
+const CLOUD_SHADER: &str = concat!(
+    include_str!("shaders/common.wgsl"),
+    include_str!("shaders/atmosphere.wgsl"),
+    include_str!("shaders/screen.wgsl"),
+    include_str!("shaders/clouds.wgsl"),
+);
+const SKY_SHADER: &str = concat!(
+    include_str!("shaders/common.wgsl"),
+    include_str!("shaders/atmosphere.wgsl"),
+    include_str!("shaders/sky.wgsl"),
+);
+const SHAFT_SHADER: &str = concat!(
+    include_str!("shaders/common.wgsl"),
+    include_str!("shaders/atmosphere.wgsl"),
+    include_str!("shaders/screen.wgsl"),
+    include_str!("shaders/shafts.wgsl"),
+);
 const WATER_SHADER: &str = concat!(
     include_str!("shaders/common.wgsl"),
     include_str!("shaders/atmosphere.wgsl"),
     include_str!("shaders/screen.wgsl"),
     include_str!("shaders/water.wgsl"),
+);
+const PARTICLE_SHADER: &str = concat!(
+    include_str!("shaders/common.wgsl"),
+    include_str!("shaders/atmosphere.wgsl"),
+    include_str!("shaders/particles.wgsl"),
 );
 const FINAL_SHADER: &str = concat!(
     include_str!("shaders/common.wgsl"),
@@ -45,6 +72,7 @@ const SHADOW_SHADER: &str = concat!(
     include_str!("shaders/sway.wgsl"),
     include_str!("shaders/shadow.wgsl"),
 );
+const HUD_SHADER: &str = include_str!("shaders/hud.wgsl");
 const BLOOM_SHADER: &str = include_str!("shaders/bloom.wgsl");
 
 /// What to draw a frame of.
@@ -55,6 +83,7 @@ pub struct Moment<'a> {
     /// From 0 at midnight, through 0.5 at noon, to 1.
     pub time_of_day: f32,
     pub underwater: bool,
+    pub weather: Conditions,
 }
 
 /// Matches `Frame` in common.wgsl.
@@ -72,11 +101,19 @@ struct FrameUniform {
     light_direction: Vec3,
     view_distance: f32,
     light_color: Vec3,
-    padding: f32,
+    cloudiness: f32,
     ambient: Vec3,
-    padding2: f32,
+    wetness: f32,
     viewport: Vec2,
-    padding3: Vec2,
+    snow_cover: f32,
+    precipitation: f32,
+    rain: f32,
+    wind: f32,
+    cloud_drift: Vec2,
+    fog: f32,
+    fog_base: f32,
+    dust: f32,
+    shimmer: f32,
 }
 
 /// Matches `Cascade` in shadow.wgsl.
@@ -85,34 +122,109 @@ struct FrameUniform {
 struct CascadeUniform {
     matrix: Mat4,
     time: f32,
-    padding: [f32; 3],
+    wind: f32,
+    padding: [f32; 2],
 }
+
+/// Where each section's triangles are in the index buffer, from the bottom up.
+type SectionRanges = [Range<u32>; SECTIONS];
 
 /// A chunk's mesh, stored on the graphics card.
 struct ChunkMesh {
     vertex_buffer: wgpu::Buffer,
-    /// Solid triangles first, then water.
+    /// Triangles in daylight first, then those in the dark, then water.
     index_buffer: wgpu::Buffer,
-    solid_count: u32,
-    total_count: u32,
+    lit_count: u32,
+    lit: SectionRanges,
+    dark: SectionRanges,
+    water: SectionRanges,
+    links: [Links; SECTIONS],
 }
 
 impl ChunkMesh {
-    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, indices: Range<u32>) {
+    /// Sends a mesh to the graphics card, unless there's nothing in it.
+    fn new(device: &wgpu::Device, mesh: &MeshData) -> Option<Self> {
+        let indices = [mesh.lit.as_slice(), &mesh.dark, &mesh.water].concat();
         if indices.is_empty() {
-            return;
+            return None;
         }
+        let buffer = |label, contents, usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+        };
+        let lit_count = mesh.lit.len() as u32;
+        let solid_count = lit_count + mesh.dark.len() as u32;
+        // Turns the ends of sections into ranges of the whole buffer.
+        let ranges = |first: u32, end: fn(&Section) -> u32| {
+            std::array::from_fn(|i| {
+                let end_of = |i: usize| first + mesh.sections.get(i).map_or(0, end);
+                (if i == 0 { first } else { end_of(i - 1) })..end_of(i)
+            })
+        };
+        Some(Self {
+            vertex_buffer: buffer(
+                "mesh vertices",
+                bytemuck::cast_slice(&mesh.vertices),
+                wgpu::BufferUsages::VERTEX,
+            ),
+            index_buffer: buffer(
+                "mesh indices",
+                bytemuck::cast_slice(&indices),
+                wgpu::BufferUsages::INDEX,
+            ),
+            lit_count,
+            lit: ranges(0, |section| section.lit_end),
+            dark: ranges(lit_count, |section| section.dark_end),
+            water: ranges(solid_count, |section| section.water_end),
+            links: std::array::from_fn(|i| {
+                mesh.sections.get(i).map_or(Links::ALL, |section| section.links)
+            }),
+        })
+    }
+
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, ranges: impl Iterator<Item = Range<u32>>) {
+        let mut ranges = ranges.filter(|range| !range.is_empty());
+        let Some(mut current) = ranges.next() else {
+            return;
+        };
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(indices, 0, 0..1);
+        for range in ranges {
+            // Join up neighbours to save on separate draws.
+            if range.start == current.end {
+                current.end = range.end;
+            } else {
+                pass.draw_indexed(current, 0, 0..1);
+                current = range;
+            }
+        }
+        pass.draw_indexed(current, 0, 0..1);
+    }
+
+    /// Everything the sun could reach.
+    fn draw_lit(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.draw(pass, std::iter::once(0..self.lit_count));
     }
 }
 
+/// Picks the ranges of the sections that have their bit set.
+fn chosen(ranges: &SectionRanges, sections: u16) -> impl Iterator<Item = Range<u32>> {
+    ranges
+        .iter()
+        .enumerate()
+        .filter(move |(i, _)| sections >> i & 1 == 1)
+        .map(|(_, range)| range.clone())
+}
 /// One shadow map and what's needed to draw it.
 struct ShadowMap {
     target: wgpu::TextureView,
     buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// What was last drawn on it.
+    drawn: Option<Cascade>,
 }
 
 /// Pictures the size of the window that steps pass to each other.
@@ -127,6 +239,10 @@ struct Targets {
     before_water: wgpu::BindGroup,
     after_water: wgpu::BindGroup,
     color_source: wgpu::BindGroup,
+    /// Both of these are half the size of the window.
+    clouds: (wgpu::TextureView, wgpu::BindGroup),
+    shafts: wgpu::TextureView,
+    finish: wgpu::BindGroup,
     /// Each half the size of the one before.
     bloom: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
 }
@@ -135,17 +251,22 @@ struct Layouts {
     frame: wgpu::BindGroupLayout,
     screen: wgpu::BindGroupLayout,
     source: wgpu::BindGroupLayout,
+    finish: wgpu::BindGroupLayout,
 }
 
 struct Pipelines {
     shadow: wgpu::RenderPipeline,
     blocks: wgpu::RenderPipeline,
+    clouds: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
+    shafts: wgpu::RenderPipeline,
     water: wgpu::RenderPipeline,
+    particles: wgpu::RenderPipeline,
     shrink: wgpu::RenderPipeline,
     grow: wgpu::RenderPipeline,
     finish: wgpu::RenderPipeline,
     crosshair: wgpu::RenderPipeline,
+    hud: wgpu::RenderPipeline,
 }
 
 pub struct Scene {
@@ -158,6 +279,15 @@ pub struct Scene {
     shadow_maps: [ShadowMap; CASCADES],
     targets: Targets,
     chunks: HashMap<IVec2, ChunkMesh>,
+    player: Option<ChunkMesh>,
+    is_player_visible: bool,
+    animals: Option<ChunkMesh>,
+    /// Rain, snow and lightning, with the number of corners.
+    particles: Option<(wgpu::Buffer, u32)>,
+    /// Text on top of everything, in the same form.
+    hud: Option<(wgpu::Buffer, u32)>,
+    /// Number of frames drawn so far.
+    frames: u32,
 }
 
 impl Scene {
@@ -213,6 +343,15 @@ impl Scene {
                 "source",
                 &[(fragment, picture(color, flat)), (fragment, smooth)],
             ),
+            finish: layout(
+                device,
+                "finish",
+                &[
+                    (fragment, picture(color, flat)),
+                    (fragment, smooth),
+                    (fragment, picture(color, flat)),
+                ],
+            ),
         };
         let cascade_layout = layout(device, "cascade", &[(wgpu::ShaderStages::VERTEX, uniform)]);
         let pipelines = create_pipelines(device, format, &layouts, &cascade_layout);
@@ -265,6 +404,7 @@ impl Scene {
                 }),
                 bind_group: bind(device, &cascade_layout, &[buffer.as_entire_binding()]),
                 buffer,
+                drawn: None,
             }
         });
 
@@ -297,6 +437,12 @@ impl Scene {
             frame_bind_group,
             shadow_maps,
             chunks: HashMap::new(),
+            player: None,
+            is_player_visible: false,
+            animals: None,
+            particles: None,
+            hud: None,
+            frames: 0,
         }
     }
 
@@ -307,33 +453,34 @@ impl Scene {
 
     /// Sends a chunk's mesh to the graphics card, replacing any earlier one.
     pub fn upload_chunk(&mut self, device: &wgpu::Device, pos: IVec2, mesh: &MeshData) {
-        let indices = [mesh.solid.as_slice(), mesh.water.as_slice()].concat();
-        if indices.is_empty() {
-            self.chunks.remove(&pos);
-            return;
-        }
-        let buffer = |label, contents, usage| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage,
-            })
+        match ChunkMesh::new(device, mesh) {
+            Some(chunk) => self.chunks.insert(pos, chunk),
+            None => self.chunks.remove(&pos),
         };
-        let chunk = ChunkMesh {
-            vertex_buffer: buffer(
-                "chunk vertices",
-                bytemuck::cast_slice(&mesh.vertices),
-                wgpu::BufferUsages::VERTEX,
-            ),
-            index_buffer: buffer(
-                "chunk indices",
-                bytemuck::cast_slice(&indices),
-                wgpu::BufferUsages::INDEX,
-            ),
-            solid_count: mesh.solid.len() as u32,
-            total_count: indices.len() as u32,
-        };
-        self.chunks.insert(pos, chunk);
+    }
+
+    /// Updates the player's model. It always casts a shadow, but through the player's own
+    /// eyes it isn't visible itself.
+    pub fn set_player(&mut self, device: &wgpu::Device, mesh: &MeshData, is_visible: bool) {
+        self.player = ChunkMesh::new(device, mesh);
+        self.is_player_visible = is_visible;
+    }
+
+    /// Updates the models of all animals, which are drawn as one.
+    pub fn set_animals(&mut self, device: &wgpu::Device, mesh: &MeshData) {
+        self.animals = ChunkMesh::new(device, mesh);
+    }
+
+    pub fn set_particles(&mut self, device: &wgpu::Device, vertices: &[ParticleVertex]) {
+        self.particles = corners(device, "particles", vertices);
+    }
+
+    pub fn set_hud(&mut self, device: &wgpu::Device, vertices: &[HudVertex]) {
+        self.hud = corners(device, "hud", vertices);
+    }
+
+    pub fn remove_all_chunks(&mut self) {
+        self.chunks.clear();
     }
 
     pub fn remove_chunk(&mut self, pos: IVec2) {
@@ -341,7 +488,7 @@ impl Scene {
     }
 
     pub fn draw(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         output: &wgpu::TextureView,
@@ -349,8 +496,20 @@ impl Scene {
     ) {
         let viewport = self.size.as_vec2();
         let aspect = viewport.x / viewport.y;
-        let sky = Sky::at(moment.time_of_day);
-        let cascades = shadows::cascades(moment.camera, aspect, sky.light_direction);
+        let weather = moment.weather;
+        let sky = Sky::at(moment.time_of_day).under(&weather);
+        // Shadows further away change too little to redraw them for every frame.
+        let is_due = [true, self.frames % 2 == 0, self.frames % 4 == 1];
+        self.frames = self.frames.wrapping_add(1);
+        let wanted = shadows::cascades(moment.camera, aspect, sky.light_direction);
+        let is_kept: [bool; CASCADES] = std::array::from_fn(|i| {
+            let drawn = self.shadow_maps[i].drawn;
+            !is_due[i] && drawn.is_some_and(|drawn| drawn.is_close_to(&wanted[i]))
+        });
+        let cascades: [Cascade; CASCADES] = std::array::from_fn(|i| match is_kept[i] {
+            true => self.shadow_maps[i].drawn.unwrap_or(wanted[i]),
+            false => wanted[i],
+        });
         let view_projection = moment.camera.view_projection(aspect);
 
         let mut cascade_texels = [0.0; 4];
@@ -369,31 +528,59 @@ impl Scene {
             light_direction: sky.light_direction,
             view_distance: VIEW_DISTANCE,
             light_color: sky.light_color,
-            padding: 0.0,
+            cloudiness: weather.cloudiness,
             ambient: sky.ambient,
-            padding2: 0.0,
+            wetness: weather.wetness,
             viewport,
-            padding3: Vec2::ZERO,
+            snow_cover: weather.snow_cover,
+            precipitation: weather.precipitation,
+            rain: weather.precipitation * (1.0 - weather.snow_share),
+            wind: weather.wind.length(),
+            cloud_drift: weather.cloud_drift,
+            fog: weather.fog,
+            fog_base: weather.fog_base,
+            dust: weather.dust,
+            shimmer: weather.shimmer,
         };
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame));
 
-        for (map, cascade) in self.shadow_maps.iter().zip(&cascades) {
+        for (i, cascade) in cascades.iter().enumerate() {
+            if is_kept[i] {
+                continue;
+            }
+            self.shadow_maps[i].drawn = Some(*cascade);
+            let map = &self.shadow_maps[i];
             let uniform = CascadeUniform {
                 matrix: cascade.matrix,
                 time: moment.time,
-                padding: [0.0; 3],
+                wind: weather.wind.length(),
+                padding: [0.0; 2],
             };
             queue.write_buffer(&map.buffer, 0, bytemuck::bytes_of(&uniform));
             let mut pass = begin_pass(encoder, "shadow", None, Some((&map.target, true)));
             pass.set_pipeline(&self.pipelines.shadow);
             pass.set_bind_group(0, &map.bind_group, &[]);
-            for chunk in self.visible_chunks(cascade.matrix) {
-                chunk.draw(&mut pass, 0..chunk.solid_count);
+            let models = self.player.iter().chain(&self.animals);
+            for chunk in self.chunks_on_map(cascade.matrix).chain(models) {
+                chunk.draw_lit(&mut pass);
             }
         }
 
         let targets = &self.targets;
-        let visible: Vec<&ChunkMesh> = self.visible_chunks(view_projection).collect();
+        // Nearest first, so that less gets drawn only to be covered up again.
+        let visible: Vec<(&ChunkMesh, u16)> = visibility::visible_sections(
+            moment.camera.position,
+            view_projection,
+            VIEW_RADIUS + 1,
+            |pos, section| {
+                self.chunks
+                    .get(&pos)
+                    .map_or(Links::ALL, |chunk| chunk.links[section])
+            },
+        )
+        .into_iter()
+        .filter_map(|(pos, sections)| Some((self.chunks.get(&pos)?, sections)))
+        .collect();
         {
             let mut pass = begin_pass(
                 encoder,
@@ -403,24 +590,51 @@ impl Scene {
             );
             pass.set_bind_group(0, &self.frame_bind_group, &[]);
             pass.set_pipeline(&self.pipelines.blocks);
-            for chunk in &visible {
-                chunk.draw(&mut pass, 0..chunk.solid_count);
+            let player = self.player.as_ref().filter(|_| self.is_player_visible);
+            for chunk in player.into_iter().chain(&self.animals) {
+                chunk.draw_lit(&mut pass);
             }
+            for (chunk, sections) in &visible {
+                let dark = chosen(&chunk.dark, *sections);
+                chunk.draw(&mut pass, chosen(&chunk.lit, *sections).chain(dark));
+            }
+        }
+        {
+            let mut pass = begin_pass(encoder, "clouds", Some((&targets.clouds.0, true)), None);
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            pass.set_bind_group(1, &targets.after_water, &[]);
+            pass.set_pipeline(&self.pipelines.clouds);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let mut pass = begin_pass(
+                encoder,
+                "sky",
+                Some((&targets.color_view, false)),
+                Some((&targets.depth_view, false)),
+            );
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            pass.set_bind_group(1, &targets.clouds.1, &[]);
             pass.set_pipeline(&self.pipelines.sky);
             pass.draw(0..3, 0..1);
         }
 
-        for (from, to) in [
-            (&targets.color, &targets.color_copy),
-            (&targets.depth, &targets.depth_copy),
-        ] {
-            encoder.copy_texture_to_texture(
-                from.as_image_copy(),
-                to.as_image_copy(),
-                from.size(),
-            );
+        let has_water = visible.iter().any(|(chunk, sections)| {
+            chosen(&chunk.water, *sections).any(|range| !range.is_empty())
+        });
+        if has_water {
+            for (from, to) in [
+                (&targets.color, &targets.color_copy),
+                (&targets.depth, &targets.depth_copy),
+            ] {
+                encoder.copy_texture_to_texture(
+                    from.as_image_copy(),
+                    to.as_image_copy(),
+                    from.size(),
+                );
+            }
         }
-        {
+        if has_water || self.particles.is_some() {
             let mut pass = begin_pass(
                 encoder,
                 "water",
@@ -428,11 +642,26 @@ impl Scene {
                 Some((&targets.depth_view, false)),
             );
             pass.set_bind_group(0, &self.frame_bind_group, &[]);
-            pass.set_bind_group(1, &targets.before_water, &[]);
-            pass.set_pipeline(&self.pipelines.water);
-            for chunk in &visible {
-                chunk.draw(&mut pass, chunk.solid_count..chunk.total_count);
+            if has_water {
+                pass.set_bind_group(1, &targets.before_water, &[]);
+                pass.set_pipeline(&self.pipelines.water);
+                for (chunk, sections) in &visible {
+                    chunk.draw(&mut pass, chosen(&chunk.water, *sections));
+                }
             }
+            if let Some((buffer, count)) = &self.particles {
+                pass.set_pipeline(&self.pipelines.particles);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..*count, 0..1);
+            }
+        }
+
+        {
+            let mut pass = begin_pass(encoder, "shafts", Some((&targets.shafts, true)), None);
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            pass.set_bind_group(1, &targets.after_water, &[]);
+            pass.set_pipeline(&self.pipelines.shafts);
+            pass.draw(0..3, 0..1);
         }
 
         for i in 0..BLOOM_LEVELS {
@@ -455,35 +684,30 @@ impl Scene {
         let mut pass = begin_pass(encoder, "finish", Some((output, true)), None);
         pass.set_bind_group(0, &self.frame_bind_group, &[]);
         pass.set_bind_group(1, &targets.after_water, &[]);
-        pass.set_bind_group(2, &targets.bloom[0].1, &[]);
+        pass.set_bind_group(2, &targets.finish, &[]);
         pass.set_pipeline(&self.pipelines.finish);
         pass.draw(0..3, 0..1);
         pass.set_pipeline(&self.pipelines.crosshair);
         pass.draw(0..12, 0..1);
+        if let Some((buffer, count)) = &self.hud {
+            pass.set_pipeline(&self.pipelines.hud);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
     }
 
-    /// Chunks that could show up in a view, leaving out those entirely off one side.
-    fn visible_chunks(&self, view_projection: Mat4) -> impl Iterator<Item = &ChunkMesh> {
+    /// Chunks that could show up on a shadow map.
+    fn chunks_on_map(&self, matrix: Mat4) -> impl Iterator<Item = &ChunkMesh> {
         self.chunks
             .iter()
             .filter(move |(pos, _)| {
-                let corners: [_; 8] = std::array::from_fn(|i| {
-                    let x = (pos.x + (i as i32 & 1)) * SIZE;
-                    let y = (i as i32 >> 1 & 1) * HEIGHT;
-                    let z = (pos.y + (i as i32 >> 2)) * SIZE;
-                    view_projection * Vec3::new(x as f32, y as f32, z as f32).extend(1.0)
-                });
-                let all = |outside: fn(glam::Vec4) -> bool| corners.iter().all(|&c| outside(c));
-                !(all(|c| c.x < -c.w)
-                    || all(|c| c.x > c.w)
-                    || all(|c| c.y < -c.w)
-                    || all(|c| c.y > c.w)
-                    || all(|c| c.z < 0.0))
+                let min = Vec3::new((pos.x * SIZE) as f32, 0.0, (pos.y * SIZE) as f32);
+                let max = min + Vec3::new(SIZE as f32, HEIGHT as f32, SIZE as f32);
+                visibility::is_box_visible(matrix, min, max)
             })
             .map(|(_, chunk)| chunk)
     }
 }
-
 impl Targets {
     fn new(
         device: &wgpu::Device,
@@ -538,7 +762,10 @@ impl Targets {
                 ],
             )
         };
-        let bloom = (1..=BLOOM_LEVELS)
+        let half = (size / 2).max(UVec2::ONE);
+        let clouds = view(&texture("clouds", HDR_FORMAT, half, drawn));
+        let shafts = view(&texture("shafts", SHARE_FORMAT, half, drawn));
+        let bloom: Vec<_> = (1..=BLOOM_LEVELS)
             .map(|level| {
                 let size = (size >> level as u32).max(UVec2::ONE);
                 let view = view(&texture("bloom", HDR_FORMAT, size, drawn));
@@ -553,6 +780,17 @@ impl Targets {
             before_water: screen(&color_copy, &depth_copy),
             after_water: screen(&color, &depth),
             color_source: source(&view(&color)),
+            clouds: (clouds.clone(), source(&clouds)),
+            finish: bind(
+                device,
+                &layouts.finish,
+                &[
+                    wgpu::BindingResource::TextureView(&bloom[0].0),
+                    wgpu::BindingResource::Sampler(sampler),
+                    wgpu::BindingResource::TextureView(&shafts),
+                ],
+            ),
+            shafts,
             bloom,
             color,
             depth,
@@ -560,6 +798,23 @@ impl Targets {
             depth_copy,
         }
     }
+}
+
+/// Sends loose triangles to the graphics card, along with their number of corners.
+fn corners<T: Pod>(
+    device: &wgpu::Device,
+    label: &str,
+    vertices: &[T],
+) -> Option<(wgpu::Buffer, u32)> {
+    if vertices.is_empty() {
+        return None;
+    }
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::cast_slice(vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    Some((buffer, vertices.len() as u32))
 }
 
 /// Starts drawing to a colour picture, a depth picture, or both. Each comes with whether
@@ -667,7 +922,7 @@ fn create_block_textures(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Te
             size: wgpu::Extent3d {
                 width: textures::RESOLUTION,
                 height: textures::RESOLUTION,
-                depth_or_array_layers: Texture::ALL.len() as u32,
+                depth_or_array_layers: textures::count() as u32,
             },
             mip_level_count: textures::MIP_LEVELS,
             sample_count: 1,
@@ -690,8 +945,8 @@ struct Recipe<'a> {
     /// Entry point, output format and blending, or nothing to write only depth.
     fragment: Option<(&'a str, wgpu::TextureFormat, Option<wgpu::BlendState>)>,
     layouts: &'a [Option<&'a wgpu::BindGroupLayout>],
-    /// Whether it draws chunk meshes, or makes up its own corners.
-    draws_chunks: bool,
+    /// What its corners look like in memory, unless it makes up its own.
+    vertices: Option<wgpu::VertexBufferLayout<'static>>,
     cull: Option<wgpu::Face>,
     /// Whether to update the depth picture, and which depths pass.
     depth: Option<(bool, wgpu::CompareFunction)>,
@@ -711,7 +966,8 @@ impl Recipe<'_> {
                 write_mask: wgpu::ColorWrites::ALL,
             })]
         });
-        let chunk_buffers = [Some(Vertex::LAYOUT)];
+        let has_vertices = self.vertices.is_some();
+        let vertex_buffers = [self.vertices];
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(self.label),
             layout: Some(&layout),
@@ -719,7 +975,7 @@ impl Recipe<'_> {
                 module: self.shader,
                 entry_point: Some(self.vertex),
                 compilation_options: Default::default(),
-                buffers: if self.draws_chunks { &chunk_buffers } else { &[] },
+                buffers: if has_vertices { &vertex_buffers } else { &[] },
             },
             primitive: wgpu::PrimitiveState {
                 cull_mode: self.cull,
@@ -761,7 +1017,12 @@ fn create_pipelines(
     };
     let shadow_shader = shader("shadow", SHADOW_SHADER);
     let block_shader = shader("blocks", BLOCK_SHADER);
+    let cloud_shader = shader("clouds", CLOUD_SHADER);
+    let sky_shader = shader("sky", SKY_SHADER);
+    let shaft_shader = shader("shafts", SHAFT_SHADER);
     let water_shader = shader("water", WATER_SHADER);
+    let particle_shader = shader("particles", PARTICLE_SHADER);
+    let hud_shader = shader("hud", HUD_SHADER);
     let bloom_shader = shader("bloom", BLOOM_SHADER);
     let final_shader = shader("final", FINAL_SHADER);
 
@@ -778,11 +1039,13 @@ fn create_pipelines(
         })
     };
     let add = blend(wgpu::BlendFactor::One, wgpu::BlendFactor::One);
+    let fade = blend(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::OneMinusSrcAlpha);
     let invert = blend(wgpu::BlendFactor::OneMinusDst, wgpu::BlendFactor::Zero);
 
     let frame = Some(&layouts.frame);
     let screen = Some(&layouts.screen);
     let source = Some(&layouts.source);
+    let finish = Some(&layouts.finish);
     Pipelines {
         shadow: Recipe {
             label: "shadow",
@@ -790,7 +1053,7 @@ fn create_pipelines(
             vertex: "vs_shadow",
             fragment: None,
             layouts: &[Some(cascade_layout)],
-            draws_chunks: true,
+            vertices: Some(Vertex::LAYOUT),
             cull: back,
             depth: Some((true, nearer)),
         }
@@ -801,18 +1064,40 @@ fn create_pipelines(
             vertex: "vs_block",
             fragment: Some(("fs_block", HDR_FORMAT, None)),
             layouts: &[frame],
-            draws_chunks: true,
+            vertices: Some(Vertex::LAYOUT),
             cull: back,
             depth: Some((true, nearer)),
         }
         .build(device),
+        clouds: Recipe {
+            label: "clouds",
+            shader: &cloud_shader,
+            vertex: "vs_fullscreen",
+            fragment: Some(("fs_clouds", HDR_FORMAT, None)),
+            layouts: &[frame, screen],
+            vertices: None,
+            cull: None,
+            depth: None,
+        }
+        .build(device),
+        shafts: Recipe {
+            label: "shafts",
+            shader: &shaft_shader,
+            vertex: "vs_fullscreen",
+            fragment: Some(("fs_shafts", SHARE_FORMAT, None)),
+            layouts: &[frame, screen],
+            vertices: None,
+            cull: None,
+            depth: None,
+        }
+        .build(device),
         sky: Recipe {
             label: "sky",
-            shader: &block_shader,
+            shader: &sky_shader,
             vertex: "vs_fullscreen",
             fragment: Some(("fs_sky", HDR_FORMAT, None)),
-            layouts: &[frame],
-            draws_chunks: false,
+            layouts: &[frame, source],
+            vertices: None,
             cull: None,
             depth: Some((false, wgpu::CompareFunction::LessEqual)),
         }
@@ -823,10 +1108,21 @@ fn create_pipelines(
             vertex: "vs_water",
             fragment: Some(("fs_water", HDR_FORMAT, None)),
             layouts: &[frame, screen],
-            draws_chunks: true,
+            vertices: Some(Vertex::LAYOUT),
             // Water can be seen from below as well.
             cull: None,
             depth: Some((true, nearer)),
+        }
+        .build(device),
+        particles: Recipe {
+            label: "particles",
+            shader: &particle_shader,
+            vertex: "vs_particle",
+            fragment: Some(("fs_particle", HDR_FORMAT, fade)),
+            layouts: &[frame],
+            vertices: Some(ParticleVertex::LAYOUT),
+            cull: None,
+            depth: Some((false, nearer)),
         }
         .build(device),
         shrink: Recipe {
@@ -835,7 +1131,7 @@ fn create_pipelines(
             vertex: "vs_fullscreen",
             fragment: Some(("fs_shrink", HDR_FORMAT, None)),
             layouts: &[source],
-            draws_chunks: false,
+            vertices: None,
             cull: None,
             depth: None,
         }
@@ -846,7 +1142,7 @@ fn create_pipelines(
             vertex: "vs_fullscreen",
             fragment: Some(("fs_grow", HDR_FORMAT, add)),
             layouts: &[source],
-            draws_chunks: false,
+            vertices: None,
             cull: None,
             depth: None,
         }
@@ -856,8 +1152,19 @@ fn create_pipelines(
             shader: &final_shader,
             vertex: "vs_fullscreen",
             fragment: Some(("fs_final", format, None)),
-            layouts: &[frame, screen, source],
-            draws_chunks: false,
+            layouts: &[frame, screen, finish],
+            vertices: None,
+            cull: None,
+            depth: None,
+        }
+        .build(device),
+        hud: Recipe {
+            label: "hud",
+            shader: &hud_shader,
+            vertex: "vs_hud",
+            fragment: Some(("fs_hud", format, fade)),
+            layouts: &[frame],
+            vertices: Some(HudVertex::LAYOUT),
             cull: None,
             depth: None,
         }
@@ -867,8 +1174,8 @@ fn create_pipelines(
             shader: &final_shader,
             vertex: "vs_crosshair",
             fragment: Some(("fs_crosshair", format, invert)),
-            layouts: &[frame, screen, source],
-            draws_chunks: false,
+            layouts: &[frame, screen, finish],
+            vertices: None,
             cull: None,
             depth: None,
         }
@@ -890,7 +1197,7 @@ mod tests {
     fn take_picture(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        scene: &Scene,
+        scene: &mut Scene,
         moment: &Moment,
         path: &std::path::Path,
     ) {
@@ -942,13 +1249,8 @@ mod tests {
         });
     }
 
-    /// Takes pictures of the world. Run it with the PICTURES environment variable set to
-    /// the folder to save them in.
-    #[test]
-    #[ignore = "writes files and needs a graphics card"]
-    fn take_pictures() {
-        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
-        let folder = std::path::Path::new(&folder);
+    /// Opens the graphics card and loads the world around the start.
+    fn load_world(size: UVec2) -> (wgpu::Device, wgpu::Queue, Scene, World) {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let options = wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -957,13 +1259,18 @@ mod tests {
         let adapter = pollster::block_on(instance.request_adapter(&options)).unwrap();
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-        let mut scene = Scene::new(&device, &queue, FORMAT, SIZE);
+        let clock = Instant::now();
+        let mut scene = Scene::new(&device, &queue, FORMAT, size);
+        println!("prepared the graphics card in {:?}", clock.elapsed());
 
         let mut world = World::new(crate::SEED);
         let start = world.start();
         let mut last_change = Instant::now();
-        while last_change.elapsed() < Duration::from_secs(1) {
+        // Other tests may keep the background threads busy before the first chunk arrives.
+        let mut has_begun = false;
+        while !has_begun || last_change.elapsed() < Duration::from_secs(1) {
             for update in world.update(start, 0.0) {
+                has_begun = true;
                 last_change = Instant::now();
                 match update {
                     MeshUpdate::Upload(pos, mesh) => scene.upload_chunk(&device, pos, &mesh),
@@ -972,6 +1279,527 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        (device, queue, scene, world)
+    }
+
+    /// Times full HD frames from a few places. Run it on its own for steady results.
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn measure_speed() {
+        const FRAMES: u32 = 300;
+        let size = UVec2::new(1920, 1080);
+        let clock = Instant::now();
+        let (device, queue, mut scene, world) = load_world(size);
+        println!("loaded in {:?}", clock.elapsed());
+        // How long one chunk's mesh takes, and the part of it spent on finding links.
+        let middle = world.start().as_ivec3().div_euclid(glam::IVec3::splat(32));
+        let terrain = crate::terrain::Terrain::new(crate::SEED, crate::terrain::EDITION);
+        let around = crate::mesh::Neighborhood::gather(|offset| {
+            let pos = IVec2::new(middle.x, middle.z) + offset;
+            Some(std::sync::Arc::new(terrain.generate(pos)))
+        })
+        .unwrap();
+        let clock = Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(around.mesh(IVec2::ZERO, &HashMap::new(), &Default::default()));
+        }
+        println!("mesh: {:?} per chunk", clock.elapsed() / 20);
+        let chunk = terrain.generate(IVec2::new(middle.x, middle.z));
+        let clock = Instant::now();
+        for i in 0..20 * SECTIONS as i32 {
+            let bottom = glam::IVec3::Y * (i % SECTIONS as i32) * visibility::SECTION_HEIGHT;
+            std::hint::black_box(Links::new(|pos| chunk.get(bottom + pos).is_see_through()));
+        }
+        println!("links: {:?} per chunk", clock.elapsed() / 20);
+        let output = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("output"),
+            size: wgpu::Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        let view = output.create_view(&Default::default());
+
+        let start = world.start();
+        let eye = start + Vec3::Y * 1.6;
+        let above = start + Vec3::Y * 14.0;
+        let shore = start + Vec3::new(72.0, -3.0, 0.0);
+        let rainy = Conditions {
+            cloudiness: 0.9,
+            wetness: 1.0,
+            precipitation: 0.7,
+            ..Default::default()
+        };
+        let clear = Conditions::default();
+        for (name, position, direction, weather) in [
+            ("ground", eye, Vec3::new(1.0, -0.1, -1.0), clear),
+            ("above", above, Vec3::new(-1.0, -0.3, 0.6), clear),
+            ("sky", eye, Vec3::new(1.0, 0.6, -1.0), clear),
+            ("water", shore, Vec3::new(1.0, -0.15, 0.2), clear),
+            ("rain", eye, Vec3::new(1.0, -0.1, -1.0), rainy),
+            ("cave", Vec3::new(-415.5, 35.5, -385.5), Vec3::new(1.0, -0.1, 0.1), clear),
+        ] {
+            let camera = Camera::looking_at(position, position + direction);
+            let mut preparing = Duration::ZERO;
+            let mut clock = Instant::now();
+            // The first few frames only warm up.
+            for i in 0..FRAMES + 20 {
+                if i == 20 {
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    preparing = Duration::ZERO;
+                    clock = Instant::now();
+                }
+                let begun = Instant::now();
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let moment = Moment {
+                    camera: &camera,
+                    time: 20.0 + i as f32 / 60.0,
+                    time_of_day: 0.4,
+                    underwater: false,
+                    weather,
+                };
+                scene.draw(&queue, &mut encoder, &view, &moment);
+                preparing += begun.elapsed();
+                queue.submit([encoder.finish()]);
+            }
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            println!(
+                "{name}: {:.3} ms per frame, {:.3} ms of it preparing",
+                clock.elapsed().as_secs_f32() * 1000.0 / FRAMES as f32,
+                preparing.as_secs_f32() * 1000.0 / FRAMES as f32,
+            );
+        }
+    }
+
+    /// Takes pictures of kinds of land that are far from the start, and of a stream that has
+    /// been running for five minutes.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_land_pictures() {
+        use crate::chunk::Block;
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        let terrain = crate::terrain::Terrain::new(crate::SEED, crate::terrain::EDITION);
+        let start = world.start();
+        let load = |world: &mut World, scene: &mut Scene, viewer: Vec3| {
+            let mut last_change = Instant::now();
+            while last_change.elapsed() < Duration::from_millis(700) {
+                for update in world.update(viewer, 0.0) {
+                    last_change = Instant::now();
+                    match update {
+                        MeshUpdate::Upload(pos, mesh) => scene.upload_chunk(&device, pos, &mesh),
+                        MeshUpdate::Remove(pos) => scene.remove_chunk(pos),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let shoot = |scene: &mut Scene, from: Vec3, target: Vec3, name: &str| {
+            let moment = Moment {
+                camera: &Camera::looking_at(from, target),
+                time: 20.0,
+                time_of_day: 0.42,
+                underwater: false,
+                weather: Conditions::default(),
+            };
+            let path = folder.join(name).with_extension("bmp");
+            take_picture(&device, &queue, scene, &moment, &path);
+        };
+
+        let spring = start + Vec3::new(5.5, 4.0, 6.5);
+        world.place(spring, Vec3::NEG_Y, Block::Water, |_| false);
+        for _ in 0..3000 {
+            for update in world.update(start, 0.1) {
+                if let MeshUpdate::Upload(pos, mesh) = update {
+                    scene.upload_chunk(&device, pos, &mesh);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        load(&mut world, &mut scene, start);
+        let from = spring + Vec3::new(-7.0, 9.0, 9.0);
+        shoot(&mut scene, from, spring - Vec3::Y * 5.0, "stream");
+
+        for (block, away) in [
+            (Block::Lava, 75.0),
+            (Block::Salt, 24.0),
+            (Block::RedSoil, 14.0),
+            (Block::Peat, 14.0),
+            (Block::Gravel, 14.0),
+            (Block::Marble, 22.0),
+            (Block::Slate, 22.0),
+            (Block::Shale, 22.0),
+            (Block::Limestone, 22.0),
+        ] {
+            let found = terrain.find(block);
+            println!("{block:?}: {found:?}, start {start}");
+            let Some(found) = found.map(|pos| pos.as_vec3()) else {
+                continue;
+            };
+            load(&mut world, &mut scene, found);
+            let from = found + Vec3::new(-0.7, 0.5, 0.7) * away;
+            let ground = world.surface(from.x as i32, from.z as i32) as f32;
+            let from = from.with_y(from.y.max(ground + 5.0));
+            shoot(&mut scene, from, found, &format!("land {block:?}"));
+        }
+    }
+
+    /// Takes portraits of every animal, and pictures of an eruption from start to finish.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_animal_pictures() {
+        use crate::{eruptions::Eruptions, mobs::{Herds, Kind, Mobs}};
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        let shoot = |scene: &mut Scene, from: Vec3, target: Vec3, name: &str, time_of_day| {
+            let moment = Moment {
+                camera: &Camera::looking_at(from, target),
+                time: 20.0,
+                time_of_day,
+                underwater: false,
+                weather: Conditions::default(),
+            };
+            take_picture(&device, &queue, scene, &moment, &folder.join(name).with_extension("bmp"));
+        };
+
+        // Up in the air over the start, where nothing is in the way.
+        let stage = world.start() + Vec3::new(0.0, 30.0, 0.0);
+        let mut mobs = Mobs::new(crate::SEED, Herds::default());
+        for (i, kind) in Kind::ALL.into_iter().enumerate() {
+            let spot = stage + Vec3::X * [0.0, 1.9, 3.3, 4.4, 5.3][i];
+            mobs.add(kind, spot, 0.5, false);
+            mobs.add(kind, spot + Vec3::Z * -2.6, 2.3, true);
+        }
+        scene.set_animals(&device, &mobs.mesh(stage));
+        let middle = stage + Vec3::new(1.4, 0.6, 0.0);
+        shoot(&mut scene, middle + Vec3::new(0.6, 0.7, -5.6), middle, "animals back", 0.42);
+        shoot(&mut scene, middle + Vec3::new(-0.4, 0.5, 4.4), middle, "animals other", 0.42);
+        let small = stage + Vec3::new(4.3, 0.25, 0.0);
+        shoot(&mut scene, small + Vec3::new(0.7, 0.4, -1.9), small, "animals small", 0.42);
+
+        // Then some that settled by themselves, after a few minutes of wandering about.
+        let mut wild = Mobs::new(crate::SEED, Herds::default());
+        let mut wanted = Kind::ALL.to_vec();
+        for viewer in crate::mobs::inland(&world, 6).into_iter().chain([world.start()]) {
+            let mut last_change = Instant::now();
+            while last_change.elapsed() < Duration::from_secs(1) {
+                for update in world.update(viewer, 0.0) {
+                    last_change = Instant::now();
+                    match update {
+                        MeshUpdate::Upload(pos, mesh) => scene.upload_chunk(&device, pos, &mesh),
+                        MeshUpdate::Remove(pos) => scene.remove_chunk(pos),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for _ in 0..60 * 60 {
+                wild.update(&world, &[viewer], false, 1.0 / 60.0);
+            }
+            scene.set_animals(&device, &wild.mesh(viewer));
+            wanted.retain(|&kind| {
+                let Some(found) = wild.find(kind, viewer) else {
+                    return true;
+                };
+                let away = if kind == Kind::Bee { 1.6 } else { 4.5 };
+                let from = found + Vec3::new(-0.75, 0.45, 0.6) * away;
+                if world.is_solid_at(from) == Some(false) {
+                    shoot(&mut scene, from, found, &format!("wild {kind:?}"), 0.42);
+                }
+                false
+            });
+        }
+
+        let start = world.start();
+        let vents = world.vents_near(start, 4000.0);
+        let vent = vents
+            .into_iter()
+            .min_by(|a, b| a.top().distance(start).total_cmp(&b.top().distance(start)))
+            .unwrap();
+        println!("volcano at {}", vent.top());
+        let side = Vec3::new(-0.75, 0.0, 0.66);
+        let viewer = vent.top() + side * 110.0;
+        let mut last_change = Instant::now();
+        while last_change.elapsed() < Duration::from_secs(1) {
+            for update in world.update(viewer, 0.0) {
+                last_change = Instant::now();
+                match update {
+                    MeshUpdate::Upload(pos, mesh) => scene.upload_chunk(&device, pos, &mesh),
+                    MeshUpdate::Remove(pos) => scene.remove_chunk(pos),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ground = world.surface(viewer.x as i32, viewer.z as i32) as f32;
+        let from = viewer.with_y(ground.max(vent.top().y - 35.0) + 12.0);
+        let target = vent.top() + Vec3::Y * 12.0;
+        let mut eruptions = Eruptions::new(crate::SEED, Default::default());
+        println!("{}", eruptions.wake(&world, viewer));
+        for step in 0..=75 * 30 {
+            eruptions.update(&mut world, viewer, Vec2::new(3.5, 1.5), 1.0 / 30.0);
+            for update in world.update(viewer, 1.0 / 30.0) {
+                if let MeshUpdate::Upload(pos, mesh) = update {
+                    scene.upload_chunk(&device, pos, &mesh);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            let name = match step {
+                270 => "eruption 9",
+                1050 => "eruption 35",
+                2250 => "eruption 75",
+                _ => continue,
+            };
+            let camera = Camera::looking_at(from, target);
+            let particles = eruptions.particles(&camera);
+            println!("{name}: {} corners", particles.len());
+            let across = Vec3::new(0.66, 0.0, 0.75);
+            let (from_side, foot) = (vent.top() + across * 48.0, vent.top() + across * 22.0);
+            scene.set_particles(&device, &eruptions.particles(&Camera::looking_at(from_side, foot)));
+            shoot(&mut scene, from_side, foot - Vec3::Y * 18.0, &format!("{name} side"), 0.42);
+            scene.set_particles(&device, &particles);
+            shoot(&mut scene, from, target, name, 0.42);
+            if step == 1050 {
+                shoot(&mut scene, from, target, "eruption night", 0.95);
+                let near = vent.top() + side * 32.0 + Vec3::Y * 9.0;
+                let camera = Camera::looking_at(near, vent.top());
+                scene.set_particles(&device, &eruptions.particles(&camera));
+                shoot(&mut scene, near, vent.top() - Vec3::Y * 5.0, "eruption near", 0.42);
+            }
+        }
+    }
+
+    /// Takes pictures of all sorts of weather.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_weather_pictures() {
+        use crate::storms::{Forecast, Storms};
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, world) = load_world(SIZE);
+        let eye = world.start() + Vec3::Y * 1.6;
+        let high = eye + Vec3::Y * 34.0;
+        let ahead = Vec3::new(1.0, -0.08, -1.0);
+        for (name, forecast, position, direction, time_of_day, seconds) in [
+            ("weather fog", Forecast::Fog, eye, ahead, 0.36, 60),
+            ("weather fog above", Forecast::Fog, high, Vec3::new(1.0, -0.35, -1.0), 0.3, 60),
+            ("weather heat", Forecast::HeatWave, eye, ahead, 0.55, 60),
+            ("weather cold", Forecast::ColdSnap, eye, ahead, 0.36, 60),
+            ("weather blizzard", Forecast::Blizzard, eye, ahead, 0.4, 60),
+            ("weather sandstorm", Forecast::Sandstorm, eye, ahead, 0.45, 60),
+            ("weather hail", Forecast::Storm, eye, ahead, 0.45, 60),
+            ("weather hurricane", Forecast::Hurricane, eye, ahead, 0.45, 95),
+            ("weather eye", Forecast::Hurricane, eye, Vec3::new(1.0, 0.35, -1.0), 0.45, 120),
+        ] {
+            let camera = Camera::looking_at(position, position + direction);
+            let mut storms = Storms::new(crate::SEED);
+            storms.set_forecast(forecast);
+            for _ in 0..seconds * 30 {
+                storms.update(&world, position, time_of_day, 1.0 / 30.0);
+            }
+            for _ in 0..6000 {
+                if name != "weather hail" || storms.conditions().hail > 0.3 {
+                    break;
+                }
+                storms.update(&world, position, time_of_day, 1.0 / 30.0);
+            }
+            let weather = storms.conditions();
+            println!(
+                "{name}: {}, fog {:.2}, dust {:.2}, wind {:.0}, pressure {:.0}",
+                weather.name, weather.fog, weather.dust, weather.wind.length(), weather.pressure
+            );
+            scene.set_particles(&device, &storms.particles(&world, &camera));
+            let moment = Moment {
+                camera: &camera,
+                time: 20.0,
+                time_of_day,
+                underwater: false,
+                weather,
+            };
+            let path = folder.join(name).with_extension("bmp");
+            take_picture(&device, &queue, &mut scene, &moment, &path);
+        }
+    }
+
+    /// Takes pictures of a tree that lava has set on fire.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_fire_pictures() {
+        use crate::{chunk::Block, eruptions::Eruptions};
+        use glam::IVec3;
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        let start = world.start().as_ivec3();
+        let wood = (0..500 * 500)
+            .map(|i| start + IVec3::new(i % 500 - 250, 0, i / 500 - 250))
+            .filter_map(|column| {
+                let roof = world.roof(column.x, column.z)?;
+                let mut trunk = (roof - 14..roof).map(|y| column.with_y(y));
+                trunk.find(|&pos| world.block(pos) == Some(Block::Wood))
+            })
+            .min_by_key(|pos| (*pos - start).with_y(0).length_squared())
+            .expect("there are no trees");
+        world.land_lava((wood + IVec3::X).as_vec3() + 0.5, 64, 1200.0);
+        let target = wood.as_vec3() + Vec3::new(0.5, 3.5, 0.5);
+        let from = target + Vec3::new(5.0, 11.0, -6.0);
+        let mut eruptions = Eruptions::new(crate::SEED, Default::default());
+        for step in 0..=20 * 30 {
+            for update in world.update(start.as_vec3(), 1.0 / 30.0) {
+                if let MeshUpdate::Upload(pos, mesh) = update {
+                    scene.upload_chunk(&device, pos, &mesh);
+                }
+            }
+            eruptions.burn(&world, from, 1.0 / 30.0);
+            eruptions.update(&mut world, start.as_vec3(), Vec2::new(2.0, 1.0), 1.0 / 30.0);
+            std::thread::sleep(Duration::from_millis(1));
+            let (name, time_of_day) = match step {
+                120 => ("fire 4", 0.42),
+                300 => ("fire 10", 0.95),
+                600 => ("fire 20", 0.42),
+                _ => continue,
+            };
+            println!("{name}: {} blocks on fire", world.fires_near(from, 200.0).len());
+            let camera = Camera::looking_at(from, target);
+            scene.set_particles(&device, &eruptions.particles(&camera));
+            let moment = Moment {
+                camera: &camera,
+                time: 20.0,
+                time_of_day,
+                underwater: false,
+                weather: Conditions::default(),
+            };
+            take_picture(&device, &queue, &mut scene, &moment, &folder.join(name).with_extension("bmp"));
+        }
+    }
+
+    /// Takes a picture of the example mod. Mods change the land for every other test as well, so
+    /// this only does something when MOD_PICTURE is set, and then it has to run alone.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_mod_picture() {
+        let Ok(folder) = std::env::var("MOD_PICTURE") else {
+            return;
+        };
+        let folder = std::path::Path::new(&folder);
+        let example = folder.join("mods").join("Gemstones");
+        std::fs::create_dir_all(&example).unwrap();
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("mods/_Gemstones");
+        for entry in std::fs::read_dir(source).unwrap() {
+            let file = entry.unwrap().path();
+            std::fs::copy(&file, example.join(file.file_name().unwrap())).unwrap();
+        }
+        crate::mods::load_from(&folder.join("mods"));
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        let start = world.start();
+        let corner = start + Vec3::new(2.5, 4.0, -3.5);
+        let blocks: Vec<_> = crate::mods::blocks().collect();
+        assert_eq!(blocks.len(), 3);
+        for (i, &block) in blocks.iter().enumerate() {
+            let spot = corner + Vec3::X * i as f32;
+            assert!(world.place(spot, Vec3::NEG_Y, block, |_| false));
+        }
+        for _ in 0..80 {
+            for update in world.update(start, 0.0) {
+                if let MeshUpdate::Upload(pos, mesh) = update {
+                    scene.upload_chunk(&device, pos, &mesh);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let eye = corner + Vec3::new(-0.6, -0.4, 4.2);
+        for (name, time_of_day) in [("mod day.bmp", 0.42), ("mod night.bmp", 0.0)] {
+            let moment = Moment {
+                camera: &Camera::looking_at(eye, corner + Vec3::new(1.0, -3.4, 0.0)),
+                time: 20.0,
+                time_of_day,
+                underwater: false,
+                weather: Conditions::default(),
+            };
+            take_picture(&device, &queue, &mut scene, &moment, &folder.join(name));
+        }
+    }
+
+    /// Takes pictures of the first screen and of explosives, in the same way as the one below.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_menu_pictures() {
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        let start = world.start();
+        let corner = start + Vec3::new(2.5, 4.0, -3.5);
+        for offset in [Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::ZERO] {
+            world.place(corner + offset, Vec3::NEG_Y, crate::chunk::Block::Tnt, |_| false);
+        }
+        for _ in 0..80 {
+            for update in world.update(start, 0.0) {
+                if let MeshUpdate::Upload(pos, mesh) = update {
+                    scene.upload_chunk(&device, pos, &mesh);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let eye = corner + Vec3::new(-2.0, -0.6, 3.6);
+        let moment = Moment {
+            camera: &Camera::looking_at(eye, corner - Vec3::Y * 3.0),
+            time: 20.0,
+            time_of_day: 0.42,
+            underwater: false,
+            weather: Conditions::default(),
+        };
+        take_picture(&device, &queue, &mut scene, &moment, &folder.join("explosives.bmp"));
+
+        let names = ["world", "before TNT", "untouched world", "World 2", "Lava Land", "Six", "Seven"];
+        let mut menu = crate::menu::Menu::example(&names);
+        for name in ["menu.bmp", "naming.bmp"] {
+            let mut hud = crate::hud::Hud::new(SIZE);
+            menu.draw(&mut hud, Vec2::new(640.0, 300.0));
+            scene.set_hud(&device, &hud.vertices);
+            take_picture(&device, &queue, &mut scene, &moment, &folder.join(name));
+            menu.start_naming();
+        }
+        menu.start_joining();
+        let mut hud = crate::hud::Hud::new(SIZE);
+        menu.draw(&mut hud, Vec2::new(640.0, 300.0));
+        scene.set_hud(&device, &hud.vertices);
+        take_picture(&device, &queue, &mut scene, &moment, &folder.join("joining.bmp"));
+
+        // Someone from another computer, halfway through a step.
+        let mut friend = crate::player::Player::new(start + Vec3::new(0.5, 0.0, 0.5));
+        for i in 0..40 {
+            let along = Vec3::X * (i as f32 * 0.075);
+            friend.follow(start + Vec3::new(0.5, 0.0, 0.5) + along, true, 1.0 / 60.0);
+        }
+        let mut others = crate::mesh::MeshData::default();
+        let facing = Camera::facing(Vec3::ZERO, 2.0, -0.2);
+        friend.add_to(&mut others, &facing, world.daylight(friend.eye()));
+        scene.set_animals(&device, &others);
+        scene.set_hud(&device, &[]);
+        let moment = Moment {
+            camera: &Camera::looking_at(friend.eye() + Vec3::new(3.4, 1.0, 2.4), friend.eye() - Vec3::Y * 0.6),
+            ..moment
+        };
+        take_picture(&device, &queue, &mut scene, &moment, &folder.join("friend.bmp"));
+    }
+
+    /// Takes pictures of the world. Run it with the PICTURES environment variable set to
+    /// the folder to save them in.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_pictures() {
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        let start = world.start();
 
         // The nearest open water, for a view across it and one from underneath.
         let water = (1..300)
@@ -996,6 +1824,112 @@ mod tests {
             views.push(("reflections", shore, Vec3::new(-1.0, -0.15, 0.2), 0.72, false));
             views.push(("underwater", below, to_start.with_y(0.05), 0.45, true));
         }
+        // The roomiest cave nearby, and the closest way into one.
+        let terrain = crate::terrain::Terrain::new(crate::SEED, crate::terrain::EDITION);
+        let middle = start.as_ivec3() / crate::chunk::SIZE;
+        let mut best = (0, Vec3::ZERO);
+        let mut entrance: Option<Vec3> = None;
+        // The longest view over a lava pool.
+        let mut lava = (0, Vec3::ZERO);
+        let mut lake = (0, Vec3::ZERO);
+        // For each ore, the camera position and target of the clearest view of it.
+        let mut ores: HashMap<String, (usize, Vec3, Vec3)> = HashMap::new();
+        for i in 0..81 {
+            let chunk_pos = IVec2::new(middle.x + i % 9 - 4, middle.z + i / 9 - 4);
+            let chunk = terrain.generate(chunk_pos);
+            let origin = glam::IVec3::new(chunk_pos.x, 0, chunk_pos.y) * crate::chunk::SIZE;
+            for column in 0..32 * 32 {
+                let (x, z) = (column % 32, column / 32);
+                let top = world.surface(origin.x + x, origin.z + z);
+                let is_open = |x, y, z| {
+                    chunk.get(glam::IVec3::new(x, y, z)) == crate::chunk::Block::Air
+                };
+                let at = |y| (origin + glam::IVec3::new(x, y, z)).as_vec3() + 0.5;
+                if is_open(x, top, z)
+                    && entrance.is_none_or(|e| at(top).distance(start) < e.distance(start))
+                {
+                    entrance = Some(at(top));
+                }
+                let melt = (x..32)
+                    .take_while(|&x| {
+                        chunk.get(glam::IVec3::new(x, 11, z)) == crate::chunk::Block::Lava
+                            && is_open(x, 14, z)
+                    })
+                    .count();
+                let shore = crate::caves::LAKE_TOP;
+                let water = (x..32)
+                    .take_while(|&x| {
+                        chunk.get(glam::IVec3::new(x, shore, z)) == crate::chunk::Block::Water
+                            && is_open(x, shore + 3, z)
+                    })
+                    .count();
+                if water > lake.0 {
+                    lake = (water, at(shore + 3));
+                }
+                if melt > lava.0 {
+                    lava = (melt, at(14));
+                }
+                for y in 8..top - 4 {
+                    let name = format!("{:?}", chunk.get(glam::IVec3::new(x, y, z)));
+                    // Look along the wall from five blocks away.
+                    if !(name.ends_with("Ore") || name == "Crystal") || x > 26 || !(1..=5).all(|i| is_open(x + i, y, z)) {
+                        continue;
+                    }
+                    let around = (-3..=3)
+                        .flat_map(|dy| (-3..=3).map(move |dz| (y + dy, z + dz)))
+                        .filter(|&(y, z)| (0..32).contains(&z) && y > 0)
+                        .filter(|&(y, z)| {
+                            format!("{:?}", chunk.get(glam::IVec3::new(x, y, z))) == name
+                        })
+                        .count();
+                    let view = (around, at(y) + Vec3::X * 5.0, at(y));
+                    let best = ores.entry(name).or_insert(view);
+                    if view.0 > best.0 {
+                        *best = view;
+                    }
+                }
+                for y in 8..top - 15 {
+                    let ahead = (x..32).take_while(|&x| is_open(x, y, z)).count();
+                    let above = (y..top).take_while(|&y| is_open(x, y, z)).count();
+                    let score = ahead * above.min(12);
+                    if above > 3 && score > best.0 {
+                        best = (score, at(y + 2));
+                    }
+                }
+            }
+        }
+        println!("cave {best:?}, entrance {entrance:?}, lava {lava:?}, start {start}");
+        // The nearest place where the ground drops away.
+        let ravine = (0..17 * 17 * 64)
+            .map(|i| IVec2::new(i % 136, i / 136) * 4 - 272)
+            .map(|offset| start + Vec3::new(offset.x as f32 + 0.5, 0.0, offset.y as f32 + 0.5))
+            .filter(|p| {
+                let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
+                world.roof(x, z).is_some_and(|roof| roof < world.surface(x, z) - 25)
+            })
+            .min_by(|a, b| a.distance(start).total_cmp(&b.distance(start)));
+        println!("lake {lake:?}, ravine {ravine:?}");
+        if let Some(ravine) = ravine {
+            let top = world.surface(ravine.x as i32, ravine.z as i32) as f32;
+            let from = ravine.with_y(top) + Vec3::new(-14.0, 16.0, 12.0);
+            views.push(("ravine", from, ravine.with_y(top - 8.0) - from, 0.45, false));
+        }
+        if lake.0 > 0 {
+            views.push(("lake", lake.1, Vec3::new(1.0, -0.2, 0.15), 0.5, false));
+        }
+        if lava.0 > 0 {
+            views.push(("lava", lava.1, Vec3::new(1.0, -0.25, 0.1), 0.5, false));
+        }
+        views.push(("cave", best.1, Vec3::new(1.0, -0.1, 0.1), 0.5, false));
+        views.push(("cave at night", best.1, Vec3::new(1.0, -0.1, 0.1), 0.95, false));
+        for (name, (_, from, target)) in &ores {
+            views.push((name, *from, *target - *from, 0.5, false));
+        }
+        if let Some(entrance) = entrance {
+            let from = entrance + Vec3::new(-10.0, 12.0, 10.0);
+            views.push(("entrance", from, entrance - from, 0.45, false));
+        }
+
         for (name, position, direction, time_of_day, underwater) in views {
             let camera = Camera::looking_at(position, position + direction);
             let moment = Moment {
@@ -1003,11 +1937,189 @@ mod tests {
                 time: 20.0,
                 time_of_day,
                 underwater,
+                weather: Conditions::default(),
             };
             let clock = Instant::now();
             let path = folder.join(name).with_extension("bmp");
-            take_picture(&device, &queue, &scene, &moment, &path);
+            take_picture(&device, &queue, &mut scene, &moment, &path);
             println!("{name}: {:?}", clock.elapsed());
+        }
+
+        // The player halfway through a step, from the front and from behind.
+        let mut player = crate::player::Player::new(start + Vec3::new(0.5, 0.0, 0.5));
+        let facing = Camera::looking_at(Vec3::ZERO, Vec3::new(1.0, 0.0, -1.0));
+        let input = crate::controls::Input {
+            ahead: 1.0,
+            ..Default::default()
+        };
+        for _ in 0..50 {
+            player.update(&|pos| world.space(pos), &facing, input, 1.0 / 60.0);
+        }
+        let daylight = world.daylight(player.eye());
+        println!("player eye {}, daylight {daylight}", player.eye());
+        scene.set_player(&device, &player.mesh(&facing, daylight), true);
+        for (name, offset) in [
+            ("player front", Vec3::new(2.6, 0.5, -1.2)),
+            ("player back", Vec3::new(-2.8, 1.3, 2.8)),
+        ] {
+            let camera = Camera::looking_at(player.eye() + offset, player.eye() - Vec3::Y * 0.5);
+            let moment = Moment {
+                camera: &camera,
+                time: 20.0,
+                time_of_day: 0.4,
+                underwater: false,
+                weather: Conditions::default(),
+            };
+            let path = folder.join(name).with_extension("bmp");
+            take_picture(&device, &queue, &mut scene, &moment, &path);
+        }
+
+        // A stone wall with a round window chiselled through it, and a bowl in the ground.
+        let settle = |world: &mut World, scene: &mut Scene, rounds: u32, dt: f32| {
+            for _ in 0..rounds {
+                for update in world.update(start, dt) {
+                    if let MeshUpdate::Upload(pos, mesh) = update {
+                        scene.upload_chunk(&device, pos, &mesh);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        };
+        let corner = start + Vec3::new(-6.0, 0.0, -8.0);
+        for i in 0..20 {
+            let spot = corner + Vec3::new((i % 5) as f32 + 0.5, 6.0, 0.5);
+            world.place(spot, Vec3::NEG_Y, crate::chunk::Block::Stone, |_| false);
+        }
+        for i in 0..900 {
+            let (angle, reach) = (i as f32 * 2.4, (i as f32 / 900.0).sqrt());
+            let aim = Vec3::new(angle.cos(), angle.sin(), 0.0) * reach;
+            let eye = corner + Vec3::new(2.5, 2.0, 4.0) + aim * 1.2;
+            world.chisel(eye, Vec3::NEG_Z);
+            let eye = corner + Vec3::new(2.5 + aim.x * 1.3, 3.0, 3.6 + aim.y * 1.3);
+            if i % 4 == 0 {
+                world.chisel(eye, Vec3::NEG_Y);
+            }
+        }
+        settle(&mut world, &mut scene, 80, 0.0);
+        let eye = corner + Vec3::new(-0.5, 4.5, 7.5);
+        let moment = Moment {
+            camera: &Camera::looking_at(eye, corner + Vec3::new(2.6, 0.9, 1.4)),
+            time: 20.0,
+            time_of_day: 0.42,
+            underwater: false,
+            weather: Conditions::default(),
+        };
+        take_picture(&device, &queue, &mut scene, &moment, &folder.join("chiselled.bmp"));
+
+        // A spring that has been running for a while.
+        let spring = start + Vec3::new(5.5, 4.0, 6.5);
+        world.place(spring, Vec3::NEG_Y, crate::chunk::Block::Water, |_| false);
+        settle(&mut world, &mut scene, 400, 0.1);
+        let young = Moment {
+            camera: &Camera::looking_at(spring + Vec3::new(-5.0, 5.0, 6.0), spring - Vec3::Y * 4.0),
+            ..moment
+        };
+        take_picture(&device, &queue, &mut scene, &young, &folder.join("young stream.bmp"));
+        settle(&mut world, &mut scene, 1800, 0.1);
+        let moment = Moment {
+            camera: &Camera::looking_at(spring + Vec3::new(-5.0, 5.0, 6.0), spring - Vec3::Y * 4.0),
+            ..moment
+        };
+        take_picture(&device, &queue, &mut scene, &moment, &folder.join("eroded.bmp"));
+        let moment = Moment {
+            camera: &Camera::looking_at(spring + Vec3::new(12.0, 7.0, -3.0), spring - Vec3::Y * 4.0),
+            ..moment
+        };
+        take_picture(&device, &queue, &mut scene, &moment, &folder.join("eroded 2.bmp"));
+
+        // Fresh ground hit by lightning, a few seconds later.
+        let spot = start + Vec3::new(6.5, 0.0, -9.5);
+        let top = world.roof(spot.x.floor() as i32, spot.z.floor() as i32).unwrap();
+        let spot = spot.with_y(top as f32 + 0.01);
+        world.strike(spot);
+        for _ in 0..80 {
+            for update in world.update(start, 0.05) {
+                if let MeshUpdate::Upload(pos, mesh) = update {
+                    scene.upload_chunk(&device, pos, &mesh);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let eye = spot + Vec3::new(-3.0, 3.2, 4.0);
+        for (name, time_of_day) in [("struck", 0.45), ("struck at night", 0.95)] {
+            let moment = Moment {
+                camera: &Camera::looking_at(eye, spot),
+                time: 20.0,
+                time_of_day,
+                underwater: false,
+                weather: Conditions::default(),
+            };
+            let path = folder.join(name).with_extension("bmp");
+            take_picture(&device, &queue, &mut scene, &moment, &path);
+        }
+
+        // A rainbow opposite the evening sun, with some text on top.
+        let mut hud = crate::hud::Hud::new(SIZE);
+        hud.text(Vec2::splat(14.0), 3.0, "144 FPS  SLOWEST 8.3 MS");
+        hud.text(Vec2::new(14.0, 50.0), 3.0, "ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 .:-/%");
+        let mut hotbar = crate::hotbar::Hotbar::new();
+        hotbar.press(winit::keyboard::KeyCode::Digit7);
+        hotbar.draw(&mut hud, Some("CHISEL"));
+        scene.set_hud(&device, &hud.vertices);
+        let camera = Camera::looking_at(above, above + Vec3::new(1.0, 0.25, 0.0));
+        let moment = Moment {
+            camera: &camera,
+            time: 20.0,
+            time_of_day: 0.7,
+            underwater: false,
+            weather: Conditions {
+                wetness: 1.0,
+                ..Default::default()
+            },
+        };
+        let path = folder.join("rainbow.bmp");
+        take_picture(&device, &queue, &mut scene, &moment, &path);
+        let mut hud = crate::hud::Hud::new(SIZE);
+        crate::inventory::draw(&mut hud, Vec2::new(560.0, 370.0), 0);
+        hotbar.draw(&mut hud, Some("CHISEL"));
+        scene.set_hud(&device, &hud.vertices);
+        let path = folder.join("inventory.bmp");
+        take_picture(&device, &queue, &mut scene, &moment, &path);
+        scene.set_hud(&device, &[]);
+
+        use crate::storms::{Forecast, Storms};
+        for (name, forecast) in [
+            ("rain", Forecast::Rain),
+            ("storm", Forecast::Storm),
+            ("snow", Forecast::Snow),
+        ] {
+            let eye = player.eye() + Vec3::new(-2.8, 0.6, 2.8);
+            let mut camera = Camera::looking_at(eye, eye + Vec3::new(1.0, -0.12, -1.0));
+            let mut storms = Storms::new(crate::SEED);
+            storms.set_forecast(forecast);
+            for _ in 0..1200 {
+                storms.update(&world, eye, 0.4, 1.0 / 30.0);
+            }
+            // Catch a storm right as lightning strikes.
+            while forecast == Forecast::Storm && storms.conditions().lightning < 0.9 {
+                storms.update(&world, eye, 0.4, 1.0 / 60.0);
+            }
+            if let Some(target) = storms.bolt_target() {
+                camera = Camera::looking_at(eye, target + Vec3::Y * 30.0);
+            }
+            let clock = Instant::now();
+            let particles = storms.particles(&world, &camera);
+            println!("{name}: {} corners in {:?}", particles.len(), clock.elapsed());
+            scene.set_particles(&device, &particles);
+            let moment = Moment {
+                camera: &camera,
+                time: 20.0,
+                time_of_day: 0.4,
+                underwater: false,
+                weather: storms.conditions(),
+            };
+            let path = folder.join(name).with_extension("bmp");
+            take_picture(&device, &queue, &mut scene, &moment, &path);
         }
     }
 }

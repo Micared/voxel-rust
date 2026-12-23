@@ -1,0 +1,21 @@
+# An example of a mod. HOW TO MAKE MODS.txt explains every setting.
+
+[block Ruby Ore]
+texture = ruby ore.png
+glints = yes
+veins = 4
+vein size = 1.5
+found in = Granite, Slate, Marble, Quartzite
+found from = 5
+found to = 70
+
+[block Ruby Block]
+texture = ruby.png
+glints = yes
+sound = glass
+melts = 2044
+
+[block Lantern]
+texture = lantern.png
+light = warm
+sound = glass

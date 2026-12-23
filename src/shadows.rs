@@ -22,6 +22,20 @@ pub struct Cascade {
     pub matrix: Mat4,
     /// Size of one shadow map pixel, in blocks.
     pub texel: f32,
+    /// Middle of the area it covers.
+    center: Vec3,
+    light_direction: Vec3,
+}
+
+impl Cascade {
+    /// Whether a map drawn for this can stand in for `wanted` for a few frames, because
+    /// neither the camera nor the sun has moved much.
+    pub fn is_close_to(&self, wanted: &Cascade) -> bool {
+        // On the map, 1 is the distance from the middle to the edge.
+        let shift = self.matrix.transform_point3(wanted.center).truncate();
+        shift.abs().max_element() < 0.01
+            && self.light_direction.distance(wanted.light_direction) < 0.002
+    }
 }
 
 pub fn cascades(camera: &Camera, aspect: f32, light_direction: Vec3) -> [Cascade; CASCADES] {
@@ -34,11 +48,11 @@ pub fn cascades(camera: &Camera, aspect: f32, light_direction: Vec3) -> [Cascade
         // A sphere around the visible slice keeps its size however the camera turns.
         let half = (end - start) * 0.5;
         let radius = half.hypot(end * corner_slope).ceil();
-        let center = camera.position + camera.forward() * (start + half);
+        let middle = camera.position + camera.forward() * (start + half);
 
         // Moving in whole pixels stops shadow edges from shimmering.
         let texel = 2.0 * radius / RESOLUTION as f32;
-        let mut center = rotation.transform_point3(center);
+        let mut center = rotation.transform_point3(middle);
         center.x = (center.x / texel).floor() * texel;
         center.y = (center.y / texel).floor() * texel;
 
@@ -53,6 +67,8 @@ pub fn cascades(camera: &Camera, aspect: f32, light_direction: Vec3) -> [Cascade
         Cascade {
             matrix: projection * rotation,
             texel,
+            center: middle,
+            light_direction,
         }
     })
 }

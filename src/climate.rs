@@ -2,7 +2,10 @@
 
 use glam::Vec2;
 
-use crate::{geology::Geology, noise::Noise};
+use crate::{
+    geology::{Geology, smoothstep},
+    noise::Noise,
+};
 
 /// Latitude of the world's origin. North is towards negative Z.
 const START_LATITUDE: f32 = 40.0;
@@ -29,6 +32,12 @@ impl Climate {
         self.sea_temperature - (height - Geology::sea_level()).max(0.0) * LAPSE_RATE
     }
 
+    /// Rainfall compared to what air this warm could bring. Around 1 is damp, and below
+    /// half is dry. Cold air holds little water, so it takes little to make it snow.
+    pub fn humidity(&self) -> f32 {
+        self.rainfall / (130.0 * capacity(self.sea_temperature))
+    }
+
     pub fn lerp(self, other: Self, t: f32) -> Self {
         Self {
             sea_temperature: self.sea_temperature
@@ -40,30 +49,49 @@ impl Climate {
 
 #[derive(Clone, Copy)]
 pub struct Weather {
+    edition: u32,
     variation: Noise,
 }
 
+/// What the wind brings from one direction.
+struct Wind {
+    rain: f32,
+    /// How much sea there is on that side, from 0 to 1, where nearby sea counts most.
+    sea: f32,
+}
+
 impl Weather {
-    pub fn new(seed: u32) -> Self {
+    pub fn new(seed: u32, edition: u32) -> Self {
         Self {
+            edition,
             variation: Noise::new(seed.wrapping_add(20)),
         }
     }
 
     pub fn climate(&self, geology: &Geology, p: Vec2) -> Climate {
         let latitude = latitude(p.y);
-        let sea_temperature = 28.0 - 42.0 * latitude.sin().powi(3)
+        let mut sea_temperature = 28.0 - 42.0 * latitude.sin().powi(3)
             + self.variation.fractal(p / 700.0, 2) * 10.0;
 
         // Air circulates in three belts per hemisphere. Winds blow from the east in the
         // tropics and near the poles, and from the west in between.
         let from_east = 0.5 + 0.5 * (6.0 * latitude).sin();
-        let moisture = self.moisture(geology, p, 1.0) * from_east
-            + self.moisture(geology, p, -1.0) * (1.0 - from_east);
+        let (east, west) = (self.wind(geology, p, 1.0), self.wind(geology, p, -1.0));
+        let moisture = east.rain * from_east + west.rain * (1.0 - from_east);
         // Air rises and rains at the equator and near 60 degrees, and sinks dry near 30.
-        let belt = 0.6 + 0.4 * (6.0 * latitude).cos();
-        // Each degree of warmth lets air carry about 7% more water.
-        let capacity = (0.07 * (sea_temperature - 25.0)).exp().clamp(0.22, 1.15);
+        let mut belt = 0.6 + 0.4 * (6.0 * latitude).cos();
+        if self.edition > 1 {
+            // Oceans turn in great circles. In the subtropics that brings cold water to the
+            // west coasts of continents, and so little rain that there are deserts beside
+            // the sea. Nearer the poles it's the other way round.
+            let degrees = latitude.to_degrees();
+            let gyre = (6.0 * (latitude - 40f32.to_radians())).sin()
+                * smoothstep(8.0, 15.0, degrees)
+                * (1.0 - smoothstep(68.0, 75.0, degrees));
+            sea_temperature += gyre * (4.0 * west.sea - 3.0 * east.sea);
+            belt *= 1.0 - 0.6 * west.sea * (-gyre).max(0.0);
+        }
+        let capacity = capacity(sea_temperature);
 
         let variation = 1.0 + self.variation.fractal(p / 450.0 + 77.7, 2) * 1.2;
         Climate {
@@ -75,7 +103,8 @@ impl Weather {
     /// How much rain the wind drops here after travelling from `direction` along X.
     /// It picks up water over the sea and loses it climbing, leaving dry land behind
     /// mountain ranges.
-    fn moisture(&self, geology: &Geology, p: Vec2, direction: f32) -> f32 {
+    fn wind(&self, geology: &Geology, p: Vec2, direction: f32) -> Wind {
+        let mut sea = 0.0;
         let mut carried: f32 = 0.45;
         let mut rain = 0.0;
         let mut previous = None;
@@ -85,6 +114,7 @@ impl Weather {
             let climb = (height - previous.unwrap_or(height)).max(0.0);
             if height <= Geology::sea_level() {
                 carried += (1.0 - carried) * 0.35;
+                sea += (WIND_STEPS + 1 - step) as f32 / 45.0;
             } else {
                 // Plants and soil return some of the rain to the air.
                 carried += (0.5 - carried).max(0.0) * 0.25;
@@ -94,15 +124,36 @@ impl Weather {
             previous = Some(height);
         }
         // Rain falls ahead of the mountains too, so count what's still in the air.
-        rain + carried * 0.45
+        Wind {
+            rain: rain + carried * 0.45,
+            sea,
+        }
     }
 }
 
+/// How much water air can carry. Each degree of warmth adds about 7%.
+fn capacity(temperature: f32) -> f32 {
+    (0.07 * (temperature - 25.0)).exp().clamp(0.22, 1.15)
+}
+
 /// Distance from the equator as an angle in radians, from 0 to a quarter turn.
-fn latitude(z: f32) -> f32 {
+pub fn latitude(z: f32) -> f32 {
     let degrees = START_LATITUDE - z * 90.0 / EQUATOR_TO_POLE;
     // Carrying on past a pole heads back towards the equator.
     degrees.to_radians().sin().asin().abs()
+}
+
+/// The same, but negative in the south.
+pub fn signed_latitude(z: f32) -> f32 {
+    let degrees = START_LATITUDE - z * 90.0 / EQUATOR_TO_POLE;
+    degrees.to_radians().sin().asin()
+}
+
+/// How much more sun ground gets if it faces towards positive Z, compared to facing away.
+/// Between -1 and 1, and nothing at the equator, where the sun passes overhead.
+pub fn sunny_side(z: f32) -> f32 {
+    let towards_equator = latitude(z - 50.0) - latitude(z + 50.0);
+    towards_equator / (100.0 * 90.0 / EQUATOR_TO_POLE).to_radians() * latitude(z).sin()
 }
 
 /// Communities of plants, as ecologists sort them by temperature and rainfall

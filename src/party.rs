@@ -1,0 +1,1679 @@
+//! Playing in someone else's world. Everything happens on the host's computer, which tells the
+//! guests what changed. A guest makes the same land from the same seed, so only the differences
+//! have to be sent.
+//!
+//! What guests do shows up on their own screen right away. Until the host has had its say, news
+//! about those positions is ignored, because it's older than what they just did.
+
+use std::{
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    env, fs,
+    io::Write,
+    process::{Command, Stdio},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use glam::{IVec2, IVec3, Vec3};
+
+use crate::{
+    body::Glide,
+    camera::Camera,
+    chunk::{Block, HEIGHT, SIZE},
+    eruptions::{Chambers, Eruptions, Sight},
+    hotbar::Hotbar,
+    mesh::MeshData,
+    mobs::{Herds, Kind, Mobs, Sighting},
+    mods,
+    net::{Event, HOST, Link, PeerId, spaced_code},
+    player::Player,
+    save::{self, Reader, Save, put_mod_blocks, put_u32},
+    shape::{CELLS, Remains},
+    sound::Effect,
+    storms::{Forecast, Storms},
+    world::{Change, World, bite},
+};
+
+/// Has to go up whenever the messages change, or the land that comes from a seed.
+const VERSION: u32 = 2;
+/// Players in one world, including the host.
+const MOST_PLAYERS: usize = 8;
+/// Longest name of a player, in letters.
+pub const MAX_NAME: usize = 16;
+
+/// Seconds between telling others where everyone is, and what has changed.
+const SNAPSHOT_INTERVAL: f32 = 1.0 / 15.0;
+const CHANGES_INTERVAL: f32 = 0.1;
+/// Water and lava only get told about every so many times, as they never stop moving.
+const LIQUIDS_EVERY: u32 = 3;
+/// How far away guests can change things, in blocks. The host sees them a moment late, so this
+/// has some room to spare.
+const REACH: f32 = 26.0;
+/// How far from the middle of the world anyone can be, in blocks.
+const FURTHEST: i32 = 2_000_000;
+/// Seconds that something waits for the land it's about to load.
+const PATIENCE: f32 = 10.0;
+/// Most things one guest can have waiting, and most animals that one can see.
+const MOST_WAITING: usize = 1000;
+const MOST_ANIMALS: usize = 300;
+/// Steps per block in the positions of animals.
+const FINENESS: f32 = 128.0;
+/// Seconds between fresh looks at how much daylight reaches someone.
+const LIGHT_INTERVAL: f32 = 0.4;
+const EYE_HEIGHT: f32 = 1.62;
+
+/// Sounds of blocks, by the number they're sent with.
+const KNOCKS: [Effect; 8] = [
+    Effect::Stone,
+    Effect::Soil,
+    Effect::Sand,
+    Effect::Wood,
+    Effect::Leaves,
+    Effect::Glass,
+    Effect::Splash,
+    Effect::Hiss,
+];
+
+/// The parts of the game that playing together has to do with.
+pub struct Stage<'a> {
+    pub world: &'a mut World,
+    pub mobs: &'a mut Mobs,
+    pub eruptions: &'a mut Eruptions,
+    pub storms: &'a mut Storms,
+    pub time_of_day: &'a mut f32,
+    pub player: &'a Player,
+    pub camera: &'a Camera,
+}
+
+/// Something that happened, to be shown or heard.
+#[derive(Clone, Debug, PartialEq)]
+pub enum News {
+    Strike(Vec3),
+    Blast(Vec3),
+    Steam(Vec3),
+    /// The sound of a block, and how loud it is.
+    Knock(Vec3, Effect, f32),
+    Tell(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    position: Vec3,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+    swings: u8,
+}
+
+impl Pose {
+    fn of(player: &Player, camera: &Camera) -> Self {
+        Self {
+            position: player.position(),
+            yaw: camera.yaw(),
+            pitch: camera.pitch(),
+            on_ground: player.is_on_ground(),
+            swings: player.swings(),
+        }
+    }
+
+    fn eye(&self) -> Vec3 {
+        self.position + Vec3::Y * EYE_HEIGHT
+    }
+}
+
+/// Something that a guest did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Dig(IVec3),
+    /// With the cell that was hit.
+    Chisel(IVec3),
+    Place(IVec3, Block),
+    Ignite(IVec3),
+    /// Prodded an animal.
+    Prod(u32),
+    /// Woke up a volcano.
+    Wake,
+}
+
+impl Action {
+    /// The block it's about.
+    fn target(&self) -> Option<IVec3> {
+        match *self {
+            Action::Dig(pos) | Action::Place(pos, _) | Action::Ignite(pos) => Some(pos),
+            Action::Chisel(cell) => Some(cell.div_euclid(IVec3::splat(CELLS))),
+            Action::Prod(_) | Action::Wake => None,
+        }
+    }
+
+    /// Every block it might change.
+    fn spots(&self) -> Vec<IVec3> {
+        match *self {
+            Action::Dig(pos) | Action::Place(pos, _) => vec![pos],
+            Action::Chisel(cell) => bite(cell).into_keys().collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum GuestMessage {
+    Hello {
+        version: u32,
+        mods: u64,
+        name: String,
+    },
+    Pose(u32, Pose),
+    Act(u32, Action),
+}
+
+#[derive(Debug, PartialEq)]
+enum HostMessage {
+    /// Has to stay the first one, so that every version understands it.
+    Refuse(String),
+    Welcome {
+        clock: f64,
+        forecast: Forecast,
+        /// The world, just as it would be on disk.
+        save: Vec<u8>,
+    },
+    Joined(PeerId, String),
+    Left(PeerId),
+    /// The number of the guest's last action that this takes into account comes first.
+    Changes(u32, Vec<Change>),
+    Embers(Vec<(IVec3, u8)>),
+    Snapshot(Snapshot),
+    News(News),
+}
+
+/// Where everyone is at some moment.
+#[derive(Debug, PartialEq)]
+struct Snapshot {
+    number: u32,
+    /// Number of the guest's last pose that has arrived.
+    echo: u32,
+    time_of_day: f32,
+    clock: f64,
+    forecast: Forecast,
+    eruption: Option<Sight>,
+    players: Vec<(PeerId, Pose)>,
+    /// Positions of animals are relative to this.
+    near: Vec3,
+    animals: Vec<Sighting>,
+}
+
+fn put_f32s(bytes: &mut Vec<u8>, numbers: impl IntoIterator<Item = f32>) {
+    for number in numbers {
+        bytes.extend(number.to_le_bytes());
+    }
+}
+
+fn put_pos(bytes: &mut Vec<u8>, pos: IVec3) {
+    for number in pos.to_array() {
+        bytes.extend(number.to_le_bytes());
+    }
+}
+
+fn put_text(bytes: &mut Vec<u8>, text: &str) {
+    let text: String = text.chars().filter(char::is_ascii).take(255).collect();
+    bytes.push(text.len() as u8);
+    bytes.extend(text.as_bytes());
+}
+
+fn put_pose(bytes: &mut Vec<u8>, pose: &Pose) {
+    put_f32s(bytes, pose.position.to_array().into_iter().chain([pose.yaw, pose.pitch]));
+    bytes.extend([pose.on_ground as u8, pose.swings]);
+}
+
+fn put_blocks(bytes: &mut Vec<u8>, blocks: impl Iterator<Item = Block>) {
+    let numbers: BTreeSet<u8> = blocks
+        .filter_map(|block| match block {
+            Block::Mod(number) => Some(number),
+            _ => None,
+        })
+        .collect();
+    put_mod_blocks(bytes, numbers);
+}
+
+fn i32_from(reader: &mut Reader) -> Option<i32> {
+    reader.take().map(i32::from_le_bytes)
+}
+
+fn is_in_range(number: i32) -> bool {
+    (-FURTHEST..=FURTHEST).contains(&number)
+}
+
+fn pos_from(reader: &mut Reader) -> Option<IVec3> {
+    let pos = IVec3::new(i32_from(reader)?, i32_from(reader)?, i32_from(reader)?);
+    (is_in_range(pos.x) && is_in_range(pos.z) && (0..HEIGHT).contains(&pos.y)).then_some(pos)
+}
+
+fn point_from(reader: &mut Reader) -> Option<Vec3> {
+    let point = Vec3::new(reader.f32()?, reader.f32()?, reader.f32()?);
+    (point.abs().max_element() <= FURTHEST as f32).then_some(point)
+}
+
+fn pose_from(reader: &mut Reader) -> Option<Pose> {
+    let position = point_from(reader)?;
+    let (yaw, pitch) = (reader.f32()?, reader.f32()?);
+    let [on_ground, swings] = reader.take()?;
+    Some(Pose {
+        position,
+        yaw: yaw % std::f32::consts::TAU,
+        pitch,
+        on_ground: on_ground != 0,
+        swings,
+    })
+}
+
+fn forecast_from(reader: &mut Reader) -> Option<Forecast> {
+    let [number] = reader.take()?;
+    Forecast::ALL.get(number as usize).copied()
+}
+
+fn number_of(forecast: Forecast) -> u8 {
+    let number = Forecast::ALL.iter().position(|&other| other == forecast);
+    number.expect("every forecast has a number") as u8
+}
+
+fn clock_from(reader: &mut Reader) -> Option<f64> {
+    let clock = f64::from_le_bytes(reader.take()?);
+    (0.0..1e12).contains(&clock).then_some(clock)
+}
+
+impl GuestMessage {
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        match self {
+            GuestMessage::Hello { version, mods, name } => {
+                bytes.push(0);
+                put_u32(&mut bytes, *version);
+                bytes.extend(mods.to_le_bytes());
+                put_text(&mut bytes, name);
+            }
+            GuestMessage::Pose(number, pose) => {
+                bytes.push(1);
+                put_u32(&mut bytes, *number);
+                put_pose(&mut bytes, pose);
+            }
+            GuestMessage::Act(number, action) => {
+                bytes.push(2);
+                put_u32(&mut bytes, *number);
+                match *action {
+                    Action::Dig(pos) => {
+                        bytes.push(0);
+                        put_pos(&mut bytes, pos);
+                    }
+                    Action::Chisel(cell) => {
+                        bytes.push(1);
+                        put_pos(&mut bytes, cell);
+                    }
+                    Action::Place(pos, block) => {
+                        bytes.push(2);
+                        put_pos(&mut bytes, pos);
+                        put_blocks(&mut bytes, [block].into_iter());
+                        bytes.extend(save::encode_block(block));
+                    }
+                    Action::Ignite(pos) => {
+                        bytes.push(3);
+                        put_pos(&mut bytes, pos);
+                    }
+                    Action::Prod(id) => {
+                        bytes.push(4);
+                        put_u32(&mut bytes, id);
+                    }
+                    Action::Wake => bytes.push(5),
+                }
+            }
+        }
+        bytes
+    }
+
+    /// Gives nothing if there's anything wrong with it.
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut reader = Reader::new(bytes);
+        let message = match reader.take()? {
+            // Whatever comes after the version may be different in another one.
+            [0] => {
+                let version = reader.u32()?;
+                let mods = u64::from_le_bytes(reader.take()?);
+                let name = reader.text()?.to_string();
+                GuestMessage::Hello { version, mods, name }
+            }
+            [1] => GuestMessage::Pose(reader.u32()?, pose_from(&mut reader)?),
+            [2] => {
+                let number = reader.u32()?;
+                let action = match reader.take()? {
+                    [0] => Action::Dig(pos_from(&mut reader)?),
+                    [1] => {
+                        let mut part = || i32_from(&mut reader);
+                        let cell = IVec3::new(part()?, part()?, part()?);
+                        let most = FURTHEST * CELLS;
+                        let is_good = cell.x.checked_abs()? <= most
+                            && cell.z.checked_abs()? <= most
+                            && (0..HEIGHT * CELLS).contains(&cell.y);
+                        is_good.then_some(Action::Chisel(cell))?
+                    }
+                    [2] => {
+                        let pos = pos_from(&mut reader)?;
+                        reader.mod_blocks()?;
+                        Action::Place(pos, reader.block()?)
+                    }
+                    [3] => Action::Ignite(pos_from(&mut reader)?),
+                    [4] => Action::Prod(reader.u32()?),
+                    [5] => Action::Wake,
+                    _ => return None,
+                };
+                GuestMessage::Act(number, action)
+            }
+            _ => return None,
+        };
+        Some(message)
+    }
+}
+
+impl HostMessage {
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        match self {
+            HostMessage::Refuse(reason) => {
+                bytes.push(0);
+                put_text(&mut bytes, reason);
+            }
+            HostMessage::Welcome { clock, forecast, save } => {
+                bytes.push(1);
+                bytes.extend(clock.to_le_bytes());
+                bytes.push(number_of(*forecast));
+                bytes.extend(save);
+            }
+            HostMessage::Joined(id, name) => {
+                bytes.push(2);
+                put_u32(&mut bytes, *id);
+                put_text(&mut bytes, name);
+            }
+            HostMessage::Left(id) => {
+                bytes.push(3);
+                put_u32(&mut bytes, *id);
+            }
+            HostMessage::Changes(number, changes) => {
+                bytes.push(4);
+                put_u32(&mut bytes, *number);
+                let blocks = changes.iter().map(|change| change.block);
+                let remains = changes.iter().filter_map(|change| change.remains);
+                put_blocks(&mut bytes, blocks.chain(remains.map(|remains| remains.block)));
+                put_u32(&mut bytes, changes.len() as u32);
+                for change in changes {
+                    put_pos(&mut bytes, change.pos);
+                    bytes.extend(save::encode_block(change.block));
+                    bytes.push(change.remains.is_some() as u8);
+                    if let Some(remains) = change.remains {
+                        bytes.extend(save::encode_block(remains.block));
+                        bytes.extend(remains.cells.to_le_bytes());
+                    }
+                }
+            }
+            HostMessage::Embers(embers) => {
+                bytes.push(5);
+                put_u32(&mut bytes, embers.len() as u32);
+                for &(pos, ember) in embers {
+                    put_pos(&mut bytes, pos);
+                    bytes.push(ember);
+                }
+            }
+            HostMessage::Snapshot(snapshot) => {
+                bytes.push(6);
+                snapshot.put(&mut bytes);
+            }
+            HostMessage::News(news) => {
+                bytes.push(7);
+                let (kind, point) = match news {
+                    News::Strike(point) => (0, point),
+                    News::Blast(point) => (1, point),
+                    News::Steam(point) => (2, point),
+                    News::Knock(point, ..) => (3, point),
+                    News::Tell(text) => {
+                        bytes.push(4);
+                        put_text(&mut bytes, text);
+                        return bytes;
+                    }
+                };
+                bytes.push(kind);
+                put_f32s(&mut bytes, point.to_array());
+                if let News::Knock(_, effect, volume) = news {
+                    let number = KNOCKS.iter().position(|other| other == effect);
+                    bytes.push(number.unwrap_or(0) as u8);
+                    put_f32s(&mut bytes, [*volume]);
+                }
+            }
+        }
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut reader = Reader::new(bytes);
+        let message = match reader.take()? {
+            [0] => HostMessage::Refuse(reader.text()?.to_string()),
+            [1] => HostMessage::Welcome {
+                clock: clock_from(&mut reader)?,
+                forecast: forecast_from(&mut reader)?,
+                save: reader.rest().to_vec(),
+            },
+            [2] => HostMessage::Joined(reader.u32()?, reader.text()?.to_string()),
+            [3] => HostMessage::Left(reader.u32()?),
+            [4] => {
+                let number = reader.u32()?;
+                reader.mod_blocks()?;
+                let mut changes = Vec::new();
+                for _ in 0..reader.u32()? {
+                    let (pos, block) = (pos_from(&mut reader)?, reader.block()?);
+                    let remains = match reader.take()? {
+                        [0] => None,
+                        _ => Some(Remains {
+                            block: reader.block()?,
+                            cells: u64::from_le_bytes(reader.take()?),
+                        }),
+                    };
+                    // Only air and liquids fit into the hollow part.
+                    if remains.is_some() && !block.is_see_through() {
+                        return None;
+                    }
+                    changes.push(Change { pos, block, remains });
+                }
+                HostMessage::Changes(number, changes)
+            }
+            [5] => {
+                let mut embers = Vec::new();
+                for _ in 0..reader.u32()? {
+                    let pos = pos_from(&mut reader)?;
+                    let [ember] = reader.take()?;
+                    embers.push((pos, ember));
+                }
+                HostMessage::Embers(embers)
+            }
+            [6] => HostMessage::Snapshot(Snapshot::from(&mut reader)?),
+            [7] => HostMessage::News(match reader.take()? {
+                [0] => News::Strike(point_from(&mut reader)?),
+                [1] => News::Blast(point_from(&mut reader)?),
+                [2] => News::Steam(point_from(&mut reader)?),
+                [3] => {
+                    let point = point_from(&mut reader)?;
+                    let [number] = reader.take()?;
+                    let volume = reader.f32()?.clamp(0.0, 1.0);
+                    News::Knock(point, *KNOCKS.get(number as usize)?, volume)
+                }
+                [4] => News::Tell(reader.text()?.to_string()),
+                _ => return None,
+            }),
+            _ => return None,
+        };
+        Some(message)
+    }
+}
+
+impl Snapshot {
+    fn put(&self, bytes: &mut Vec<u8>) {
+        put_u32(bytes, self.number);
+        put_u32(bytes, self.echo);
+        put_f32s(bytes, [self.time_of_day]);
+        bytes.extend(self.clock.to_le_bytes());
+        bytes.push(number_of(self.forecast));
+        bytes.push(self.eruption.is_some() as u8);
+        if let Some(sight) = self.eruption {
+            for number in [sight.middle.x, sight.middle.y, sight.level] {
+                bytes.extend(number.to_le_bytes());
+            }
+            put_f32s(bytes, [sight.age, sight.fill]);
+        }
+        bytes.push(self.players.len() as u8);
+        for (id, pose) in &self.players {
+            put_u32(bytes, *id);
+            put_pose(bytes, pose);
+        }
+        put_f32s(bytes, self.near.to_array());
+        put_u32(bytes, self.animals.len() as u32);
+        for animal in &self.animals {
+            put_u32(bytes, animal.id);
+            let kind = Kind::ALL.iter().position(|&kind| kind == animal.kind);
+            let kind = kind.expect("every animal has a number") as u8;
+            bytes.push(kind | (animal.is_grazing as u8) << 6 | (animal.on_ground as u8) << 7);
+            for number in ((animal.position - self.near) * FINENESS).to_array() {
+                bytes.extend((number.round() as i16).to_le_bytes());
+            }
+            let turn = (animal.yaw / std::f32::consts::TAU).rem_euclid(1.0);
+            bytes.push((turn * 256.0) as u8);
+        }
+    }
+
+    fn from(reader: &mut Reader) -> Option<Self> {
+        let (number, echo) = (reader.u32()?, reader.u32()?);
+        let time_of_day = reader.f32()?.rem_euclid(1.0);
+        let clock = clock_from(reader)?;
+        let forecast = forecast_from(reader)?;
+        let eruption = match reader.take()? {
+            [0] => None,
+            _ => {
+                let middle = IVec2::new(i32_from(reader)?, i32_from(reader)?);
+                if !is_in_range(middle.x) || !is_in_range(middle.y) {
+                    return None;
+                }
+                let level = i32_from(reader)?.clamp(0, 10_000);
+                let (age, fill) = (reader.f32()?, reader.f32()?);
+                Some(Sight { middle, age, fill, level })
+            }
+        };
+        let mut players = Vec::new();
+        let [count] = reader.take()?;
+        for _ in 0..count {
+            players.push((reader.u32()?, pose_from(reader)?));
+        }
+        let near = point_from(reader)?;
+        let mut animals = Vec::new();
+        for _ in 0..reader.u32()?.min(MOST_ANIMALS as u32) {
+            let id = reader.u32()?;
+            let [kind] = reader.take()?;
+            let mut part = || Some(i16::from_le_bytes(reader.take()?) as f32 / FINENESS);
+            let offset = Vec3::new(part()?, part()?, part()?);
+            let [turn] = reader.take()?;
+            animals.push(Sighting {
+                id,
+                kind: *Kind::ALL.get((kind & 0x3F) as usize)?,
+                position: near + offset,
+                yaw: turn as f32 / 256.0 * std::f32::consts::TAU,
+                is_grazing: kind & 0x40 != 0,
+                on_ground: kind & 0x80 != 0,
+            });
+        }
+        Some(Self {
+            number,
+            echo,
+            time_of_day,
+            clock,
+            forecast,
+            eruption,
+            players,
+            near,
+            animals,
+        })
+    }
+}
+
+/// Someone who plays on another computer.
+pub struct Peer {
+    id: PeerId,
+    pub name: String,
+    pose: Pose,
+    player: Player,
+    glide: Glide,
+    yaw: f32,
+    pitch: f32,
+    daylight: f32,
+    light_timer: f32,
+}
+
+impl Peer {
+    fn new(id: PeerId, name: String, pose: Pose) -> Self {
+        Self {
+            id,
+            name,
+            pose,
+            player: Player::new(pose.position),
+            glide: Glide::new(pose.position),
+            yaw: pose.yaw,
+            pitch: pose.pitch,
+            daylight: 1.0,
+            light_timer: 0.0,
+        }
+    }
+
+    fn set_pose(&mut self, pose: Pose) {
+        if pose.swings != self.pose.swings {
+            self.player.swing_arm();
+        }
+        self.glide.aim(pose.position);
+        self.pose = pose;
+    }
+
+    /// Moves along, and gives the sound of a step if it has taken one.
+    fn update(&mut self, world: &World, dt: f32) -> Option<News> {
+        let position = self.glide.step(dt);
+        self.player.follow(position, self.pose.on_ground, dt);
+        let turned = 1.0 - (-18.0 * dt).exp();
+        let half = std::f32::consts::PI;
+        let turn = (self.pose.yaw - self.yaw + half).rem_euclid(2.0 * half) - half;
+        self.yaw += turn * turned;
+        self.pitch += (self.pose.pitch - self.pitch) * turned;
+        self.light_timer -= dt;
+        if self.light_timer <= 0.0 {
+            self.light_timer = LIGHT_INTERVAL;
+            self.daylight = world.daylight(self.player.eye());
+        }
+        let ground = world.footing(position).filter(|_| self.player.take_step())?;
+        Some(News::Knock(position, Effect::of(ground), 0.13))
+    }
+
+    pub fn position(&self) -> Vec3 {
+        self.player.position()
+    }
+
+    /// Where its name goes.
+    pub fn above_head(&self) -> Vec3 {
+        self.player.position() + Vec3::Y * 2.15
+    }
+
+    pub fn touches(&self, block: IVec3) -> bool {
+        self.player.touches(block)
+    }
+
+    pub fn add_to(&self, mesh: &mut MeshData) {
+        let camera = Camera::facing(self.player.eye(), self.yaw, self.pitch);
+        self.player.add_to(mesh, &camera, self.daylight);
+    }
+}
+
+/// Makes a name fit for showing to others.
+pub fn tidy_name(name: &str) -> String {
+    let letters = name.chars().filter(|&letter| save::is_allowed(letter));
+    let name: String = letters.take(MAX_NAME).collect();
+    name.trim().to_string()
+}
+
+fn name_file() -> Option<std::path::PathBuf> {
+    save::folder().map(|folder| folder.join("player name.txt"))
+}
+
+/// The name that this player used last time, if there was one.
+pub fn saved_name() -> Option<String> {
+    let name = tidy_name(&fs::read_to_string(name_file()?).ok()?);
+    (!name.is_empty()).then_some(name)
+}
+
+pub fn remember_name(name: &str) {
+    let Some(file) = name_file() else {
+        return;
+    };
+    let folder = file.parent().map_or(Ok(()), fs::create_dir_all);
+    if let Err(error) = folder.and_then(|()| fs::write(&file, name)) {
+        eprintln!("could not remember the name: {error}");
+    }
+}
+
+/// Puts some text on the clipboard, and tells whether that worked.
+fn copy(text: &str) -> bool {
+    let program = if cfg!(windows) {
+        "clip"
+    } else if cfg!(target_os = "macos") {
+        "pbcopy"
+    } else if env::var_os("WAYLAND_DISPLAY").is_some() {
+        "wl-copy"
+    } else {
+        "xsel"
+    };
+    let copying = || {
+        let mut child = Command::new(program).stdin(Stdio::piped()).spawn()?;
+        // Closing its input is what makes it finish.
+        child.stdin.take().map_or(Ok(()), |mut input| input.write_all(text.as_bytes()))?;
+        child.wait()
+    };
+    copying().is_ok_and(|status| status.success())
+}
+
+/// One guest, as the host sees it.
+struct Seat {
+    id: PeerId,
+    /// Nothing until it has introduced itself.
+    peer: Option<Peer>,
+    /// Number of the last pose that arrived.
+    last_pose: u32,
+    /// What it did that hasn't been carried out yet, and for how long the first one has waited.
+    waiting: VecDeque<(u32, Action)>,
+    waited: f32,
+    /// Number of the last action that was carried out, and the last one it was told about.
+    done: u32,
+    told: u32,
+    /// Positions that it changed, or tried to.
+    touched: HashSet<IVec3>,
+}
+
+pub struct Host {
+    link: Link,
+    name: String,
+    seed: u32,
+    edition: u32,
+    code: Option<String>,
+    has_failed: bool,
+    seats: Vec<Seat>,
+    /// Everything that glows, as the guests know it.
+    embers: HashMap<IVec3, u8>,
+    changes_timer: f32,
+    rounds: u32,
+    snapshot_timer: f32,
+    snapshots: u32,
+    news: Vec<News>,
+}
+
+impl Host {
+    pub fn new(link: Link, name: String, seed: u32, edition: u32) -> Self {
+        Self {
+            link,
+            name,
+            seed,
+            edition,
+            code: None,
+            has_failed: false,
+            seats: Vec::new(),
+            embers: HashMap::new(),
+            changes_timer: 0.0,
+            rounds: 0,
+            snapshot_timer: 0.0,
+            snapshots: 0,
+            news: Vec::new(),
+        }
+    }
+
+    /// Whether it's no use, because nobody can get through.
+    pub fn has_failed(&self) -> bool {
+        self.has_failed
+    }
+
+    /// What others have to type to join, once that's possible.
+    pub fn invitation(&self) -> Option<String> {
+        let code = self.code.as_ref()?;
+        Some(format!("FRIENDS CAN JOIN WITH {}", spaced_code(code)))
+    }
+
+    /// Puts the code on the clipboard and tells about it.
+    pub fn invite(&self) -> String {
+        match (&self.code, self.invitation()) {
+            (Some(code), Some(invitation)) if copy(&spaced_code(code)) => {
+                format!("{invitation} - COPIED")
+            }
+            (_, Some(invitation)) => invitation,
+            _ => "GETTING READY FOR FRIENDS...".to_string(),
+        }
+    }
+
+    pub fn peers(&self) -> impl Iterator<Item = &Peer> {
+        self.seats.iter().filter_map(|seat| seat.peer.as_ref())
+    }
+
+    fn send(&self, to: PeerId, message: &HostMessage) {
+        self.link.send(to, message.encode().into());
+    }
+
+    /// Sends the same to every guest but one.
+    fn send_others(&self, but: PeerId, message: &HostMessage) {
+        let bytes: Arc<[u8]> = message.encode().into();
+        for peer in self.peers().filter(|peer| peer.id != but) {
+            self.link.send(peer.id, bytes.clone());
+        }
+    }
+
+    /// Tells everyone that something happened.
+    pub fn shout(&self, news: News) {
+        self.send_others(HOST, &HostMessage::News(news));
+    }
+
+    /// Call once per frame. Gives what the host should see and hear of it.
+    pub fn update(&mut self, stage: &mut Stage, dt: f32) -> Vec<News> {
+        while let Some(event) = self.link.poll() {
+            match event {
+                Event::Ready { code, .. } => {
+                    self.code = Some(code);
+                    self.news.push(News::Tell(self.invite()));
+                }
+                Event::Failed(problem) => {
+                    self.has_failed = true;
+                    self.news.push(News::Tell(problem.to_string()));
+                }
+                Event::Opened(id) => self.seats.push(Seat {
+                    id,
+                    peer: None,
+                    last_pose: 0,
+                    waiting: VecDeque::new(),
+                    waited: 0.0,
+                    done: 0,
+                    told: 0,
+                    touched: HashSet::new(),
+                }),
+                Event::Message(id, bytes) => self.receive(id, &bytes, stage),
+                Event::Closed(id) => self.remove(id),
+            }
+        }
+
+        let spots = self.peers().map(|peer| peer.pose.position.floor().as_ivec3());
+        stage.world.set_guests(spots.collect());
+        for peer in self.seats.iter_mut().filter_map(|seat| seat.peer.as_mut()) {
+            self.news.extend(peer.update(stage.world, dt));
+        }
+        for i in 0..self.seats.len() {
+            self.carry_out(i, stage, dt);
+        }
+
+        self.changes_timer += dt;
+        if self.changes_timer >= CHANGES_INTERVAL {
+            self.changes_timer = 0.0;
+            self.rounds = self.rounds.wrapping_add(1);
+            self.send_changes(stage.world, self.rounds.is_multiple_of(LIQUIDS_EVERY));
+        } else if self.seats.iter().any(|seat| seat.done != seat.told) {
+            // Whoever did something shouldn't have to wait.
+            self.send_changes(stage.world, false);
+        }
+        self.snapshot_timer += dt;
+        if self.snapshot_timer >= SNAPSHOT_INTERVAL {
+            self.snapshot_timer %= SNAPSHOT_INTERVAL;
+            self.send_snapshots(stage);
+        }
+        std::mem::take(&mut self.news)
+    }
+
+    fn remove(&mut self, id: PeerId) {
+        let Some(i) = self.seats.iter().position(|seat| seat.id == id) else {
+            return;
+        };
+        if let Some(peer) = self.seats.remove(i).peer {
+            self.send_others(id, &HostMessage::Left(id));
+            self.news.push(News::Tell(format!("{} LEFT", peer.name)));
+        }
+    }
+
+    fn receive(&mut self, id: PeerId, bytes: &[u8], stage: &mut Stage) {
+        let Some(i) = self.seats.iter().position(|seat| seat.id == id) else {
+            return;
+        };
+        match GuestMessage::decode(bytes) {
+            Some(GuestMessage::Hello { version, mods, name }) => {
+                if self.seats[i].peer.is_none() {
+                    self.greet(i, version, mods, &name, stage);
+                }
+            }
+            Some(GuestMessage::Pose(number, pose)) => {
+                let seat = &mut self.seats[i];
+                // They can overtake each other on the way.
+                if let Some(peer) = &mut seat.peer
+                    && number > seat.last_pose
+                {
+                    seat.last_pose = number;
+                    peer.set_pose(pose);
+                }
+            }
+            Some(GuestMessage::Act(number, action)) => {
+                let seat = &mut self.seats[i];
+                if seat.peer.is_some() && seat.waiting.len() < MOST_WAITING {
+                    seat.waiting.push_back((number, action));
+                }
+            }
+            None => {
+                self.link.hang_up(id);
+                self.remove(id);
+            }
+        }
+    }
+
+    /// Lets a new guest in, or explains why not.
+    fn greet(&mut self, i: usize, version: u32, mods: u64, name: &str, stage: &mut Stage) {
+        let id = self.seats[i].id;
+        let problem = if version != VERSION {
+            Some("YOU AND THE HOST NEED THE SAME VERSION OF THE GAME")
+        } else if mods != mods::fingerprint() {
+            Some("YOU AND THE HOST NEED THE SAME MODS")
+        } else if self.peers().count() + 1 >= MOST_PLAYERS {
+            Some("THE HOST'S WORLD IS FULL")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            self.send(id, &HostMessage::Refuse(problem.to_string()));
+            self.link.hang_up(id);
+            self.seats.remove(i);
+            return;
+        }
+
+        let name = match tidy_name(name) {
+            name if name.is_empty() => "FRIEND".to_string(),
+            name => name,
+        };
+        let is_taken = |name: &str| self.name == name || self.peers().any(|peer| peer.name == name);
+        let numbered = (2..).map(|i| format!("{name} {i}"));
+        let name = [name.clone()].into_iter().chain(numbered).find(|name| !is_taken(name));
+        let name = name.expect("there are plenty of numbers");
+
+        let (slots, selected) = Hotbar::new().contents();
+        let save = Save {
+            edition: self.edition,
+            seed: self.seed,
+            time_of_day: *stage.time_of_day,
+            // Right where the host is, so nobody has to look for each other.
+            position: stage.player.position(),
+            looking: stage.camera.forward(),
+            is_flying: false,
+            slots,
+            selected,
+            changes: stage.world.changes(),
+            herds: Herds::default(),
+            chambers: Chambers::new(),
+        };
+        self.send(
+            id,
+            &HostMessage::Welcome {
+                clock: stage.storms.clock(),
+                forecast: stage.storms.forecast(),
+                save: save.encode(),
+            },
+        );
+        let embers = self.embers.iter().map(|(&pos, &ember)| (pos, ember));
+        self.send(id, &HostMessage::Embers(embers.collect()));
+        self.send(id, &HostMessage::Joined(HOST, self.name.clone()));
+        for peer in self.peers() {
+            self.send(id, &HostMessage::Joined(peer.id, peer.name.clone()));
+        }
+        self.send_others(id, &HostMessage::Joined(id, name.clone()));
+        self.news.push(News::Tell(format!("{name} JOINED")));
+        let pose = Pose::of(stage.player, stage.camera);
+        self.seats[i].peer = Some(Peer::new(id, name, pose));
+    }
+
+    /// Does whatever a guest did, as soon as the land there has loaded.
+    fn carry_out(&mut self, i: usize, stage: &mut Stage, dt: f32) {
+        self.seats[i].waited += dt;
+        while let Some(&(number, action)) = self.seats[i].waiting.front() {
+            let chunk = action.target().map(|pos| IVec2::new(pos.x, pos.z).div_euclid(IVec2::splat(SIZE)));
+            let is_ready = chunk.is_none_or(|chunk| stage.world.is_loaded(chunk));
+            if !is_ready && self.seats[i].waited < PATIENCE {
+                return;
+            }
+            self.act(i, action, stage);
+            let seat = &mut self.seats[i];
+            seat.waiting.pop_front();
+            (seat.waited, seat.done) = (0.0, number);
+            // Even if nothing came of it, the guest has to hear what's there now.
+            seat.touched.extend(action.spots());
+        }
+        self.seats[i].waited = 0.0;
+    }
+
+    fn act(&mut self, i: usize, action: Action, stage: &mut Stage) {
+        let Some(peer) = &self.seats[i].peer else {
+            return;
+        };
+        let (id, eye, feet) = (peer.id, peer.pose.eye(), peer.pose.position);
+        let is_too_far = |pos: IVec3| (pos.as_vec3() + 0.5).distance(eye) > REACH;
+        if action.target().is_some_and(is_too_far) {
+            return;
+        }
+        let mut knock = None;
+        match action {
+            Action::Dig(pos) => {
+                let block = stage.world.dig_at(pos);
+                knock = block.map(|block| (pos, block, 0.5));
+            }
+            Action::Chisel(cell) => {
+                let block = stage.world.chisel_at(cell).filter(|&block| block != Block::Air);
+                knock = action.target().zip(block).map(|(pos, block)| (pos, block, 0.25));
+            }
+            Action::Place(pos, block) => {
+                let is_taken = |pos| {
+                    let mut others = self.peers().filter(|peer| peer.id != id);
+                    stage.player.touches(pos)
+                        || stage.mobs.touches(pos)
+                        || others.any(|peer| peer.touches(pos))
+                };
+                if stage.world.place_at(pos, block, is_taken) {
+                    knock = Some((pos, block, 0.45));
+                }
+            }
+            Action::Ignite(pos) => {
+                stage.world.ignite_at(pos);
+            }
+            Action::Prod(animal) => stage.mobs.startle(animal, eye),
+            Action::Wake => {
+                let was_quiet = stage.eruptions.sight().is_none();
+                let text = stage.eruptions.wake(stage.world, feet);
+                if was_quiet && stage.eruptions.sight().is_some() {
+                    self.news.push(News::Tell(text.clone()));
+                }
+                self.send(id, &HostMessage::News(News::Tell(text)));
+            }
+        }
+        if let Some((pos, block, volume)) = knock {
+            let news = News::Knock(pos.as_vec3() + 0.5, Effect::of(block), volume);
+            self.send_others(id, &HostMessage::News(news.clone()));
+            self.news.push(news);
+        }
+    }
+
+    fn send_changes(&mut self, world: &mut World, with_liquids: bool) {
+        let changes = world.take_changes(with_liquids);
+        if self.peers().next().is_none() {
+            // Whoever joins gets the whole world anyway, but not what glows.
+            if with_liquids {
+                self.embers = world.embers();
+            }
+            return;
+        }
+        let known: HashSet<IVec3> = changes.iter().map(|change| change.pos).collect();
+        for seat in self.seats.iter_mut().filter(|seat| seat.peer.is_some()) {
+            let own = std::mem::take(&mut seat.touched);
+            let own = own.into_iter().filter(|pos| !known.contains(pos));
+            let mut changes = changes.clone();
+            changes.extend(own.filter_map(|pos| world.change_at(pos)));
+            if !changes.is_empty() || seat.done != seat.told {
+                seat.told = seat.done;
+                let message = HostMessage::Changes(seat.done, changes);
+                self.link.send(seat.id, message.encode().into());
+            }
+        }
+
+        if with_liquids {
+            let embers = world.embers();
+            let gone = self.embers.keys().filter(|pos| !embers.contains_key(pos));
+            let mut news: Vec<(IVec3, u8)> = gone.map(|&pos| (pos, 0)).collect();
+            let is_new = |(pos, ember): &(&IVec3, &u8)| self.embers.get(pos) != Some(ember);
+            news.extend(embers.iter().filter(is_new).map(|(&pos, &ember)| (pos, ember)));
+            if !news.is_empty() {
+                self.send_others(HOST, &HostMessage::Embers(news));
+            }
+            self.embers = embers;
+        }
+    }
+
+    fn send_snapshots(&mut self, stage: &Stage) {
+        self.snapshots += 1;
+        let host = (HOST, Pose::of(stage.player, stage.camera));
+        for seat in &self.seats {
+            let Some(peer) = &seat.peer else {
+                continue;
+            };
+            let others = self.peers().filter(|other| other.id != peer.id);
+            let near = peer.pose.position;
+            let mut animals = stage.mobs.sightings(near);
+            animals.truncate(MOST_ANIMALS);
+            let snapshot = Snapshot {
+                number: self.snapshots,
+                echo: seat.last_pose,
+                time_of_day: *stage.time_of_day,
+                clock: stage.storms.clock(),
+                forecast: stage.storms.forecast(),
+                eruption: stage.eruptions.sight(),
+                players: [host].into_iter().chain(others.map(|other| (other.id, other.pose))).collect(),
+                near,
+                animals,
+            };
+            self.link.send_loose(seat.id, HostMessage::Snapshot(snapshot).encode());
+        }
+    }
+}
+
+/// How joining is going.
+pub enum Waiting {
+    Still,
+    /// It worked, and this is the world, with the clock and forecast of its weather.
+    In(Box<(Save, f64, Forecast)>),
+    Failed(String),
+}
+
+pub struct Guest {
+    link: Link,
+    name: String,
+    /// Everyone's names, including those who haven't been seen yet.
+    names: HashMap<PeerId, String>,
+    peers: Vec<Peer>,
+    /// Positions that this player changed, with the number of the last action that did.
+    pending: HashMap<IVec3, u32>,
+    actions: u32,
+    pose_timer: f32,
+    poses: u32,
+    /// When the latest poses were sent.
+    sent: VecDeque<(u32, Instant)>,
+    ping: Option<Duration>,
+    last_snapshot: u32,
+    /// The host's time of day.
+    time_of_day: Option<f32>,
+}
+
+impl Guest {
+    pub fn new(link: Link, name: String) -> Self {
+        Self {
+            link,
+            name,
+            names: HashMap::new(),
+            peers: Vec::new(),
+            pending: HashMap::new(),
+            actions: 0,
+            pose_timer: 0.0,
+            poses: 0,
+            sent: VecDeque::new(),
+            ping: None,
+            last_snapshot: 0,
+            time_of_day: None,
+        }
+    }
+
+    pub fn peers(&self) -> impl Iterator<Item = &Peer> {
+        self.peers.iter()
+    }
+
+    /// Time for something to get to the host and back.
+    pub fn ping(&self) -> Option<Duration> {
+        self.ping
+    }
+
+    /// Call once per frame until it gives a world.
+    pub fn wait(&mut self) -> Waiting {
+        while let Some(event) = self.link.poll() {
+            match event {
+                Event::Opened(_) => {
+                    let hello = GuestMessage::Hello {
+                        version: VERSION,
+                        mods: mods::fingerprint(),
+                        name: self.name.clone(),
+                    };
+                    self.link.send(HOST, hello.encode().into());
+                }
+                Event::Message(_, bytes) => match HostMessage::decode(&bytes) {
+                    Some(HostMessage::Refuse(reason)) => return Waiting::Failed(reason),
+                    Some(HostMessage::Welcome { clock, forecast, save }) => {
+                        return match Save::decode(&save) {
+                            Some(save) => Waiting::In(Box::new((save, clock, forecast))),
+                            None => Waiting::Failed("THE HOST'S WORLD CAN'T BE READ".to_string()),
+                        };
+                    }
+                    // Anything else is too early to be of use.
+                    _ => {}
+                },
+                Event::Closed(_) => return Waiting::Failed("THE HOST HUNG UP".to_string()),
+                Event::Failed(problem) => return Waiting::Failed(problem.to_string()),
+                Event::Ready { .. } => {}
+            }
+        }
+        Waiting::Still
+    }
+
+    /// Tells the host what this player did. It should already be done here.
+    pub fn act(&mut self, action: Action) {
+        self.actions += 1;
+        for pos in action.spots() {
+            self.pending.insert(pos, self.actions);
+        }
+        let message = GuestMessage::Act(self.actions, action);
+        self.link.send(HOST, message.encode().into());
+    }
+
+    /// Call once per frame. Gives what the player should see and hear of it, or why it's over.
+    pub fn update(&mut self, stage: &mut Stage, dt: f32) -> Result<Vec<News>, &'static str> {
+        let mut news = Vec::new();
+        while let Some(event) = self.link.poll() {
+            match event {
+                Event::Message(_, bytes) => match HostMessage::decode(&bytes) {
+                    Some(message) => self.receive(message, stage, &mut news),
+                    None => return Err("THE HOST SENT SOMETHING STRANGE"),
+                },
+                Event::Closed(_) => return Err("THE CONNECTION TO THE HOST ENDED"),
+                Event::Failed(problem) => return Err(problem),
+                Event::Opened(_) | Event::Ready { .. } => {}
+            }
+        }
+
+        stage.mobs.follow(stage.world, dt);
+        for peer in &mut self.peers {
+            news.extend(peer.update(stage.world, dt));
+        }
+        if let Some(target) = self.time_of_day {
+            let now = &mut *stage.time_of_day;
+            let behind = (target - *now + 0.5).rem_euclid(1.0) - 0.5;
+            *now = (*now + behind * (1.0 - (-5.0 * dt).exp())).rem_euclid(1.0);
+        }
+
+        self.pose_timer += dt;
+        if self.pose_timer >= SNAPSHOT_INTERVAL {
+            self.pose_timer %= SNAPSHOT_INTERVAL;
+            self.poses += 1;
+            self.sent.push_back((self.poses, Instant::now()));
+            if self.sent.len() > 100 {
+                self.sent.pop_front();
+            }
+            let message = GuestMessage::Pose(self.poses, Pose::of(stage.player, stage.camera));
+            self.link.send_loose(HOST, message.encode());
+        }
+        Ok(news)
+    }
+
+    fn receive(&mut self, message: HostMessage, stage: &mut Stage, news: &mut Vec<News>) {
+        match message {
+            HostMessage::Refuse(_) | HostMessage::Welcome { .. } => {}
+            HostMessage::Joined(id, name) => {
+                // Those who were already there come with the first snapshot.
+                if self.last_snapshot > 0 {
+                    news.push(News::Tell(format!("{name} JOINED")));
+                }
+                self.names.insert(id, name);
+            }
+            HostMessage::Left(id) => {
+                self.peers.retain(|peer| peer.id != id);
+                if let Some(name) = self.names.remove(&id) {
+                    news.push(News::Tell(format!("{name} LEFT")));
+                }
+            }
+            HostMessage::Changes(done, changes) => {
+                self.pending.retain(|_, number| *number > done);
+                for change in changes {
+                    if !self.pending.contains_key(&change.pos) {
+                        stage.world.apply(change);
+                    }
+                }
+            }
+            HostMessage::Embers(embers) => {
+                for (pos, ember) in embers {
+                    stage.world.set_ember(pos, ember);
+                }
+            }
+            HostMessage::Snapshot(snapshot) => {
+                if snapshot.number > self.last_snapshot {
+                    self.last_snapshot = snapshot.number;
+                    self.show(snapshot, stage, news);
+                }
+            }
+            HostMessage::News(heard) => news.push(heard),
+        }
+    }
+
+    fn show(&mut self, snapshot: Snapshot, stage: &mut Stage, news: &mut Vec<News>) {
+        while let Some(&(number, sent)) = self.sent.front()
+            && number <= snapshot.echo
+        {
+            self.sent.pop_front();
+            if number == snapshot.echo {
+                let latest = sent.elapsed();
+                self.ping = Some(self.ping.map_or(latest, |ping| (ping * 7 + latest) / 8));
+            }
+        }
+        self.time_of_day = Some(snapshot.time_of_day);
+        stage.storms.follow(snapshot.clock, snapshot.forecast);
+        if stage.eruptions.follow(stage.world, snapshot.eruption) {
+            news.push(News::Tell("THE GROUND IS RUMBLING".to_string()));
+        }
+        stage.mobs.set_sightings(&snapshot.animals);
+        self.peers
+            .retain(|peer| snapshot.players.iter().any(|(id, _)| *id == peer.id));
+        for (id, pose) in snapshot.players {
+            if let Some(peer) = self.peers.iter_mut().find(|peer| peer.id == id) {
+                peer.set_pose(pose);
+            } else if let Some(name) = self.names.get(&id) {
+                self.peers.push(Peer::new(id, name.clone(), pose));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{terrain::EDITION, world::Role};
+
+    /// One player's side of the game.
+    struct Side {
+        world: World,
+        mobs: Mobs,
+        eruptions: Eruptions,
+        storms: Storms,
+        time_of_day: f32,
+        player: Player,
+        camera: Camera,
+    }
+
+    impl Side {
+        fn new(save: Save, role: Role) -> Self {
+            let mut world = World::with_changes(save.seed, save.edition, save.changes);
+            world.set_role(role);
+            let player = Player::new(save.position);
+            Self {
+                world,
+                mobs: Mobs::new(save.seed, save.herds),
+                eruptions: Eruptions::new(save.seed, save.chambers),
+                storms: Storms::new(save.seed),
+                time_of_day: save.time_of_day,
+                camera: Camera::looking_at(player.eye(), player.eye() + save.looking),
+                player,
+            }
+        }
+
+        fn stage(&mut self) -> Stage<'_> {
+            Stage {
+                world: &mut self.world,
+                mobs: &mut self.mobs,
+                eruptions: &mut self.eruptions,
+                storms: &mut self.storms,
+                time_of_day: &mut self.time_of_day,
+                player: &self.player,
+                camera: &self.camera,
+            }
+        }
+    }
+
+    struct Game {
+        host: Host,
+        guest: Guest,
+        here: Side,
+        there: Side,
+        /// What the guest heard.
+        news: Vec<News>,
+    }
+
+    const DT: f32 = 1.0 / 60.0;
+
+    impl Game {
+        fn new() -> Self {
+            let world = World::new(crate::SEED);
+            let (slots, selected) = Hotbar::new().contents();
+            let save = Save {
+                edition: EDITION,
+                seed: crate::SEED,
+                time_of_day: 0.6,
+                position: world.start() + Vec3::new(0.5, 0.1, 0.5),
+                looking: Vec3::X,
+                is_flying: false,
+                slots,
+                selected,
+                changes: Default::default(),
+                herds: Herds::default(),
+                chambers: Chambers::new(),
+            };
+            let mut here = Side::new(save, Role::Host);
+            // Something from before the guest came.
+            let old = here.player.position().floor().as_ivec3() + IVec3::new(3, 2, 0);
+            let feet = here.player.position();
+            wait_for(|| {
+                here.world.update(feet, DT);
+                here.world.place_at(old, Block::Marble, |_| false)
+            });
+
+            let (host, guest) = Link::local_pair();
+            let mut host = Host::new(host, "HOST".to_string(), crate::SEED, EDITION);
+            let mut guest = Guest::new(guest, "Sam!".to_string());
+            let mut welcome = None;
+            wait_for(|| {
+                here.world.update(feet, DT);
+                host.update(&mut here.stage(), DT);
+                match guest.wait() {
+                    Waiting::Still => {}
+                    Waiting::In(world) => welcome = Some(world),
+                    Waiting::Failed(problem) => panic!("{problem}"),
+                }
+                welcome.is_some()
+            });
+            let (save, clock, forecast) = *welcome.unwrap();
+            let mut there = Side::new(save, Role::Guest);
+            there.storms.follow(clock, forecast);
+            let mut game = Self {
+                host,
+                guest,
+                here,
+                there,
+                news: Vec::new(),
+            };
+            game.until(|game| game.there.world.block(old) == Some(Block::Marble));
+            game
+        }
+
+        fn step(&mut self) {
+            let (here, there) = (&mut self.here, &mut self.there);
+            let feet = [here.player.position(), there.player.position()];
+            here.storms.update(&here.world, feet[0], here.time_of_day, DT);
+            here.mobs.update(&here.world, &feet, false, DT);
+            here.world.update(feet[0], DT);
+            self.host.update(&mut here.stage(), DT);
+            there.world.update(feet[1], DT);
+            self.news.extend(self.guest.update(&mut there.stage(), DT).unwrap());
+        }
+
+        #[track_caller]
+        fn until(&mut self, mut is_done: impl FnMut(&mut Self) -> bool) {
+            wait_for(|| {
+                self.step();
+                is_done(self)
+            });
+        }
+
+        /// Whether both see the same, other than small differences in how high water stands.
+        fn agrees(&self) -> bool {
+            let changes = self.here.world.changes();
+            let spots = changes.edits.iter().flat_map(|(chunk, edits)| {
+                let origin = IVec3::new(chunk.x, 0, chunk.y) * SIZE;
+                edits.keys().map(move |&pos| origin + pos)
+            });
+            spots.into_iter().all(|pos| {
+                let (Some(a), Some(b)) =
+                    (self.here.world.change_at(pos), self.there.world.change_at(pos))
+                else {
+                    return false;
+                };
+                let is_close = match (a.block, b.block) {
+                    (Block::Flow(a), Block::Flow(b)) => a.abs_diff(b) < 4,
+                    (a, b) => a == b,
+                };
+                let is_same = is_close && a.remains == b.remains;
+                if !is_same && std::env::var_os("EXPLAIN").is_some() {
+                    println!("host {a:?}, guest {b:?}, pending {:?}", self.guest.pending.get(&pos));
+                }
+                is_same
+            })
+        }
+    }
+
+    #[track_caller]
+    fn wait_for(mut is_done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !is_done() {
+            assert!(start.elapsed() < Duration::from_secs(60), "it never happened");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn guests_and_hosts_see_the_same_world() {
+        let mut game = Game::new();
+        let ground = game.here.player.position().floor().as_ivec3() - IVec3::Y;
+        game.until(|game| game.guest.peers().count() == 1 && game.host.peers().count() == 1);
+        assert_eq!(game.guest.peers().next().unwrap().name, "HOST");
+        assert_eq!(game.host.peers().next().unwrap().name, "Sam");
+
+        // What the guest does shows up at once here, and a little later at the host's.
+        let on_top = |game: &Game, x: i32, z: i32| {
+            let spot = ground + IVec3::new(x, 0, z);
+            spot.with_y(game.here.world.roof(spot.x, spot.z).unwrap() - 1)
+        };
+        let (hole, carved) = (on_top(&game, 2, 1), on_top(&game, 1, 0));
+        assert!(game.there.world.dig_at(hole).is_some());
+        game.guest.act(Action::Dig(hole));
+        assert_ne!(game.here.world.block(hole), Some(Block::Air));
+        game.until(|game| game.here.world.block(hole) == Some(Block::Air));
+        let cell = carved * CELLS + IVec3::new(1, 3, 1);
+        for _ in 0..3 {
+            game.there.world.chisel_at(cell);
+            game.guest.act(Action::Chisel(cell));
+        }
+        let tower = hole + IVec3::Y * 9;
+        game.there.world.place_at(tower, Block::Wood, |_| false);
+        game.guest.act(Action::Place(tower, Block::Wood));
+        game.until(|game| game.guest.pending.is_empty() && game.agrees());
+        assert_eq!(game.here.world.block(tower), Some(Block::Wood));
+        assert!(game.here.world.change_at(carved).unwrap().remains.is_some());
+
+        // The host has the last word. Nobody can be walled in, or reach across the map.
+        let inside = game.here.player.position().floor().as_ivec3();
+        game.there.world.place_at(inside, Block::Stone, |_| false);
+        game.guest.act(Action::Place(inside, Block::Stone));
+        let far = ground + IVec3::X * 60;
+        game.until(|game| {
+            game.there.world.block(far).is_some() && game.here.world.block(far).is_some()
+        });
+        let natural = game.there.world.block(far);
+        assert_ne!(natural, Some(Block::Stone));
+        game.there.world.apply(Change { pos: far, block: Block::Snow, remains: None });
+        game.guest.act(Action::Place(far, Block::Snow));
+        game.until(|game| game.guest.pending.is_empty());
+        assert_eq!(game.there.world.block(inside), Some(Block::Air));
+        assert_eq!(game.there.world.block(far), game.here.world.block(far));
+
+        // Water, fire and explosions happen at the host's, and reach the guest.
+        let spring = on_top(&game, -6, 0) + IVec3::Y;
+        let wood = on_top(&game, 0, 8) + IVec3::Y * 9;
+        let lava = wood + IVec3::X;
+        assert!(game.here.world.place_at(spring, Block::Water, |_| false));
+        assert!(game.here.world.place_at(wood, Block::Wood, |_| false));
+        assert!(game.here.world.place_at(lava, Block::Lava, |_| false));
+        println!("spring at {spring}, wood at {wood}, ground {ground}");
+        let feet = game.there.player.position();
+        game.until(|game| !game.there.world.fires_near(feet, 30.0).is_empty());
+        println!("the guest sees fire");
+        let flows = |world: &World| {
+            let changes = world.changes();
+            let mut blocks = changes.edits.values().flat_map(HashMap::values);
+            blocks.any(|block| matches!(block, Block::Flow(_)))
+        };
+        game.until(|game| flows(&game.here.world));
+        println!("the host has running water");
+        game.until(|game| flows(&game.there.world));
+        let bomb = ground + IVec3::new(9, 1, 9);
+        game.there.world.place_at(bomb, Block::Tnt, |_| false);
+        game.guest.act(Action::Place(bomb, Block::Tnt));
+        game.guest.act(Action::Ignite(bomb));
+        game.until(|game| game.there.world.nearest_fuse(feet).is_some());
+        game.until(|game| game.here.world.block(bomb) == Some(Block::Air));
+        for blast in game.here.world.take_blasts() {
+            game.host.shout(News::Blast(blast));
+        }
+        game.until(|game| game.news.iter().any(|news| matches!(news, News::Blast(_))));
+        game.until(|game| game.there.world.nearest_fuse(feet).is_none());
+
+        // With the spring gone, it all comes to rest, and still looks the same to both.
+        game.here.world.place_at(spring, Block::Stone, |_| false);
+        for _ in 0..600 {
+            game.step();
+        }
+        game.until(|game| game.agrees());
+        println!("ping {:?}", game.guest.ping().unwrap());
+    }
+
+    #[test]
+    fn guests_can_go_far_away_and_see_the_animals_there() {
+        let mut game = Game::new();
+        let places = crate::mobs::inland(&game.here.world, 4);
+        let place = *places.last().unwrap() + Vec3::new(0.5, 1.0, 0.5);
+        assert!(place.distance(game.here.player.position()) > 500.0);
+        game.there.player = Player::new(place);
+        let ground = place.floor().as_ivec3() - IVec3::Y;
+        // Time passes faster in here than outside, so the host gets a moment to load as well.
+        game.until(|game| {
+            game.there.world.block(ground).is_some() && game.here.world.block(ground).is_some()
+        });
+        // The host hasn't been there, but it will still happen.
+        let old = game.there.world.dig_at(ground).unwrap();
+        game.guest.act(Action::Dig(ground));
+        game.until(|game| game.here.world.block(ground) == Some(Block::Air));
+        println!("dug {old:?} at {ground}");
+        for _ in 0..600 {
+            game.step();
+        }
+        game.until(|game| game.guest.pending.is_empty() && game.agrees());
+        let (seen, real) = (game.there.mobs.sightings(place), game.here.mobs.sightings(place));
+        println!("the guest sees {} of {} animals", seen.len(), real.len());
+        assert!(!real.is_empty() && seen.len().abs_diff(real.len()) < 3);
+        for animal in &seen {
+            let same = real.iter().find(|other| other.id == animal.id);
+            let Some(same) = same else { continue };
+            assert_eq!(same.kind, animal.kind);
+            assert!(same.position.distance(animal.position) < 2.0);
+        }
+
+        // Everyone notices when someone leaves.
+        let Game { mut host, mut here, guest, .. } = game;
+        drop(guest);
+        let mut heard = Vec::new();
+        wait_for(|| {
+            heard.extend(host.update(&mut here.stage(), DT));
+            host.peers().count() == 0
+        });
+        assert!(heard.contains(&News::Tell("Sam LEFT".to_string())));
+    }
+
+    #[test]
+    fn messages_survive_and_nonsense_is_noticed() {
+        let pose = Pose {
+            position: Vec3::new(-20.5, 71.25, 900.0),
+            yaw: 1.5,
+            pitch: -0.5,
+            on_ground: true,
+            swings: 200,
+        };
+        let pos = IVec3::new(-5, 60, 77);
+        for action in [
+            Action::Dig(pos),
+            Action::Chisel(pos * 3),
+            Action::Place(pos, Block::Tnt),
+            Action::Ignite(pos),
+            Action::Prod(u32::MAX),
+            Action::Wake,
+        ] {
+            let message = GuestMessage::Act(7, action);
+            assert_eq!(GuestMessage::decode(&message.encode()), Some(message));
+        }
+        let message = GuestMessage::Pose(3, pose);
+        assert_eq!(GuestMessage::decode(&message.encode()), Some(message));
+        let high = GuestMessage::Act(1, Action::Dig(IVec3::new(0, HEIGHT, 0)));
+        assert_eq!(GuestMessage::decode(&high.encode()), None);
+        let far = GuestMessage::Act(1, Action::Dig(IVec3::new(i32::MAX, 5, 0)));
+        assert_eq!(GuestMessage::decode(&far.encode()), None);
+
+        let remains = Remains { block: Block::Clay, cells: 0xF0F0 };
+        let messages = [
+            HostMessage::Refuse("NO".to_string()),
+            HostMessage::Joined(4, "Sam".to_string()),
+            HostMessage::Left(4),
+            HostMessage::Changes(
+                9,
+                vec![
+                    Change { pos, block: Block::Flow(12), remains: Some(remains) },
+                    Change { pos: pos + 1, block: Block::Granite, remains: None },
+                ],
+            ),
+            HostMessage::Embers(vec![(pos, 0x83)]),
+            HostMessage::News(News::Knock(Vec3::ONE, Effect::Wood, 0.5)),
+            HostMessage::News(News::Tell("HI".to_string())),
+            HostMessage::Snapshot(Snapshot {
+                number: 5,
+                echo: 4,
+                time_of_day: 0.25,
+                clock: 1234.5,
+                forecast: Forecast::Storm,
+                eruption: Some(Sight {
+                    middle: IVec2::new(-900, 4),
+                    age: 12.5,
+                    fill: 0.75,
+                    level: 300,
+                }),
+                players: vec![(0, pose), (3, pose)],
+                near: Vec3::new(100.0, 64.0, -100.0),
+                animals: vec![Sighting {
+                    id: 77,
+                    kind: Kind::Bee,
+                    position: Vec3::new(40.5, 70.0, -30.25),
+                    yaw: std::f32::consts::PI,
+                    is_grazing: true,
+                    on_ground: false,
+                }],
+            }),
+        ];
+        for message in messages {
+            let bytes = message.encode();
+            for i in 0..bytes.len() {
+                // Cut short, it may mean something else, but it never breaks anything.
+                HostMessage::decode(&bytes[..i]);
+                let mut damaged = bytes.clone();
+                damaged[i] ^= 0xFF;
+                HostMessage::decode(&damaged);
+                GuestMessage::decode(&damaged);
+            }
+            assert_eq!(HostMessage::decode(&bytes), Some(message));
+        }
+        assert_eq!(tidy_name("  Sam <3 the\u{1F600} very long name "), "Sam 3 the very");
+    }
+}

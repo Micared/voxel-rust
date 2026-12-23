@@ -6,6 +6,7 @@ use glam::{
 /// Just short of straight up or down, where the view would flip over.
 const MAX_PITCH: f32 = 89f32.to_radians();
 
+#[derive(Clone)]
 pub struct Camera {
     pub position: Vec3,
     /// Left and right angle in radians. Zero faces negative Z.
@@ -27,8 +28,25 @@ impl Camera {
         }
     }
 
+    /// The view of someone whose angles are already known.
+    pub fn facing(position: Vec3, yaw: f32, pitch: f32) -> Self {
+        Self {
+            yaw,
+            pitch: pitch.clamp(-MAX_PITCH, MAX_PITCH),
+            ..Self::looking_at(position, position + Vec3::X)
+        }
+    }
+
     pub fn fov_y(&self) -> f32 {
         self.fov_y
+    }
+
+    pub fn yaw(&self) -> f32 {
+        self.yaw
+    }
+
+    pub fn pitch(&self) -> f32 {
+        self.pitch
     }
 
     pub fn turn(&mut self, yaw: f32, pitch: f32) {

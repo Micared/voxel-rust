@@ -4,11 +4,20 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# Turns the code for joining a game into the host's key.
+blake3 = "1.8.3"
 bytemuck = { version = "1.25.2", features = ["derive"] }
+# Plays sound through the speakers.
+cpal = "0.16.0"
 env_logger = "0.11.13"
 glam = { version = "0.34.4", features = ["bytemuck"] }
+# Connects players over the internet, even through most routers.
+iroh = { version = "1.7.0", default-features = false, features = ["portmapper", "tls-ring"] }
+# Reads the pictures in mods.
+png = "0.17.16"
 pollster = "1.0.3"
 rayon = "1.12.0"
+tokio = { version = "1.44.1", features = ["macros", "rt", "sync", "time"] }
 wgpu = "31.0.1"
 winit = "0.30.13"
 

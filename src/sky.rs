@@ -4,6 +4,8 @@ use std::f32::consts::TAU;
 
 use glam::Vec3;
 
+use crate::storms::Conditions;
+
 pub struct Sky {
     /// Points from the ground to the sun, even when it's below the horizon.
     pub sun_direction: Vec3,
@@ -36,6 +38,24 @@ impl Sky {
             light_direction: if is_sun { sun_direction } else { -sun_direction },
             light_color: if is_sun { sunlight } else { moonlight },
             ambient,
+        }
+    }
+
+    /// The same sky with weather in front of it.
+    pub fn under(self, weather: &Conditions) -> Self {
+        // Clouds block direct light and scatter some of it, which turns everything grey.
+        let gray = Vec3::new(0.95, 1.0, 1.08) * self.ambient.dot(Vec3::new(0.21, 0.72, 0.07));
+        let dimming = 0.9 - 0.4 * weather.precipitation;
+        // Kept gentle by day and night, because bright flashes are hard on the eyes.
+        let flash = (self.ambient * 0.45 + Vec3::new(0.03, 0.035, 0.05)) * weather.lightning;
+        Self {
+            light_color: self.light_color
+                * (1.0 - 0.95 * weather.cloudiness)
+                * (1.0 - 0.7 * weather.fog)
+                * (1.0 - 0.6 * weather.dust),
+            ambient: self.ambient.lerp(gray * dimming, weather.cloudiness.max(weather.fog * 0.8))
+                + flash,
+            ..self
         }
     }
 }

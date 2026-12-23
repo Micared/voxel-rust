@@ -1,4 +1,4 @@
-use glam::{IVec2, Vec2, Vec2Swizzles};
+use glam::{IVec2, IVec3, Vec2, Vec2Swizzles, Vec3};
 
 /// Smooth, repeatable randomness: the same seed and position always give the same value.
 #[derive(Clone, Copy)]
@@ -73,9 +73,40 @@ impl Noise {
         total / amplitude_sum
     }
 
+    /// Gradient noise in three dimensions, between -1 and 1 but mostly near zero.
+    pub fn perlin3(&self, p: Vec3) -> f32 {
+        let cell = p.floor();
+        let f = p - cell;
+        let cell = cell.as_ivec3();
+        let corner = |x, y, z| {
+            let offset = IVec3::new(x, y, z);
+            let c = cell + offset;
+            let hash = self.hash3(c);
+            // Slopes point at the twelve edges of a cube.
+            let d = f - offset.as_vec3();
+            let (a, b) = match hash % 3 {
+                0 => (d.x, d.y),
+                1 => (d.y, d.z),
+                _ => (d.z, d.x),
+            };
+            let sign = |bit: u32| if hash >> bit & 1 == 0 { 1.0 } else { -1.0 };
+            a * sign(16) + b * sign(17)
+        };
+        let t = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+        let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let row = |y, z| mix(corner(0, y, z), corner(1, y, z), t.x);
+        let layer = |z| mix(row(0, z), row(1, z), t.y);
+        mix(layer(0), layer(1), t.z)
+    }
+
     fn gradient(&self, cell: IVec2) -> Vec2 {
         let turn = self.hash(cell) as f32 / u32::MAX as f32;
         Vec2::from_angle(turn * std::f32::consts::TAU)
+    }
+
+    /// Like `hash`, for cells in three dimensions.
+    pub fn hash3(&self, cell: IVec3) -> u32 {
+        self.hash(IVec2::new(self.hash(IVec2::new(cell.x, cell.z)) as i32, cell.y))
     }
 
     /// A random number that is always the same for the same cell.

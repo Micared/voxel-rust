@@ -15,11 +15,26 @@ struct Frame {
     // Distance where the world ends, in blocks.
     view_distance: f32,
     light_color: vec3<f32>,
-    padding: f32,
+    // Weather, all from 0 to 1.
+    cloudiness: f32,
     ambient: vec3<f32>,
-    padding2: f32,
+    wetness: f32,
     // Window size in pixels.
     viewport: vec2<f32>,
+    snow_cover: f32,
+    // Rain and snow together, and then rain alone.
+    precipitation: f32,
+    rain: f32,
+    // Speed of the wind, in blocks per second.
+    wind: f32,
+    // How far it has carried the clouds, in units of their pattern.
+    cloud_drift: vec2<f32>,
+    // How thick the fog is, and the height where it starts to thin out.
+    fog: f32,
+    fog_base: f32,
+    dust: f32,
+    // How much hot air shimmers.
+    shimmer: f32,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -50,6 +65,11 @@ fn world_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     return world.xyz / world.w;
 }
 
+// How sensitive the viewer's eyes are. They adjust to the night, though not completely.
+fn exposure() -> f32 {
+    return mix(1.7, 0.4, smoothstep(-0.25, 0.04, frame.sun_direction.y));
+}
+
 fn hash(p: vec2<f32>) -> f32 {
     var q = fract(vec3<f32>(p.xyx) * 0.1031);
     q += dot(q, q.yzx + 33.33);
@@ -63,6 +83,35 @@ fn value_noise(p: vec2<f32>) -> f32 {
     let near = mix(hash(cell), hash(cell + vec2<f32>(1.0, 0.0)), t.x);
     let far = mix(hash(cell + vec2<f32>(0.0, 1.0)), hash(cell + vec2<f32>(1.0, 1.0)), t.x);
     return mix(near, far, t.y);
+}
+
+// Bright moving lines where waves focus sunlight onto whatever is under water.
+fn caustics(p: vec2<f32>) -> f32 {
+    let t = frame.time * 0.5;
+    let bend = vec2<f32>(value_noise(p * 0.7 + t), value_noise(p * 0.7 + 31.0 - t)) * 1.2;
+    let a = 1.0 - abs(2.0 * value_noise(p * 1.1 + bend + vec2<f32>(t, 0.0)) - 1.0);
+    let b = 1.0 - abs(2.0 * value_noise(p * 1.7 - bend + vec2<f32>(0.0, t)) - 1.0);
+    return pow(a, 7.0) + pow(b, 7.0) * 0.7;
+}
+
+// Rings spreading from raindrops on water, as the slope of the surface.
+fn rain_ripples(p: vec2<f32>) -> vec2<f32> {
+    var slope = vec2<f32>(0.0);
+    for (var i = 0; i < 2; i++) {
+        let q = p * (1.7 + f32(i) * 0.9) + f32(i) * 11.3;
+        let cell = floor(q);
+        let time = frame.time * 1.4 + hash(cell) * 9.0;
+        // Every ring in a cell starts somewhere new.
+        let round = floor(time);
+        let age = fract(time);
+        let middle = vec2<f32>(hash(cell + round * 1.3), hash(cell + round * 2.1 + 5.0)) * 0.4 + 0.3;
+        let offset = fract(q) - middle;
+        let distance = length(offset);
+        let wave = distance - age * 0.3;
+        let ring = sin(wave * 60.0) * smoothstep(0.06, 0.0, abs(wave)) * (1.0 - age);
+        slope += offset / max(distance, 0.01) * ring;
+    }
+    return slope * frame.rain;
 }
 
 fn fractal_noise(start: vec2<f32>) -> f32 {

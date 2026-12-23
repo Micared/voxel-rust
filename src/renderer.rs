@@ -5,8 +5,10 @@ use wgpu::CurrentSurfaceTexture;
 use winit::{dpi::PhysicalSize, window::Window};
 
 use crate::{
+    hud::HudVertex,
     mesh::MeshData,
     scene::{Moment, Scene},
+    storms::ParticleVertex,
 };
 
 /// Owns the GPU connection and shows the scene in the window.
@@ -78,6 +80,32 @@ impl Renderer {
 
     pub fn remove_chunk(&mut self, pos: IVec2) {
         self.scene.remove_chunk(pos);
+    }
+
+    /// Clears the land away, to make room for another world.
+    pub fn remove_all_chunks(&mut self) {
+        self.scene.remove_all_chunks();
+    }
+
+    pub fn set_player(&mut self, mesh: &MeshData, is_visible: bool) {
+        self.scene.set_player(&self.device, mesh, is_visible);
+    }
+
+    pub fn set_animals(&mut self, mesh: &MeshData) {
+        self.scene.set_animals(&self.device, mesh);
+    }
+
+    pub fn set_particles(&mut self, vertices: &[ParticleVertex]) {
+        self.scene.set_particles(&self.device, vertices);
+    }
+
+    pub fn set_hud(&mut self, vertices: &[HudVertex]) {
+        self.scene.set_hud(&self.device, vertices);
+    }
+
+    /// Size of the picture in pixels.
+    pub fn size(&self) -> UVec2 {
+        UVec2::new(self.config.width, self.config.height)
     }
 
     pub fn window(&self) -> &Window {

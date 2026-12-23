@@ -1,0 +1,66 @@
+HOW TO MAKE MODS
+
+A mod is a folder in here with a file called mod.txt in it, and any pictures it needs.
+Mods are read when the game starts, so restart it after changing something.
+
+Folders that start with _ are switched off. To try the example, rename _Gemstones to
+Gemstones. The name of a mod's folder is part of how your worlds remember its blocks, so
+don't change it later on.
+
+If something goes wrong, look in report.txt, which appears in here.
+
+
+BLOCKS
+
+This adds a block. Only the first line and a texture or color are needed.
+
+    [block Ruby Ore]
+    texture = ruby ore.png
+
+Lines that start with # are notes to yourself. These are all the settings:
+
+    texture = ruby ore.png     A PNG picture of 16 by 16 pixels, for every side.
+    top = lid.png              Different pictures for some of the sides.
+    side = wall.png
+    bottom = floor.png
+    color = #c03050            Instead of a picture.
+    sound = stone              Or soil, sand, wood, leaves or glass.
+    light = warm               Shines. Can be warm or violet.
+    glints = yes               Sparkles, like gold and diamonds.
+    leafy = yes                Sways in the wind and lets light through.
+    loose = yes                Washes away like soil.
+    erosion = 0.001            Chance per second that running water wears it down.
+    burns = 12                 How many seconds it burns for.
+    catches = 0.5              How easily it catches fire, from 0 to 1.
+    melts = 1200               Turns to lava at this many degrees.
+
+
+ORES
+
+With these settings as well, the block forms underground by itself:
+
+    veins = 4                  How many there are in each chunk, on average.
+    vein size = 1.5            How far each one reaches, in blocks.
+    found in = Granite, Slate  The kinds of rock it can be in.
+    found from = 5             The lowest and highest it can be. The sea is at 62.
+    found to = 45
+
+It only shows up in places that you haven't loaded yet since starting the game, and it's
+in your old worlds too.
+
+
+TEXTURES
+
+This changes how something in the game looks:
+
+    [texture Stone]
+    file = my stone.png
+
+The names are like those of the blocks. Some have more than one, such as GrassTop,
+GrassSide, WoodEnd and Bark.
+
+
+REMOVING A MOD
+
+Your worlds still open. Blocks that you placed turn into orange question marks, and they
+come back if you put the mod back.

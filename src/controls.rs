@@ -1,23 +1,28 @@
 use std::collections::HashSet;
 
-use glam::Vec3;
 use winit::keyboard::KeyCode;
 
 use crate::camera::Camera;
 
-/// Blocks per second.
-const SPEED: f32 = 6.0;
-const FAST_MULTIPLIER: f32 = 4.0;
 /// Radians turned per unit of mouse movement.
 const SENSITIVITY: f32 = 0.002;
 
-/// Turns held keys and mouse movement into camera movement.
+/// Where the player wants to go. Each direction is from -1 to 1.
+#[derive(Clone, Copy, Default)]
+pub struct Input {
+    pub right: f32,
+    pub up: f32,
+    pub ahead: f32,
+    pub fast: bool,
+}
+
+/// Keeps track of held keys, and turns the camera with the mouse.
 #[derive(Default)]
-pub struct FlyControls {
+pub struct Controls {
     held: HashSet<KeyCode>,
 }
 
-impl FlyControls {
+impl Controls {
     pub fn key(&mut self, key: KeyCode, pressed: bool) {
         if pressed {
             self.held.insert(key);
@@ -38,21 +43,17 @@ impl FlyControls {
         camera.turn(dx as f32 * SENSITIVITY, -dy as f32 * SENSITIVITY);
     }
 
-    /// Moves the camera for a frame lasting `dt` seconds.
-    pub fn update(&self, camera: &mut Camera, dt: f32) {
-        let direction = camera.forward() * self.axis(KeyCode::KeyW, KeyCode::KeyS)
-            + camera.right() * self.axis(KeyCode::KeyD, KeyCode::KeyA)
-            + Vec3::Y * self.axis(KeyCode::Space, KeyCode::ShiftLeft);
-        let speed = if self.held.contains(&KeyCode::ControlLeft) {
-            SPEED * FAST_MULTIPLIER
-        } else {
-            SPEED
-        };
-        camera.position += direction.normalize_or_zero() * speed * dt;
+    pub fn input(&self) -> Input {
+        Input {
+            right: self.axis(KeyCode::KeyD, KeyCode::KeyA),
+            up: self.axis(KeyCode::Space, KeyCode::ShiftLeft),
+            ahead: self.axis(KeyCode::KeyW, KeyCode::KeyS),
+            fast: self.is_held(KeyCode::ControlLeft),
+        }
     }
 
     fn axis(&self, positive: KeyCode, negative: KeyCode) -> f32 {
-        let value = |key| if self.held.contains(&key) { 1.0 } else { 0.0 };
+        let value = |key| if self.is_held(key) { 1.0 } else { 0.0 };
         value(positive) - value(negative)
     }
 }

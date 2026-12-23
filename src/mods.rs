@@ -1,0 +1,771 @@
+//! Extra blocks, ores and textures that players add themselves. A mod is a folder with a text
+//! file and pictures in it. There's no code in one, so it can't do anything but describe things.
+
+use std::{
+    collections::HashMap,
+    fs,
+    io::Cursor,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::OnceLock,
+};
+
+use glam::{IVec2, IVec3, Vec3};
+
+use crate::{
+    chunk::{Block, Fuel, HEIGHT, SIZE, Shine},
+    noise::Noise,
+    save,
+    sound::Effect,
+    textures::{GLINTS, Layer, RESOLUTION, SWAYS, Texture},
+};
+
+/// Most kinds of block that mods can add in total.
+const MAX_BLOCKS: usize = 250;
+/// Largest file worth reading, in bytes.
+const MAX_FILE: u64 = 1_000_000;
+/// Longest name of a mod's folder, in letters.
+const MAX_MOD_NAME: usize = 40;
+/// Ore forms in cubes this wide, each with room for one vein.
+const VEIN_CELL: i32 = 8;
+/// Folders that start with this are switched off.
+const OFF: char = '_';
+
+const GUIDE: &str = include_str!("../mods/HOW TO MAKE MODS.txt");
+const EXAMPLE: [(&str, &[u8]); 4] = [
+    ("mod.txt", include_bytes!("../mods/_Gemstones/mod.txt")),
+    ("ruby ore.png", include_bytes!("../mods/_Gemstones/ruby ore.png")),
+    ("ruby.png", include_bytes!("../mods/_Gemstones/ruby.png")),
+    ("lantern.png", include_bytes!("../mods/_Gemstones/lantern.png")),
+];
+
+/// Colours in linear light, row by row from the top left.
+pub type Picture = Vec<Vec3>;
+
+/// A kind of block that comes from a mod.
+pub struct ModBlock {
+    /// The mod and the block's name, which is how saved worlds remember it.
+    pub id: String,
+    pub name: String,
+    /// The top, sides and bottom.
+    pub layers: [Layer; 3],
+    pub is_loose: bool,
+    pub is_leafy: bool,
+    pub shine: Option<Shine>,
+    pub sound: Effect,
+    pub erosion: f32,
+    pub fuel: Option<Fuel>,
+    pub melts: Option<f32>,
+    /// Whether it only stands in for a block whose mod isn't there.
+    pub is_missing: bool,
+}
+
+impl ModBlock {
+    fn new(id: String, name: String, layers: [Layer; 3]) -> Self {
+        Self {
+            id,
+            name,
+            layers,
+            is_loose: false,
+            is_leafy: false,
+            shine: None,
+            sound: Effect::Stone,
+            erosion: 0.0005,
+            fuel: None,
+            melts: Some(1200.0),
+            is_missing: false,
+        }
+    }
+
+    fn missing(id: &str) -> Self {
+        let name = id.split_once(':').map_or(id, |(_, name)| name);
+        Self {
+            is_missing: true,
+            erosion: 0.0,
+            melts: None,
+            ..Self::new(
+                id.to_string(),
+                format!("{name} - mod is missing"),
+                [Texture::Unknown.into(); 3],
+            )
+        }
+    }
+}
+
+/// Every block from a mod. They're never removed, so their numbers stay good until the game
+/// closes.
+static BLOCKS: [OnceLock<ModBlock>; MAX_BLOCKS] = [const { OnceLock::new() }; MAX_BLOCKS];
+/// Everything else that the mods brought along.
+static PACK: OnceLock<Pack> = OnceLock::new();
+
+#[derive(Default)]
+struct Pack {
+    pictures: Vec<Picture>,
+    /// New pictures for textures that the game already has, by their number.
+    replaced: HashMap<u16, Picture>,
+    ores: Vec<Ore>,
+    /// What to say about it on the first screen.
+    note: Option<String>,
+}
+
+/// Looks up a block by its number.
+pub fn get(number: u8) -> &'static ModBlock {
+    BLOCKS[number as usize]
+        .get()
+        .expect("only registered blocks have numbers")
+}
+
+/// Every block that can be placed.
+pub fn blocks() -> impl Iterator<Item = Block> {
+    (0u8..)
+        .zip(&BLOCKS)
+        .map_while(|(number, slot)| Some((number, slot.get()?)))
+        .filter(|(_, block)| !block.is_missing)
+        .map(|(number, _)| Block::Mod(number))
+}
+
+/// Gives a block a number, unless there's no room left. One that's already known keeps its own.
+fn register(mut block: ModBlock) -> Option<Block> {
+    for (number, slot) in (0u8..).zip(&BLOCKS) {
+        if let Err(returned) = slot.set(block) {
+            block = returned;
+            if slot.get().is_some_and(|known| known.id == block.id) {
+                return Some(Block::Mod(number));
+            }
+        } else {
+            return Some(Block::Mod(number));
+        }
+    }
+    None
+}
+
+/// The block with an id from a saved world. If its mod is gone, something else stands in for
+/// it, so that it's still there when the mod comes back.
+pub fn find_or_stand_in(id: &str) -> Option<Block> {
+    register(ModBlock::missing(id))
+}
+
+/// A number that's the same for everyone with the same blocks and ores from mods. Playing
+/// together only works if the land looks the same to all.
+pub fn fingerprint() -> u64 {
+    let known = BLOCKS.iter().map_while(OnceLock::get);
+    let mut parts: Vec<String> = known
+        .filter(|block| !block.is_missing)
+        .map(|block| block.id.clone())
+        .collect();
+    for ore in PACK.get().map_or(&[][..], |pack| &pack.ores) {
+        let Ore {
+            block,
+            within,
+            lowest,
+            highest,
+            chance,
+            radius,
+            salt,
+        } = ore;
+        parts.push(format!("{block:?} {within:?} {lowest} {highest} {chance} {radius} {salt}"));
+    }
+    let bytes = parts.iter().flat_map(|part| part.bytes().chain([0]));
+    bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Pictures that follow the game's own.
+pub fn pictures() -> &'static [Picture] {
+    PACK.get().map_or(&[], |pack| &pack.pictures)
+}
+
+pub fn replacement(texture: Texture) -> Option<&'static Picture> {
+    PACK.get()?.replaced.get(&(texture as u16))
+}
+
+/// Something to say about the mods on the first screen, if there are any.
+pub fn note() -> Option<&'static str> {
+    PACK.get()?.note.as_deref()
+}
+
+/// Swaps rock for ore from a mod, wherever there is some.
+pub fn enrich(noise: &Noise, pos: IVec3, rock: Block) -> Block {
+    let ores = PACK.get().map_or(&[][..], |pack| &pack.ores);
+    let ore = ores.iter().find(|ore| ore.is_at(noise, pos, rock));
+    ore.map_or(rock, |ore| ore.block)
+}
+
+struct Ore {
+    block: Block,
+    within: Vec<Block>,
+    lowest: i32,
+    highest: i32,
+    /// Chance that a cube holds a vein, and the vein's radius in blocks.
+    chance: f32,
+    radius: f32,
+    /// Keeps the veins of different ores apart.
+    salt: IVec3,
+}
+
+impl Ore {
+    fn is_at(&self, noise: &Noise, pos: IVec3, rock: Block) -> bool {
+        if !(self.lowest..=self.highest).contains(&pos.y) || !self.within.contains(&rock) {
+            return false;
+        }
+        let size = IVec3::splat(VEIN_CELL);
+        let cell = pos.div_euclid(size) + self.salt;
+        let roll = noise.hash3(cell + IVec3::splat(50_021)) as f32 / u32::MAX as f32;
+        if roll >= self.chance {
+            return false;
+        }
+        let place = noise.hash3(cell) as i32;
+        let middle = IVec3::new(place & 3, place >> 2 & 3, place >> 4 & 3) + 2;
+        (pos.rem_euclid(size) - middle).as_vec3().length() <= self.radius
+    }
+}
+
+/// Where the mods are kept, next to the worlds.
+pub fn folder() -> Option<PathBuf> {
+    save::folder().map(|folder| folder.join("mods"))
+}
+
+/// Shows the folder with the mods in a window of its own.
+pub fn open_folder() -> bool {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    folder().is_some_and(|folder| Command::new(program).arg(folder).spawn().is_ok())
+}
+
+/// Reads every mod. Has to happen before anything is drawn.
+pub fn load() {
+    let Some(folder) = folder() else {
+        return;
+    };
+    if !folder.exists()
+        && let Err(error) = write_example(&folder)
+    {
+        eprintln!("could not make a folder for mods: {error}");
+    }
+    load_from(&folder);
+}
+
+/// Reads every mod in a folder, and leaves a report there.
+pub fn load_from(folder: &Path) {
+    let mut loader = Loader::default();
+    loader.add_all(folder);
+    let report = loader.report();
+    if !report.is_empty() {
+        eprint!("{report}");
+        if let Err(error) = fs::write(folder.join("report.txt"), report) {
+            eprintln!("could not write the report about mods: {error}");
+        }
+    }
+    let _ = PACK.set(loader.finish());
+}
+
+fn write_example(folder: &Path) -> std::io::Result<()> {
+    let example = folder.join("_Gemstones");
+    fs::create_dir_all(&example)?;
+    fs::write(folder.join("HOW TO MAKE MODS.txt"), GUIDE)?;
+    for (name, bytes) in EXAMPLE {
+        fs::write(example.join(name), bytes)?;
+    }
+    Ok(())
+}
+
+/// One part of a mod's text file, such as a block.
+#[derive(Debug, PartialEq)]
+struct Section {
+    line: usize,
+    /// The first word between the brackets, and the rest.
+    kind: String,
+    name: String,
+    /// Each with the number of its line.
+    values: Vec<(usize, String, String)>,
+}
+
+impl Section {
+    fn get(&self, key: &str) -> Option<&str> {
+        let found = self.values.iter().find(|(_, other, _)| other == key);
+        found.map(|(.., value)| value.as_str())
+    }
+
+    fn number(&self, key: &str, low: f32, high: f32) -> Result<Option<f32>, String> {
+        let Some(value) = self.get(key) else {
+            return Ok(None);
+        };
+        match value.parse::<f32>() {
+            Ok(number) if (low..=high).contains(&number) => Ok(Some(number)),
+            _ => Err(format!("{key} should be a number from {low} to {high}, not \"{value}\"")),
+        }
+    }
+
+    fn is_on(&self, key: &str) -> Result<bool, String> {
+        match self.get(key).map(str::to_ascii_lowercase).as_deref() {
+            Some("yes") => Ok(true),
+            None | Some("no") => Ok(false),
+            Some(other) => Err(format!("{key} should be yes or no, not \"{other}\"")),
+        }
+    }
+
+    /// Complains about anything that isn't in a list, because it's probably a typing mistake.
+    fn check_keys(&self, known: &[&str]) -> Result<(), String> {
+        for (i, (line, key, _)) in self.values.iter().enumerate() {
+            if !known.contains(&key.as_str()) {
+                return Err(format!("line {line}: there's no setting called \"{key}\""));
+            }
+            if self.values[..i].iter().any(|(_, other, _)| other == key) {
+                return Err(format!("line {line}: {key} is there twice"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse(text: &str) -> Result<Vec<Section>, String> {
+    let mut sections: Vec<Section> = Vec::new();
+    // Some editors put an invisible mark at the start.
+    for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let (number, line) = (i + 1, line.trim());
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            let header = header
+                .strip_suffix(']')
+                .ok_or(format!("line {number}: the ] is missing"))?;
+            let (kind, name) = header.trim().split_once(' ').unwrap_or((header, ""));
+            sections.push(Section {
+                line: number,
+                kind: kind.to_ascii_lowercase(),
+                name: name.trim().to_string(),
+                values: Vec::new(),
+            });
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or(format!("line {number}: expected something like \"sound = stone\""))?;
+        let section = sections
+            .last_mut()
+            .ok_or(format!("line {number}: start with something like [block Ruby]"))?;
+        let key = key.trim().to_ascii_lowercase();
+        section.values.push((number, key, value.trim().to_string()));
+    }
+    Ok(sections)
+}
+
+#[derive(Default)]
+struct Loader {
+    pack: Pack,
+    /// Names of the mods that were read, with the number of things in each.
+    mods: Vec<(String, usize)>,
+    problems: Vec<String>,
+}
+
+impl Loader {
+    fn add_all(&mut self, folder: &Path) {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return;
+        };
+        let mut folders: Vec<PathBuf> = entries
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| path.is_dir())
+            .collect();
+        // The same order every time.
+        folders.sort();
+        for folder in folders {
+            let name = folder.file_name().unwrap_or_default().to_string_lossy().to_string();
+            if !name.starts_with([OFF, '.']) {
+                self.add_mod(&name, &folder);
+            }
+        }
+    }
+
+    fn add_mod(&mut self, name: &str, folder: &Path) {
+        let sections = if name.len() > MAX_MOD_NAME || !name.chars().all(save::is_allowed) {
+            Err("the folder's name can only have up to 40 letters, digits, spaces and dashes".into())
+        } else {
+            read(&folder.join("mod.txt"))
+                .and_then(|bytes| {
+                    String::from_utf8(bytes).map_err(|_| "mod.txt isn't plain text".to_string())
+                })
+                .and_then(|text| parse(&text))
+        };
+        let sections = match sections {
+            Ok(sections) => sections,
+            Err(problem) => {
+                self.problems.push(format!("{name}: {problem}"));
+                return;
+            }
+        };
+        let mut count = 0;
+        for section in sections {
+            let added = match section.kind.as_str() {
+                "block" => self.add_block(name, folder, &section),
+                "texture" => self.replace_texture(folder, &section),
+                other => Err(format!("there's no such thing as a \"{other}\"")),
+            };
+            match added {
+                Ok(()) => count += 1,
+                Err(problem) => {
+                    let place = format!("[{} {}], line {}", section.kind, section.name, section.line);
+                    self.problems.push(format!("{name}: {place}: {problem}"));
+                }
+            }
+        }
+        self.mods.push((name.to_string(), count));
+    }
+
+    fn add_block(&mut self, mod_name: &str, folder: &Path, section: &Section) -> Result<(), String> {
+        section.check_keys(&[
+            "texture", "top", "side", "bottom", "color", "sound", "light", "glints", "leafy",
+            "loose", "erosion", "burns", "catches", "melts", "veins", "vein size", "found in",
+            "found from", "found to",
+        ])?;
+        let name = section.name.as_str();
+        if name.is_empty() || name.len() > save::MAX_NAME || !name.chars().all(save::is_allowed) {
+            return Err("a name can only have up to 24 letters, digits, spaces and dashes".into());
+        }
+        let id = format!("{mod_name}:{name}");
+        if BLOCKS.iter().filter_map(OnceLock::get).any(|known| known.id == id) {
+            return Err("there's already a block with that name".into());
+        }
+
+        let is_leafy = section.is_on("leafy")?;
+        let mut flags = 0;
+        if is_leafy {
+            flags |= SWAYS;
+        }
+        if section.is_on("glints")? {
+            flags |= GLINTS;
+        }
+        let shine = match section.get("light") {
+            None | Some("none") => None,
+            Some("warm") => Some(Shine::Warm),
+            Some("violet") => Some(Shine::Violet),
+            Some(other) => {
+                return Err(format!("light should be warm, violet or none, not \"{other}\""));
+            }
+        };
+        let default_sound = if is_leafy { "leaves" } else { "stone" };
+        let sound = match section.get("sound").unwrap_or(default_sound) {
+            "stone" => Effect::Stone,
+            "soil" => Effect::Soil,
+            "sand" => Effect::Sand,
+            "wood" => Effect::Wood,
+            "leaves" => Effect::Leaves,
+            "glass" => Effect::Glass,
+            other => {
+                return Err(format!(
+                    "sound should be stone, soil, sand, wood, leaves or glass, not \"{other}\""
+                ));
+            }
+        };
+        let catches = section.number("catches", 0.0, 1.0)?.unwrap_or(0.5);
+        let fuel = section.number("burns", 0.5, 600.0)?.map(|seconds| Fuel {
+            seconds,
+            catches,
+            leaves: Block::Air,
+        });
+        let melts = section.number("melts", 200.0, 5000.0)?;
+        let erosion = section.number("erosion", 0.0, 1.0)?;
+        let is_loose = section.is_on("loose")?;
+        let vein = vein(section, &id)?;
+        let layers = self.layers(folder, section, flags, &id)?;
+
+        let block = ModBlock {
+            is_loose,
+            is_leafy,
+            shine,
+            sound,
+            fuel,
+            erosion: erosion.unwrap_or(if is_loose { 0.03 } else { 0.0005 }),
+            // Things that burn turn to ash before they'd melt.
+            melts: melts.or((fuel.is_none() && !is_leafy).then_some(1200.0)),
+            ..ModBlock::new(id, name.to_string(), layers)
+        };
+        let block = register(block).ok_or("there's no room for any more blocks")?;
+        self.pack.ores.extend(vein.map(|vein| Ore { block, ..vein }));
+        Ok(())
+    }
+
+    /// The pictures for the top, sides and bottom of a block.
+    fn layers(
+        &mut self,
+        folder: &Path,
+        section: &Section,
+        flags: u16,
+        id: &str,
+    ) -> Result<[Layer; 3], String> {
+        let base = match (section.get("texture"), section.get("color")) {
+            (Some(file), _) => Some(self.add_picture(read_picture(folder, file)?, flags)?),
+            (None, Some(color)) => Some(self.add_picture(paint(parse_color(color)?, id), flags)?),
+            (None, None) => None,
+        };
+        let mut layers = [base; 3];
+        for (layer, key) in layers.iter_mut().zip(["top", "side", "bottom"]) {
+            if let Some(file) = section.get(key) {
+                *layer = Some(self.add_picture(read_picture(folder, file)?, flags)?);
+            }
+        }
+        match layers {
+            [Some(top), Some(side), Some(bottom)] => Ok([top, side, bottom]),
+            _ => Err("it needs a texture or a color".into()),
+        }
+    }
+
+    fn add_picture(&mut self, picture: Picture, flags: u16) -> Result<Layer, String> {
+        let layer = Layer::from_mod(self.pack.pictures.len(), flags)
+            .ok_or("there's no room for any more pictures")?;
+        self.pack.pictures.push(picture);
+        Ok(layer)
+    }
+
+    fn replace_texture(&mut self, folder: &Path, section: &Section) -> Result<(), String> {
+        section.check_keys(&["file"])?;
+        let texture = Texture::ALL
+            .into_iter()
+            .find(|texture| is_same_name(&format!("{texture:?}"), &section.name))
+            .ok_or("the game has no texture with that name")?;
+        let file = section.get("file").ok_or("it needs a file")?;
+        let picture = read_picture(folder, file)?;
+        self.pack.replaced.insert(texture as u16, picture);
+        Ok(())
+    }
+
+    /// What happened, in words, or nothing if there are no mods.
+    fn report(&self) -> String {
+        let mods = self.mods.iter();
+        let mut lines: Vec<String> = mods
+            .map(|(name, count)| format!("{name}: {count} things added"))
+            .collect();
+        if !self.problems.is_empty() {
+            lines.push("Problems:".to_string());
+            lines.extend(self.problems.iter().map(|problem| format!("- {problem}")));
+        }
+        lines.into_iter().map(|line| line + "\r\n").collect()
+    }
+
+    fn finish(mut self) -> Pack {
+        let plural = |count: usize| if count == 1 { "" } else { "S" };
+        let (mods, problems) = (self.mods.len(), self.problems.len());
+        self.pack.note = match (mods, problems) {
+            (0, 0) => None,
+            (_, 0) => Some(format!("{mods} MOD{} ON", plural(mods))),
+            _ => Some(format!("{problems} MOD PROBLEM{} - SEE REPORT", plural(problems))),
+        };
+        self.pack
+    }
+}
+
+/// Where a block forms underground, if it does. The block itself isn't known yet.
+fn vein(section: &Section, id: &str) -> Result<Option<Ore>, String> {
+    let Some(veins) = section.number("veins", 0.0, 200.0)? else {
+        return Ok(None);
+    };
+    let top = (HEIGHT - 1) as f32;
+    let lowest = section.number("found from", 1.0, top)?.unwrap_or(1.0) as i32;
+    let highest = section.number("found to", 1.0, top)?.unwrap_or(60.0) as i32;
+    if lowest > highest {
+        return Err("\"found from\" is higher than \"found to\"".into());
+    }
+    let within = match section.get("found in") {
+        None => vec![
+            Block::Stone,
+            Block::Sandstone,
+            Block::Limestone,
+            Block::Shale,
+            Block::Slate,
+            Block::Marble,
+            Block::Quartzite,
+            Block::Granite,
+            Block::Andesite,
+            Block::Basalt,
+        ],
+        Some(names) => names
+            .split(',')
+            .map(|name| {
+                save::BLOCKS
+                    .into_iter()
+                    .filter(|block| block.is_solid())
+                    .find(|block| is_same_name(&format!("{block:?}"), name))
+                    .ok_or(format!("there's no block called \"{}\"", name.trim()))
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    let cells = ((SIZE / VEIN_CELL).pow(2) * (highest - lowest + 1)) as f32 / VEIN_CELL as f32;
+    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3)
+    });
+    let part = |shift: u32| (hash >> shift & 0xF_FFFF) as i32;
+    Ok(Some(Ore {
+        block: Block::Air,
+        within,
+        lowest,
+        highest,
+        chance: (veins / cells).min(1.0),
+        radius: section.number("vein size", 0.5, 4.0)?.unwrap_or(1.6),
+        salt: IVec3::new(part(0), part(20), part(40)),
+    }))
+}
+
+/// Compares names without caring about spaces or capitals.
+fn is_same_name(a: &str, b: &str) -> bool {
+    let plain = |name: &str| -> String {
+        let letters = name.chars().filter(|letter| !letter.is_whitespace());
+        letters.map(|letter| letter.to_ascii_lowercase()).collect()
+    };
+    plain(a) == plain(b)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let size = fs::metadata(path)
+        .map_err(|_| format!("there's no file called {name}"))?
+        .len();
+    if size > MAX_FILE {
+        return Err(format!("{name} is too big"));
+    }
+    fs::read(path).map_err(|error| format!("{name} can't be read: {error}"))
+}
+
+/// Reads a picture from a mod's own folder, and from nowhere else.
+fn read_picture(folder: &Path, file: &str) -> Result<Picture, String> {
+    let is_plain = |letter: char| save::is_allowed(letter) || letter == '_' || letter == '.';
+    if !file.chars().all(is_plain) || !file.to_ascii_lowercase().ends_with(".png") {
+        return Err(format!("\"{file}\" should be the name of a PNG picture in the mod's folder"));
+    }
+    decode(&read(&folder.join(file))?).map_err(|problem| format!("{file} {problem}"))
+}
+
+fn decode(bytes: &[u8]) -> Result<Picture, String> {
+    let broken = |error: png::DecodingError| format!("can't be read: {error}");
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(broken)?;
+    let (width, height) = reader.info().size();
+    if (width, height) != (RESOLUTION, RESOLUTION) {
+        return Err(format!("should be 16 by 16 pixels, and is {width} by {height}"));
+    }
+    let mut samples = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut samples).map_err(broken)?;
+    let count = info.color_type.samples();
+    let pixels = samples[..info.buffer_size()].chunks_exact(count).map(|pixel| {
+        let [red, green, blue] = match pixel {
+            [red, green, blue, ..] => [*red, *green, *blue],
+            _ => [pixel[0]; 3],
+        };
+        Vec3::new(to_linear(red), to_linear(green), to_linear(blue))
+    });
+    Ok(pixels.collect())
+}
+
+fn to_linear(encoded: u8) -> f32 {
+    let encoded = encoded as f32 / 255.0;
+    if encoded <= 0.04045 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Reads a colour like #c03050.
+fn parse_color(text: &str) -> Result<Vec3, String> {
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    let is_color = digits.len() == 6 && digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+    match u32::from_str_radix(digits, 16) {
+        Ok(number) if is_color => {
+            let part = |shift: u32| to_linear((number >> shift) as u8);
+            Ok(Vec3::new(part(16), part(8), part(0)))
+        }
+        _ => Err(format!("a color looks like #c03050, not \"{text}\"")),
+    }
+}
+
+/// A plain texture with some grain, for blocks without a picture.
+fn paint(color: Vec3, id: &str) -> Picture {
+    let noise = Noise::new(id.bytes().map(u32::from).sum());
+    let size = RESOLUTION as i32;
+    (0..size * size)
+        .map(|i| {
+            let grain = noise.hash(IVec2::new(i % size, i / size)) as f32 / u32::MAX as f32;
+            color * (0.82 + 0.36 * grain)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_example_works() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("mods/_Gemstones");
+        let mut loader = Loader::default();
+        loader.add_mod("Gemstones", &folder);
+        assert_eq!(loader.problems, Vec::<String>::new());
+        assert_eq!(loader.mods, [("Gemstones".to_string(), 3)]);
+        assert_eq!(loader.pack.pictures.len(), 3);
+        assert!(loader.pack.pictures.iter().all(|picture| picture.len() == 256));
+
+        // About as many veins as it asks for.
+        let ore = &loader.pack.ores[0];
+        let noise = Noise::new(5);
+        let mut cells = 0;
+        for x in 0..160 {
+            for z in 0..160 {
+                for y in 0..HEIGHT {
+                    cells += ore.is_at(&noise, IVec3::new(x, y, z), Block::Granite) as u32;
+                }
+            }
+        }
+        let per_chunk = cells as f32 / 25.0;
+        println!("{per_chunk} blocks of ore per chunk");
+        assert!((10.0..120.0).contains(&per_chunk));
+        assert!(!ore.is_at(&noise, IVec3::ZERO, Block::Dirt));
+
+        // It can be used like any other block.
+        let blocks: Vec<Block> = blocks().collect();
+        let named = |name: &str| {
+            let is_named = |block: &&Block| crate::hotbar::name(**block) == name;
+            *blocks.iter().find(is_named).unwrap()
+        };
+        assert!(named("Ruby Ore").is_solid() && named("Ruby Ore").texture(IVec3::Y).is_some());
+        assert_eq!(named("Lantern").shine(), Some(Shine::Warm));
+    }
+
+    #[test]
+    fn mistakes_are_explained_and_the_rest_still_loads() {
+        let folder = std::env::temp_dir().join(format!("voxel-rust-mods-{}", std::process::id()));
+        let broken = folder.join("Broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::create_dir_all(folder.join("_Off")).unwrap();
+        let text = "\u{feff}# A comment\r\n\
+            [block Good One]\r\ncolor = #336699\r\nburns = 5\r\n\
+            [block Typo]\r\ncolour = #336699\r\n\
+            [block Outside]\r\ntexture = ../../secret.png\r\n\
+            [block No Picture]\r\ntexture = nothing.png\r\n\
+            [block Bad Number]\r\ncolor = #336699\r\nmelts = lots\r\n\
+            [block Bare]\r\nsound = wood\r\n\
+            [block Good One]\r\ncolor = #000000\r\n\
+            [texture Cheese]\r\nfile = a.png\r\n\
+            [spaceship Big]\r\n";
+        fs::write(broken.join("mod.txt"), text).unwrap();
+        let mut loader = Loader::default();
+        loader.add_all(&folder);
+        fs::remove_dir_all(&folder).unwrap();
+        print!("{}", loader.report());
+        assert_eq!(loader.mods, [("Broken".to_string(), 1)]);
+        assert_eq!(loader.problems.len(), 8);
+        let good = blocks().find(|block| crate::hotbar::name(*block) == "Good One");
+        assert!(good.unwrap().fuel().is_some());
+
+        assert!(parse("sound = stone").is_err());
+        assert!(parse("[block A").is_err());
+        assert!(parse("[block A]\nnonsense").is_err());
+        assert!(decode(b"not a picture").is_err());
+    }
+}
