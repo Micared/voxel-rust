@@ -66,7 +66,10 @@ fn white_water(position: vec3<f32>, flow: vec2<f32>, is_surface: bool) -> f32 {
     let across = position.x + position.z;
     let streaks = value_noise(vec2<f32>(across * 7.0, position.y * 1.1 + t * 6.5)) * 0.6
         + value_noise(vec2<f32>(across * 17.0, position.y * 2.3 + t * 9.0)) * 0.4;
-    return smoothstep(0.42, 0.75, streaks) * 0.5;
+    // It comes down in uneven sheets, and blends together from far away.
+    let sheets = value_noise(vec2<f32>(across * 0.4, position.y * 0.3 + t * 1.3));
+    let far = 1.0 / (1.0 + distance(position, frame.camera_position) * 0.03);
+    return smoothstep(0.42, 0.75, streaks) * mix(0.15, 0.6, smoothstep(0.25, 0.75, sheets)) * far;
 }
 
 // Follows a reflected ray across the picture. Gives the colour it hits, and how far to
@@ -102,6 +105,46 @@ fn trace_reflection(start: vec3<f32>, direction: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(0.0);
 }
 
+// What a tsunami does to the water somewhere: how much mud it carries, how much foam, and
+// whether it moves the water there at all.
+fn churned(position: vec3<f32>) -> vec3<f32> {
+    if frame.surge_look.w <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let heading = frame.surge.zw;
+    let offset = position.xz - frame.surge.xy;
+    let along = dot(offset, heading);
+    let across = dot(offset, vec2<f32>(-heading.y, heading.x));
+    let behind = frame.surge_look.x - along;
+    let half = frame.surge_look.y;
+    let inside = (1.0 - smoothstep(half * 0.65, half * 0.95, abs(across))) * frame.surge_look.w
+        * smoothstep(0.0, 30.0, along);
+    let is_moved = select(0.0, 1.0, abs(across) < half && along > 0.0);
+    if behind < -3.0 || inside <= 0.0 {
+        return vec3<f32>(0.0, 0.0, is_moved);
+    }
+    // The pattern gets carried along, though not as fast as the front itself.
+    // Counting the height as well lets it run on over small steps.
+    let p = vec2<f32>(along - frame.surge_look.x * 0.6 - position.y * 0.9, across);
+    let warp = vec2<f32>(value_noise(p * 0.23 + frame.time * 0.5), value_noise(p * 0.23 + 40.0 - frame.time * 0.4));
+    let q = p * vec2<f32>(0.42, 0.3) + warp * 1.6;
+    let clumps = fractal_noise(q * 2.3 + 9.0);
+    let patches = fractal_noise(q * 0.45 + 31.0);
+    let bubbles = value_noise(p * 3.7 + warp * 4.0);
+    // White all along the front, and streaks of it for a long way behind.
+    let front = smoothstep(-2.0, 1.5, behind) * (1.0 - smoothstep(7.0, 26.0, behind));
+    let scum = smoothstep(0.5, 0.68, clumps * 0.6 + patches * 0.5) * (1.0 - smoothstep(20.0, 120.0, behind));
+    // Thickest at the very foot of it, and torn into streaks further up.
+    let foot = 1.0 - smoothstep(1.0, 6.0, behind);
+    let torn = smoothstep(0.42 - 0.2 * foot, 0.64 - 0.1 * foot, clumps);
+    let foam = max(front * torn, scum * 0.6) * (0.45 + 0.4 * bubbles + 0.25 * patches);
+    // It picks up mud from the bottom where it gets shallow.
+    let shore = frame.surge_look.z;
+    let mud = smoothstep(-1.0, 9.0, behind) * smoothstep(shore - 45.0, shore + 15.0, along)
+        * (0.8 + 0.2 * clumps);
+    return vec3<f32>(vec2<f32>(mud, foam) * inside, is_moved);
+}
+
 @fragment
 fn fs_water(in: WaterVertex) -> @location(0) vec4<f32> {
     let to_water = in.position - frame.camera_position;
@@ -122,6 +165,12 @@ fn fs_water(in: WaterVertex) -> @location(0) vec4<f32> {
             normal = wave_normal(in.position.xz, distance_to_water);
         }
         normal = normalize(normal + vec3<f32>(ripple.x, 0.0, ripple.y));
+    }
+    let churn = churned(in.position);
+    // Small steps between blocks shouldn't stand out on one big moving surface.
+    let is_step = !is_surface && churn.z > 0.5;
+    if is_step {
+        normal = vec3<f32>(0.0, 1.0, 0.0);
     }
     let from_below = select(dot(view, in.normal) > 0.0, view.y > 0.0, is_surface);
 
@@ -158,6 +207,12 @@ fn fs_water(in: WaterVertex) -> @location(0) vec4<f32> {
     var color = through * exp(-depth * vec3<f32>(0.42, 0.13, 0.09))
         + scattered * (1.0 - exp(-depth * 0.22));
 
+    if churn.x > 0.0 {
+        let silt = vec3<f32>(0.2, 0.155, 0.1) * (frame.ambient + frame.light_color * (0.15 + 0.35 * shadow)) * daylight;
+        // Where it's thin, the ground still shows through.
+        color = mix(color, silt, churn.x * (0.45 + 0.5 * (1.0 - exp(-depth * 1.5))));
+    }
+
     var bounce = reflect(view, normal);
     bounce.y = abs(bounce.y);
     let fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(-view, normal), 0.0), 5.0);
@@ -183,7 +238,8 @@ fn fs_water(in: WaterVertex) -> @location(0) vec4<f32> {
     let foam = smoothstep(0.3, 0.0, depth) * value_noise(in.position.xz * 5.0 + frame.time * 0.4);
     let foam_light = frame.ambient * daylight + frame.light_color * shadow * 0.4;
     color += foam * 0.25 * foam_light;
-    color = mix(color, foam_light * 0.9, white_water(in.position, flow, is_surface));
+    let white = max(select(white_water(in.position, flow, is_surface), 0.0, is_step) * (1.0 - churn.z), churn.y * 0.85);
+    color = mix(color, foam_light * 0.9, white);
 
     return vec4<f32>(add_fog(color, in.position, in.daylight), 1.0);
 }

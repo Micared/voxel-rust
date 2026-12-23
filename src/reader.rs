@@ -35,6 +35,7 @@ const HEIGHT: f32 = 13.0;
 /// What something is, with the most urgent first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
+    Disaster,
     Eruption,
     Cyclone,
     Weather,
@@ -46,6 +47,7 @@ enum Kind {
 impl Kind {
     fn color(self) -> Vec4 {
         match self {
+            Kind::Disaster => Vec4::new(1.0, 0.05, 0.05, 1.0),
             Kind::Eruption => Vec4::new(1.0, 0.12, 0.03, 1.0),
             Kind::Cyclone => Vec4::new(0.95, 0.1, 0.6, 1.0),
             Kind::Weather => Vec4::new(1.0, 0.7, 0.05, 1.0),
@@ -99,11 +101,13 @@ impl Reader {
         }
     }
 
-    /// Looks around for things. `erupting` is the middle of a volcano that's at work.
+    /// Looks around for things. `danger` is a disaster that's going on, and `erupting` the
+    /// middle of a volcano that's at work.
     pub fn update(
         &mut self,
         world: &World,
         storms: &Storms,
+        danger: Option<(&'static str, Vec2)>,
         erupting: Option<IVec2>,
         friends: Vec<(String, Vec3)>,
         viewer: Vec3,
@@ -124,6 +128,9 @@ impl Reader {
         let mut add = |kind, label: &str, at| {
             found.push(Sighting { kind, label: label.to_string(), at });
         };
+        if let Some((name, at)) = danger {
+            add(Kind::Disaster, name, at);
+        }
         for storm in storms.cyclones_near(viewer) {
             let name = if storm.strength > HURRICANE { "HURRICANE EYE" } else { "TROPICAL STORM" };
             add(Kind::Cyclone, name, storm.center);
@@ -285,7 +292,7 @@ mod tests {
         let mut reader = Reader::new();
         let friend = ("ANNA".to_string(), viewer - Vec3::Z * 50.0);
         let clock = std::time::Instant::now();
-        reader.update(&world, &storms, None, vec![friend.clone()], viewer, 0.1);
+        reader.update(&world, &storms, None, None, vec![friend.clone()], viewer, 0.1);
         println!("first look took {:?}", clock.elapsed());
         let spot = flat(viewer);
         let lines: Vec<String> = reader.seen.iter().map(|seen| seen.describe(spot)).collect();
@@ -294,7 +301,7 @@ mod tests {
         assert!(lines.contains(&"ANNA - 50 BLOCKS NORTH".to_string()));
         assert!(lines.iter().any(|line| line.starts_with("SPAWN - 300 BLOCKS WEST")));
         reader.is_open = false;
-        reader.update(&world, &storms, None, vec![friend], viewer, 0.1);
+        reader.update(&world, &storms, None, None, vec![friend], viewer, 0.1);
         assert!(reader.seen.is_empty());
     }
 }

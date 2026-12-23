@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec2, IVec2, Vec2, Vec3};
+use glam::{DVec2, IVec2, Vec2, Vec3, Vec4};
 
 use crate::{
     air,
@@ -184,6 +184,11 @@ pub struct Conditions {
     pub storm_turn: f32,
     /// How dark and wild that storm makes everything here.
     pub menace: f32,
+    /// What disasters look like. Matches `Frame` in common.wgsl.
+    pub tornado: Vec4,
+    pub tornado_look: Vec4,
+    pub surge: Vec4,
+    pub surge_look: Vec4,
 }
 
 #[repr(C)]
@@ -1082,6 +1087,28 @@ fn add_quad(vertices: &mut Vec<ParticleVertex>, corners: [Vec3; 4], alpha: f32, 
         glow,
         offset: Vec2::ZERO,
     }));
+}
+
+/// Adds a flat piece of something that tumbles through the air.
+pub fn add_scrap(
+    vertices: &mut Vec<ParticleVertex>,
+    middle: Vec3,
+    along: Vec3,
+    across: Vec3,
+    color: Vec3,
+    alpha: f32,
+) {
+    let first = vertices.len();
+    let corners = [
+        middle - along - across,
+        middle + along - across,
+        middle + along + across,
+        middle - along + across,
+    ];
+    add_quad(vertices, corners, alpha, 0.0);
+    for vertex in &mut vertices[first..] {
+        vertex.color = color;
+    }
 }
 
 /// Adds a hailstone.

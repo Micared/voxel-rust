@@ -50,7 +50,8 @@ impl Renderer {
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .expect("surface is not supported by this adapter");
-        config.present_mode = wgpu::PresentMode::AutoVsync;
+        // Shows every frame as soon as it's done, instead of waiting for the monitor.
+        config.present_mode = wgpu::PresentMode::AutoNoVsync;
         // Colours are worked out as amounts of light, and sRGB formats convert them.
         let formats = surface.get_capabilities(&adapter).formats;
         let srgb = formats

@@ -600,6 +600,9 @@ impl Mobs {
     }
 
     pub fn update(&mut self, world: &World, players: &[Vec3], rests: bool, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
         self.clock += dt;
         for &player in players {
             self.settle_nearby(world, player);
@@ -676,6 +679,9 @@ impl Mobs {
 
     /// Moves everyone along to where the host saw them, instead of letting them decide.
     pub fn follow(&mut self, world: &World, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
         for mob in &mut self.mobs {
             mob.follow(world, dt);
             if mob.speaks(dt, &mut self.random) && self.voices.len() < 32 {

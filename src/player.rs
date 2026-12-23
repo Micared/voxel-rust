@@ -88,6 +88,13 @@ impl Player {
         }
     }
 
+    /// Lets something strong drag the body along, in blocks per second squared.
+    pub fn push(&mut self, pull: Vec3, dt: f32) {
+        if !self.is_flying {
+            self.body.velocity += pull * dt;
+        }
+    }
+
     /// Where the feet are.
     pub fn position(&self) -> Vec3 {
         self.body.position
@@ -115,6 +122,9 @@ impl Player {
 
     /// Moves someone who plays on another computer to where they are now.
     pub fn follow(&mut self, position: Vec3, on_ground: bool, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
         self.swing = (self.swing - dt).max(0.0);
         let moved = (position - self.body.position).with_y(0.0).length();
         self.body.position = position;
@@ -136,6 +146,9 @@ impl Player {
         input: Input,
         dt: f32,
     ) {
+        if dt <= 0.0 {
+            return;
+        }
         self.swing = (self.swing - dt).max(0.0);
         self.body.lag *= (-14.0 * dt).exp();
         let block = |pos| space(pos).map(|(block, _)| block);

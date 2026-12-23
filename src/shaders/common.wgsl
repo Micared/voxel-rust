@@ -43,6 +43,15 @@ struct Frame {
     storm_turn: f32,
     // How dark and wild it makes everything around the camera.
     menace: f32,
+    // Where a tornado touches the ground, and how strong it is from 0 to 1.
+    tornado: vec4<f32>,
+    // Its age in seconds, something random, how thin and loose it has got, and 1 at sea.
+    tornado_look: vec4<f32>,
+    // Where a tsunami began, and which way it goes.
+    surge: vec4<f32>,
+    // How far its front has come, half its width, how far away the shore is, and how much it
+    // still churns, from 0 to 1.
+    surge_look: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;

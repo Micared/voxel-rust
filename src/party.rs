@@ -14,12 +14,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use glam::{IVec2, IVec3, Vec3};
+use glam::{IVec2, IVec3, Vec2, Vec3};
 
 use crate::{
     body::Glide,
     camera::Camera,
     chunk::{Block, HEIGHT, SIZE},
+    disasters::{self, Disasters},
     eruptions::{Chambers, Eruptions, Sight},
     hotbar::Hotbar,
     mesh::MeshData,
@@ -35,7 +36,7 @@ use crate::{
 };
 
 /// Has to go up whenever the messages change, or the land that comes from a seed.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// Players in one world, including the host.
 const MOST_PLAYERS: usize = 8;
 /// Longest name of a player, in letters.
@@ -79,6 +80,7 @@ pub struct Stage<'a> {
     pub world: &'a mut World,
     pub mobs: &'a mut Mobs,
     pub eruptions: &'a mut Eruptions,
+    pub disasters: &'a mut Disasters,
     pub storms: &'a mut Storms,
     pub time_of_day: &'a mut f32,
     pub player: &'a Player,
@@ -195,6 +197,7 @@ struct Snapshot {
     clock: f64,
     forecast: Forecast,
     eruption: Option<Sight>,
+    disaster: Option<disasters::Sight>,
     players: Vec<(PeerId, Pose)>,
     /// Positions of animals are relative to this.
     near: Vec3,
@@ -523,6 +526,14 @@ impl Snapshot {
             }
             put_f32s(bytes, [sight.age, sight.fill]);
         }
+        bytes.push(self.disaster.is_some() as u8);
+        if let Some(sight) = self.disaster {
+            let kind = disasters::Kind::ALL.iter().position(|&kind| kind == sight.kind);
+            bytes.push(kind.expect("every disaster has a number") as u8);
+            put_u32(bytes, sight.shape);
+            let (start, heading) = (sight.start, sight.heading);
+            put_f32s(bytes, [sight.age, start.x, start.y, heading.x, heading.y]);
+        }
         bytes.push(self.players.len() as u8);
         for (id, pose) in &self.players {
             put_u32(bytes, *id);
@@ -560,6 +571,21 @@ impl Snapshot {
                 Some(Sight { middle, age, fill, level })
             }
         };
+        let disaster = match reader.take()? {
+            [0] => None,
+            _ => {
+                let [kind] = reader.take()?;
+                let kind = *disasters::Kind::ALL.get(kind as usize)?;
+                let shape = reader.u32()?;
+                let age = reader.f32()?;
+                let start = Vec2::new(reader.f32()?, reader.f32()?);
+                let heading = Vec2::new(reader.f32()?, reader.f32()?);
+                let is_good = (0.0..1000.0).contains(&age)
+                    && start.abs().max_element() <= FURTHEST as f32
+                    && (0.9..1.1).contains(&heading.length());
+                is_good.then_some(Some(disasters::Sight { kind, age, start, heading, shape }))?
+            }
+        };
         let mut players = Vec::new();
         let [count] = reader.take()?;
         for _ in 0..count {
@@ -589,6 +615,7 @@ impl Snapshot {
             clock,
             forecast,
             eruption,
+            disaster,
             players,
             near,
             animals,
@@ -708,7 +735,15 @@ fn copy(text: &str) -> bool {
         "xsel"
     };
     let copying = || {
-        let mut child = Command::new(program).stdin(Stdio::piped()).spawn()?;
+        let mut command = Command::new(program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Keeps a console window from flashing up.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.stdin(Stdio::piped()).spawn()?;
         // Closing its input is what makes it finish.
         child.stdin.take().map_or(Ok(()), |mut input| input.write_all(text.as_bytes()))?;
         child.wait()
@@ -1093,6 +1128,7 @@ impl Host {
                 clock: stage.storms.clock(),
                 forecast: stage.storms.forecast(),
                 eruption: stage.eruptions.sight(),
+                disaster: stage.disasters.sight(),
                 players: [host].into_iter().chain(others.map(|other| (other.id, other.pose))).collect(),
                 near,
                 animals,
@@ -1290,6 +1326,7 @@ impl Guest {
         if stage.eruptions.follow(stage.world, snapshot.eruption) {
             news.push(News::Tell("THE GROUND IS RUMBLING".to_string()));
         }
+        stage.disasters.follow(snapshot.disaster);
         stage.mobs.set_sightings(&snapshot.animals);
         self.peers
             .retain(|peer| snapshot.players.iter().any(|(id, _)| *id == peer.id));
@@ -1313,6 +1350,7 @@ mod tests {
         world: World,
         mobs: Mobs,
         eruptions: Eruptions,
+        disasters: Disasters,
         storms: Storms,
         time_of_day: f32,
         player: Player,
@@ -1328,6 +1366,7 @@ mod tests {
                 world,
                 mobs: Mobs::new(save.seed, save.herds),
                 eruptions: Eruptions::new(save.seed, save.chambers),
+                disasters: Disasters::new(save.seed),
                 storms: Storms::new(save.seed),
                 time_of_day: save.time_of_day,
                 camera: Camera::looking_at(player.eye(), player.eye() + save.looking),
@@ -1340,6 +1379,7 @@ mod tests {
                 world: &mut self.world,
                 mobs: &mut self.mobs,
                 eruptions: &mut self.eruptions,
+                disasters: &mut self.disasters,
                 storms: &mut self.storms,
                 time_of_day: &mut self.time_of_day,
                 player: &self.player,
@@ -1649,6 +1689,13 @@ mod tests {
                     age: 12.5,
                     fill: 0.75,
                     level: 300,
+                }),
+                disaster: Some(disasters::Sight {
+                    kind: disasters::Kind::Meteor,
+                    age: 3.5,
+                    start: Vec2::new(-70.5, 12.0),
+                    heading: Vec2::Y,
+                    shape: 77,
                 }),
                 players: vec![(0, pose), (3, pose)],
                 near: Vec3::new(100.0, 64.0, -100.0),

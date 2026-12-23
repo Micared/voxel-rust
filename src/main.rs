@@ -1,3 +1,6 @@
+// The finished game is only a window, without a console behind it.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod air;
 #[cfg(test)]
 mod bmp;
@@ -8,6 +11,7 @@ mod chunk;
 mod climate;
 mod controls;
 mod cyclones;
+mod disasters;
 mod eruptions;
 mod geology;
 mod heat;
@@ -61,6 +65,7 @@ use camera::Camera;
 use chunk::Block;
 use controls::Controls;
 use geology::SEA_LEVEL;
+use disasters::Disasters;
 use eruptions::{Chambers, Eruptions};
 use hotbar::Hotbar;
 use hud::{FrameCounter, Hud};
@@ -83,6 +88,9 @@ use world::{Changes, MeshUpdate, Role, World};
 const SEED: u32 = 1337;
 /// Longest step the camera takes in one frame, so a stall doesn't fling it away.
 const MAX_FRAME_SECONDS: f32 = 0.1;
+/// Shortest step that the world takes. Frames that come faster than this are still drawn, but
+/// with steps any smaller, rounding would make things stick or jitter.
+const MIN_STEP: f32 = 0.002;
 /// Length of a day and night, in seconds.
 const DAY_LENGTH: f32 = 1200.0;
 /// How much faster the day passes while T is held.
@@ -164,6 +172,15 @@ fn weather_clock() -> f64 {
     now.map_or(0.0, |time| time.as_secs_f64() % WEATHER_CYCLE)
 }
 
+/// How far the world moves on in a frame. Time that's too short for a step is saved up.
+fn step(saved: &mut f32, frame_seconds: f32) -> f32 {
+    *saved += frame_seconds;
+    if *saved < MIN_STEP {
+        return 0.0;
+    }
+    std::mem::take(saved).min(MAX_FRAME_SECONDS)
+}
+
 /// A world where nothing has happened yet.
 fn new_save(seed: u32) -> Save {
     let (slots, selected) = Hotbar::new().contents();
@@ -212,6 +229,7 @@ struct App {
     view: View,
     storms: Storms,
     eruptions: Eruptions,
+    disasters: Disasters,
     mobs: Mobs,
     reader: Reader,
     /// Something to tell the player, and the seconds it stays.
@@ -219,7 +237,9 @@ struct App {
     frame_counter: FrameCounter,
     shows_frame_rate: bool,
     /// Seconds since the start.
-    time: f32,
+    time: f64,
+    /// Time that hasn't been long enough for a step yet.
+    saved_time: f32,
     time_of_day: f32,
     controls: Controls,
     mouse_captured: bool,
@@ -277,12 +297,14 @@ impl App {
             view: View::Eyes,
             storms,
             eruptions: Eruptions::new(save.seed ^ save.time_of_day.to_bits(), save.chambers),
+            disasters: Disasters::new(save.seed ^ save.time_of_day.to_bits()),
             mobs: Mobs::new(save.seed, save.herds),
             reader: Reader::new(),
             message: (String::new(), 0.0),
             frame_counter: FrameCounter::default(),
             shows_frame_rate: true,
             time: 0.0,
+            saved_time: 0.0,
             time_of_day: save.time_of_day,
             controls: Controls::default(),
             mouse_captured: false,
@@ -365,6 +387,7 @@ impl App {
             world: &mut self.world,
             mobs: &mut self.mobs,
             eruptions: &mut self.eruptions,
+            disasters: &mut self.disasters,
             storms: &mut self.storms,
             time_of_day: &mut self.time_of_day,
             player: &self.player,
@@ -434,6 +457,25 @@ impl App {
         self.shout(News::Knock(at.as_vec3() + 0.5, effect, volume));
     }
 
+    fn update_disasters(&mut self, feet: Vec3, ears: &Camera, dt: f32) {
+        let (weather, leads) = (self.storms.conditions(), self.guest.is_none());
+        self.disasters.update(&mut self.world, feet, &weather, leads, dt);
+        if let Some(warning) = self.disasters.take_warning() {
+            self.shout(News::Tell(warning.clone()));
+            self.message = (warning, MESSAGE_TIME * 1.5);
+        }
+        for blast in self.disasters.take_blasts() {
+            self.shout(News::Blast(blast));
+            self.mobs.scare(blast, BLAST_HEARD_FROM * 3.0);
+            self.flash = self.flash.max(1.0 - blast.distance(ears.position) / 250.0);
+            self.play_at(Effect::Eruption, 1.0, 180.0, blast, ears);
+            self.play_at(Effect::Explosion, 1.0, 120.0, blast, ears);
+        }
+        if let Some((center, reach)) = self.disasters.scare().filter(|_| dt > 0.0) {
+            self.mobs.scare(Vec3::new(center.x, feet.y, center.y), reach);
+        }
+    }
+
     fn feel_blast(&mut self, blast: Vec3, ears: &Camera) {
         let brightness = 1.0 - blast.distance(ears.position) / BLAST_SEEN_FROM;
         self.flash = self.flash.max(brightness);
@@ -466,6 +508,7 @@ impl App {
     fn leave(&mut self) {
         // The host looks after a world that's someone else's.
         if self.guest.is_none() {
+            self.disasters.stop(&mut self.world);
             self.store.save_now(self.to_save());
             if self.store.has_failed() {
                 return;
@@ -609,6 +652,8 @@ impl App {
         let outside = |level: f32| level * (0.1 + 0.9 * open);
         let temperature = self.world.climate(ears.position).0 + weather.chill;
         let chirps = self.is_dark() && temperature > 9.0 && weather.precipitation < 0.1;
+        let (gale, surf) = self.disasters.roar(ears.position);
+        let rumble = self.disasters.shake(ears.position).max(self.eruptions.shake(ears.position));
         let ambience = if self.menu.is_some() {
             Ambience {
                 wind: 0.12,
@@ -616,12 +661,12 @@ impl App {
             }
         } else {
             Ambience {
-                wind: outside(((speed - 0.5) / 19.0).clamp(0.0, 1.0)),
+                wind: outside(((speed - 0.5) / 19.0).clamp(0.0, 1.0).max(gale)),
                 rain: outside(weather.precipitation * (1.0 - weather.snow_share)),
-                water: self.liquids.0,
+                water: self.liquids.0.max(surf),
                 lava: self.liquids.1,
                 fire: self.world.fire_noise(ears.position),
-                rumble: self.eruptions.shake(ears.position),
+                rumble: rumble.max(0.6 * gale),
                 crickets: if chirps { open } else { 0.0 },
                 muffled: if self.world.is_underwater(ears.position) { 1.0 } else { 0.0 },
             }
@@ -798,6 +843,23 @@ impl App {
                 let message = if self.reader.is_open { "WORLD READER ON" } else { "WORLD READER OFF" };
                 self.message = (message.to_string(), MESSAGE_TIME * 0.4);
             }
+            KeyCode::KeyK if self.is_inventory_open => {}
+            KeyCode::KeyK if self.guest.is_some() => {
+                let message = "ONLY THE HOST CAN CAUSE DISASTERS".to_string();
+                self.message = (message, MESSAGE_TIME * 0.6);
+            }
+            KeyCode::KeyK => {
+                // Shift only picks another one.
+                let message = if self.controls.is_held(KeyCode::ShiftLeft) {
+                    self.disasters.choose_next()
+                } else {
+                    let (feet, forward) = (self.player.position(), self.camera.forward());
+                    let message = self.disasters.unleash(&mut self.world, feet, forward);
+                    self.shout(News::Tell(message.clone()));
+                    message
+                };
+                self.message = (message, MESSAGE_TIME);
+            }
             KeyCode::KeyV => self.view = self.view.next(),
             KeyCode::F3 => self.shows_frame_rate = !self.shows_frame_rate,
             KeyCode::KeyR if self.guest.is_some() => {
@@ -863,9 +925,9 @@ impl App {
         let frame_seconds = self.last_frame.elapsed().as_secs_f32();
         self.last_frame = Instant::now();
         self.frame_counter.add(frame_seconds);
-        let dt = frame_seconds.min(MAX_FRAME_SECONDS);
+        let dt = step(&mut self.saved_time, frame_seconds);
 
-        self.time += dt;
+        self.time += dt as f64;
         let day_speed = if self.controls.is_held(KeyCode::KeyT) && self.guest.is_none() {
             FAST_FORWARD
         } else {
@@ -888,6 +950,10 @@ impl App {
             let wind = self.storms.conditions().wind.clamp_length_max(STRONGEST_PUSH);
             self.player.blow(Vec3::new(wind.x, 0.0, wind.y), dt);
         }
+        let feet = self.player.position();
+        let spot = feet.floor().as_ivec3();
+        let ground = self.world.surface(spot.x, spot.z).max(SEA_LEVEL) as f32;
+        self.player.push(self.disasters.push(feet, ground), dt);
         let world = &self.world;
         self.player
             .update(&|pos| world.space(pos), &self.camera, self.controls.input(), dt);
@@ -977,6 +1043,9 @@ impl App {
         }
 
         let feet = self.player.position();
+        if self.menu.is_none() {
+            self.update_disasters(feet, &camera, dt);
+        }
         // Nothing erupts behind the first screen.
         if self.menu.is_none()
             && self.eruptions.update(&mut self.world, feet, self.storms.conditions().wind, dt)
@@ -1008,10 +1077,13 @@ impl App {
             peer.add_to(&mut animals);
         }
         let mut particles = self.eruptions.particles(&camera);
+        particles.extend(self.disasters.particles(&self.world, &camera));
         particles.extend(self.storms.particles(&self.world, &camera));
-        // Everything trembles a little while a volcano is at work.
-        let tremble = Vec3::new(41.0, 47.0, 37.0) * self.time;
-        camera.position += tremble.map(f32::sin) * 0.05 * self.eruptions.shake(camera.position);
+        // Everything trembles a little while a volcano is at work, and more in an earthquake.
+        let tremble = [41.0, 47.0, 37.0].map(|speed| (self.time * speed).sin() as f32);
+        let shake = 0.05 * self.eruptions.shake(camera.position)
+            + 0.11 * self.disasters.shake(camera.position);
+        camera.position += Vec3::from_array(tremble) * shake;
         self.message.1 = (self.message.1 - dt).max(0.0);
         let looking_at = self
             .world
@@ -1026,7 +1098,7 @@ impl App {
             self.draw_names(&mut hud, &camera);
             let friends = self.peers().map(|peer| (peer.name.clone(), peer.position())).collect();
             let erupting = self.eruptions.sight().map(|sight| sight.middle);
-            self.reader.update(&self.world, &self.storms, erupting, friends, feet, dt);
+            self.reader.update(&self.world, &self.storms, self.disasters.danger(), erupting, friends, feet, dt);
             if !self.is_inventory_open {
                 self.reader.draw(&mut hud, feet, self.camera.forward());
             }
@@ -1111,12 +1183,15 @@ impl App {
         }
         // Keep drawing, except while minimised. Restoring the window starts it again.
         if !is_minimized {
+            // A tornado brings its own dark clouds along.
+            let mut weather = self.storms.conditions();
+            self.disasters.dress(&self.world, camera.position, &mut weather);
             renderer.render(&Moment {
                 camera: &camera,
-                time: self.time,
+                time: self.time as f32,
                 time_of_day: self.time_of_day,
                 underwater: self.world.is_underwater(camera.position),
-                weather: self.storms.conditions(),
+                weather,
             });
             renderer.window().request_redraw();
         }
@@ -1237,6 +1312,7 @@ impl ApplicationHandler for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if self.guest.is_none() {
+            self.disasters.stop(&mut self.world);
             self.store.save_now(self.to_save());
         }
         // Say goodbye, so the others don't have to wonder.
@@ -1261,4 +1337,20 @@ fn main() {
     event_loop
         .run_app(&mut App::new())
         .expect("event loop failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_passes_equally_fast_at_any_frame_rate() {
+        for frames in [20, 60, 144, 700, 3000, 20_000] {
+            let mut saved = 0.0;
+            let steps: Vec<f32> = (0..frames).map(|_| step(&mut saved, 1.0 / frames as f32)).collect();
+            let total = steps.iter().sum::<f32>();
+            assert!((total - 1.0).abs() < 0.01, "{total} seconds at {frames} frames");
+            assert!(steps.iter().all(|&step| step == 0.0 || step >= MIN_STEP));
+        }
+    }
 }

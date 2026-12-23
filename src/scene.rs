@@ -4,7 +4,7 @@
 use std::{collections::HashMap, ops::Range};
 
 use bytemuck::{Pod, Zeroable};
-use glam::{IVec2, Mat4, UVec2, Vec2, Vec3};
+use glam::{IVec2, Mat4, UVec2, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 use crate::{
@@ -61,6 +61,12 @@ const PARTICLE_SHADER: &str = concat!(
     include_str!("shaders/common.wgsl"),
     include_str!("shaders/atmosphere.wgsl"),
     include_str!("shaders/particles.wgsl"),
+);
+const TORNADO_SHADER: &str = concat!(
+    include_str!("shaders/common.wgsl"),
+    include_str!("shaders/atmosphere.wgsl"),
+    include_str!("shaders/screen.wgsl"),
+    include_str!("shaders/tornado.wgsl"),
 );
 const FINAL_SHADER: &str = concat!(
     include_str!("shaders/common.wgsl"),
@@ -120,6 +126,10 @@ struct FrameUniform {
     storm_turn: f32,
     menace: f32,
     padding: [f32; 2],
+    tornado: Vec4,
+    tornado_look: Vec4,
+    surge: Vec4,
+    surge_look: Vec4,
 }
 
 /// Matches `Cascade` in shadow.wgsl.
@@ -267,6 +277,7 @@ struct Pipelines {
     sky: wgpu::RenderPipeline,
     shafts: wgpu::RenderPipeline,
     water: wgpu::RenderPipeline,
+    tornado: wgpu::RenderPipeline,
     particles: wgpu::RenderPipeline,
     shrink: wgpu::RenderPipeline,
     grow: wgpu::RenderPipeline,
@@ -553,6 +564,10 @@ impl Scene {
             storm_turn: weather.storm_turn,
             menace: weather.menace,
             padding: [0.0; 2],
+            tornado: weather.tornado,
+            tornado_look: weather.tornado_look,
+            surge: weather.surge,
+            surge_look: weather.surge_look,
         };
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame));
 
@@ -646,7 +661,7 @@ impl Scene {
                 );
             }
         }
-        if has_water || self.particles.is_some() {
+        if has_water {
             let mut pass = begin_pass(
                 encoder,
                 "water",
@@ -654,18 +669,36 @@ impl Scene {
                 Some((&targets.depth_view, false)),
             );
             pass.set_bind_group(0, &self.frame_bind_group, &[]);
-            if has_water {
-                pass.set_bind_group(1, &targets.before_water, &[]);
-                pass.set_pipeline(&self.pipelines.water);
-                for (chunk, sections) in &visible {
-                    chunk.draw(&mut pass, chosen(&chunk.water, *sections));
-                }
+            pass.set_bind_group(1, &targets.before_water, &[]);
+            pass.set_pipeline(&self.pipelines.water);
+            for (chunk, sections) in &visible {
+                chunk.draw(&mut pass, chosen(&chunk.water, *sections));
             }
-            if let Some((buffer, count)) = &self.particles {
-                pass.set_pipeline(&self.pipelines.particles);
-                pass.set_vertex_buffer(0, buffer.slice(..));
-                pass.draw(0..*count, 0..1);
-            }
+        }
+        if weather.tornado.w > 0.0 && !moment.underwater {
+            // It has to know how far away everything is by now, including the water.
+            encoder.copy_texture_to_texture(
+                targets.depth.as_image_copy(),
+                targets.depth_copy.as_image_copy(),
+                targets.depth.size(),
+            );
+            let mut pass = begin_pass(encoder, "tornado", Some((&targets.color_view, false)), None);
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            pass.set_bind_group(1, &targets.before_water, &[]);
+            pass.set_pipeline(&self.pipelines.tornado);
+            pass.draw(0..3, 0..1);
+        }
+        if let Some((buffer, count)) = &self.particles {
+            let mut pass = begin_pass(
+                encoder,
+                "particles",
+                Some((&targets.color_view, false)),
+                Some((&targets.depth_view, false)),
+            );
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            pass.set_pipeline(&self.pipelines.particles);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..*count, 0..1);
         }
 
         {
@@ -1033,6 +1066,7 @@ fn create_pipelines(
     let sky_shader = shader("sky", SKY_SHADER);
     let shaft_shader = shader("shafts", SHAFT_SHADER);
     let water_shader = shader("water", WATER_SHADER);
+    let tornado_shader = shader("tornado", TORNADO_SHADER);
     let particle_shader = shader("particles", PARTICLE_SHADER);
     let hud_shader = shader("hud", HUD_SHADER);
     let bloom_shader = shader("bloom", BLOOM_SHADER);
@@ -1052,6 +1086,7 @@ fn create_pipelines(
     };
     let add = blend(wgpu::BlendFactor::One, wgpu::BlendFactor::One);
     let fade = blend(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::OneMinusSrcAlpha);
+    let cover = blend(wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrcAlpha);
     let invert = blend(wgpu::BlendFactor::OneMinusDst, wgpu::BlendFactor::Zero);
 
     let frame = Some(&layouts.frame);
@@ -1124,6 +1159,17 @@ fn create_pipelines(
             // Water can be seen from below as well.
             cull: None,
             depth: Some((true, nearer)),
+        }
+        .build(device),
+        tornado: Recipe {
+            label: "tornado",
+            shader: &tornado_shader,
+            vertex: "vs_fullscreen",
+            fragment: Some(("fs_tornado", HDR_FORMAT, cover)),
+            layouts: &[frame, screen],
+            vertices: None,
+            cull: None,
+            depth: None,
         }
         .build(device),
         particles: Recipe {
@@ -1633,7 +1679,7 @@ mod tests {
             let mut hud = crate::hud::Hud::new(SIZE);
             let mut reader = crate::reader::Reader::new();
             let friend = ("ANNA".to_string(), position + Vec3::new(30.0, 0.0, -90.0));
-            reader.update(&world, &storms, None, vec![friend], position, 0.1);
+            reader.update(&world, &storms, None, None, vec![friend], position, 0.1);
             reader.draw(&mut hud, position, direction);
             scene.set_hud(&device, &hud.vertices);
             println!(
@@ -1650,6 +1696,98 @@ mod tests {
             };
             let path = folder.join(name).with_extension("bmp");
             take_picture(&device, &queue, &mut scene, &moment, &path);
+        }
+    }
+
+    /// Takes pictures of every kind of disaster.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_disaster_pictures() {
+        use crate::disasters::{Disasters, Kind, inland};
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        for (kind, moments) in [
+            (Kind::Tornado, vec![5.0, 13.0, 20.0, 40.0, 70.0]),
+            (Kind::Earthquake, vec![19.0]),
+            (Kind::Tsunami, vec![19.0, 26.0, 34.0]),
+            (Kind::Meteor, vec![4.2, 7.0, 29.0]),
+        ] {
+            let (device, queue, mut scene, mut world) = load_world(SIZE);
+            let start = if kind == Kind::Tsunami { world.start() } else { inland(&world) };
+            let mut quiet = 0;
+            while quiet < 1500 {
+                quiet += 1;
+                for update in world.update(start, 0.0) {
+                    quiet = 0;
+                    if let MeshUpdate::Upload(pos, mesh) = update {
+                        scene.upload_chunk(&device, pos, &mesh);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let ahead = Vec3::new(0.7, 0.0, -0.7).normalize();
+            let mut disasters = Disasters::new(crate::SEED);
+            while disasters.choose_next() != format!("DISASTER: {} - PRESS K", kind.name()) {}
+            println!("{}", disasters.unleash(&mut world, start, ahead));
+            let mut age = 0.0;
+            for wanted in moments {
+                while age < wanted {
+                    age += 1.0 / 60.0;
+                    disasters.update(&mut world, start, &Conditions::default(), true, 1.0 / 60.0);
+                    for update in world.update(start, 1.0 / 60.0) {
+                        if let MeshUpdate::Upload(pos, mesh) = update {
+                            scene.upload_chunk(&device, pos, &mesh);
+                        }
+                    }
+                    // A wave redraws a lot of land, so this one runs as fast as the game would.
+                    let pause = if kind == Kind::Tsunami { 15 } else { 2 };
+                    std::thread::sleep(Duration::from_millis(pause));
+                }
+                let Some(sight) = disasters.sight() else {
+                    break;
+                };
+                let center = sight.center();
+                let ground = world.surface(center.x as i32, center.y as i32) as f32;
+                let target = Vec3::new(center.x, ground.max(62.0), center.y);
+                let side = sight.heading.perp();
+                let (from, target) = match kind {
+                    Kind::Tornado if wanted == 40.0 => (target - ahead * 60.0 + Vec3::Y * 38.0, target),
+                    Kind::Tornado if wanted == 20.0 => (target + ahead * 60.0 + Vec3::Y * 24.0, target + Vec3::Y * 30.0),
+                    Kind::Tornado => (target - ahead * 150.0 + Vec3::Y * 34.0, target + Vec3::Y * 62.0),
+                    Kind::Earthquake => (target - ahead * 34.0 + Vec3::Y * 30.0, target),
+                    Kind::Tsunami if wanted == 19.0 => {
+                        // Standing on the bare bottom of the sea, right in its way.
+                        let spot = center + sight.heading * 26.0 - side * 14.0;
+                        let from = Vec3::new(spot.x, 68.0, spot.y);
+                        (from, Vec3::new(center.x, 65.0, center.y) + Vec3::new(side.x, 0.0, side.y) * 6.0)
+                    }
+                    Kind::Tsunami => {
+                        // From the shore, looking out to sea and along the beach.
+                        let shore = sight.start + sight.heading * 118.0 - side * 22.0;
+                        let beach = sight.start + sight.heading * 78.0 + side * 8.0;
+                        let from = Vec3::new(shore.x, 0.0, shore.y);
+                        let floor = world.surface(shore.x as i32, shore.y as i32).max(62) as f32;
+                        (from.with_y(floor + 15.0), Vec3::new(beach.x, 63.0, beach.y))
+                    }
+                    Kind::Meteor if wanted < 6.0 => (start + Vec3::Y * 9.0, target + Vec3::Y * 45.0),
+                    Kind::Meteor => (target - ahead * 42.0 + Vec3::Y * 28.0, target),
+                };
+                let camera = Camera::looking_at(from, target);
+                let particles = disasters.particles(&world, &camera);
+                println!("{kind:?} at {wanted}: {} corners, from {from}", particles.len());
+                scene.set_particles(&device, &particles);
+                let mut weather = Conditions { wind: Vec2::new(3.0, 1.0), ..Default::default() };
+                disasters.dress(&world, from, &mut weather);
+                let moment = Moment {
+                    camera: &camera,
+                    time: 20.0,
+                    time_of_day: 0.42,
+                    underwater: false,
+                    weather,
+                };
+                let name = format!("{kind:?} {wanted:.0}.bmp");
+                take_picture(&device, &queue, &mut scene, &moment, &folder.join(name));
+            }
         }
     }
 

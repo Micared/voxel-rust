@@ -198,6 +198,9 @@ pub struct World {
     unsettled: HashSet<IVec3>,
     /// Every loaded block of running water.
     flowing: HashSet<IVec3>,
+    /// Water that a big wave moves about, which doesn't flow by itself. Keeps what was there
+    /// before, and whether that was still as it came to be.
+    held: HashMap<IVec3, (Block, bool)>,
     /// How much water left each position in the last step.
     currents: HashMap<IVec3, i32>,
     /// Amount of running water in each position as it was last drawn, and the chunks where
@@ -268,6 +271,7 @@ impl World {
             carvings: HashMap::new(),
             unsettled: HashSet::new(),
             flowing: HashSet::new(),
+            held: HashMap::new(),
             currents: HashMap::new(),
             drawn_water: HashMap::new(),
             rippling: HashSet::new(),
@@ -439,8 +443,19 @@ impl World {
     }
 
     pub fn changes(&self) -> Changes {
+        let mut edits = self.edits.clone();
+        // A wave passes, so it isn't worth remembering.
+        for (&pos, &(before, was_untouched)) in &self.held {
+            let (chunk_pos, local) = split(pos);
+            let edits = edits.entry(chunk_pos).or_default();
+            if was_untouched {
+                edits.remove(&local);
+            } else {
+                edits.insert(local, before);
+            }
+        }
         Changes {
-            edits: self.edits.clone(),
+            edits,
             carvings: self.carvings.clone(),
         }
     }
@@ -616,10 +631,108 @@ impl World {
     }
 
     /// The kind of block somewhere, even if it's carved.
-    fn solid_block(&self, pos: IVec3) -> Option<Block> {
+    pub fn solid_block(&self, pos: IVec3) -> Option<Block> {
         match self.remains(pos) {
             Some(remains) => Some(remains.block),
             None => self.block(pos),
+        }
+    }
+
+    /// Rips a block out, however hard it is, and gives what it was. Explosives go off instead.
+    pub fn tear(&mut self, pos: IVec3) -> Option<Block> {
+        if self.role == Role::Guest || pos.y <= 0 {
+            return None;
+        }
+        let block = self.solid_block(pos).filter(|block| block.is_solid())?;
+        if block == Block::Tnt {
+            self.light_fuse(pos, CHAIN_SECONDS);
+            return None;
+        }
+        if self.remains(pos).is_some() {
+            self.carve(pos, WHOLE);
+        } else {
+            self.set_block(pos, Block::Air);
+        }
+        Some(block)
+    }
+
+    /// Whether what's at a position is different from how it came to be.
+    pub fn is_changed(&self, pos: IVec3) -> bool {
+        let (chunk_pos, local) = split(pos);
+        self.edits.get(&chunk_pos).is_some_and(|edits| edits.contains_key(&local))
+    }
+
+    /// Every column where something may have been built, with some room around them.
+    pub fn built_columns(&self) -> HashSet<IVec2> {
+        let mut columns = HashSet::new();
+        for (chunk_pos, edits) in &self.edits {
+            let solid = edits.iter().filter(|(_, block)| block.is_solid()).map(|(pos, _)| pos);
+            let carved = self.carvings.get(chunk_pos).into_iter().flat_map(HashMap::keys);
+            columns.extend(solid.chain(carved).map(|pos| *chunk_pos * SIZE + IVec2::new(pos.x, pos.z)));
+        }
+        let near = |column: IVec2| (-2..=2).flat_map(move |x| (-2..=2).map(move |z| column + IVec2::new(x, z)));
+        columns.into_iter().flat_map(near).collect()
+    }
+
+    /// Sets how much water is in a position while a wave passes, if there's room for any. The
+    /// sea can be drained like this too. Once it's back to how it was, that's the end of it.
+    pub fn hold_water(&mut self, pos: IVec3, amount: i32) {
+        if self.role == Role::Guest {
+            return;
+        }
+        let (before, was_untouched) = match self.held.get(&pos) {
+            Some(&held) => held,
+            None => match self.space(pos) {
+                Some((block @ (Block::Air | Block::Flow(_) | Block::Water), 0)) => {
+                    (block, !self.is_changed(pos))
+                }
+                _ => return,
+            },
+        };
+        let is_back = match before {
+            Block::Water => amount >= (water::LAKE_LEVEL * water::CAPACITY as f32) as i32,
+            _ => amount == 0,
+        };
+        if !is_back {
+            self.held.entry(pos).or_insert((before, was_untouched));
+            self.set_amount(pos, amount);
+            return;
+        }
+        if self.held.remove(&pos).is_none() {
+            return;
+        }
+        let block = if before == Block::Water { before } else { Block::Air };
+        self.set_liquid(pos, block);
+        // Everything is as it was before the wave, so there's nothing to save.
+        let (chunk_pos, local) = split(pos);
+        if was_untouched && let Some(edits) = self.edits.get_mut(&chunk_pos) {
+            edits.remove(&local);
+        }
+    }
+
+    /// How much water a wave is moving about, in blocks, and how much of the sea is missing.
+    #[cfg(test)]
+    pub fn held_water(&self) -> (i32, i32) {
+        let (mut there, mut gone) = (0, 0);
+        for (&pos, &(before, _)) in &self.held {
+            let amount = match self.block(pos) {
+                Some(Block::Flow(amount)) => amount as i32,
+                _ => 0,
+            };
+            if before == Block::Water {
+                gone += water::CAPACITY - amount;
+            } else {
+                there += amount;
+            }
+        }
+        (there / water::CAPACITY, gone / water::CAPACITY)
+    }
+    /// Leaves some of that water behind, which flows like any other from now on.
+    pub fn release_water(&mut self, pos: IVec3, amount: i32) {
+        if self.held.contains_key(&pos) {
+            self.hold_water(pos, amount);
+            self.held.remove(&pos);
+            self.unsettle(pos);
         }
     }
 
@@ -745,7 +858,10 @@ impl World {
     }
 
     /// Sets a block on fire, if it burns.
-    fn kindle(&mut self, pos: IVec3) {
+    pub fn kindle(&mut self, pos: IVec3) {
+        if self.role == Role::Guest {
+            return;
+        }
         let Some(fuel) = self.solid_block(pos).and_then(Block::fuel) else {
             return;
         };
@@ -1436,6 +1552,7 @@ impl World {
     fn step_water(&mut self) {
         let mut positions: Vec<IVec3> = std::mem::take(&mut self.unsettled)
             .into_iter()
+            .filter(|pos| !self.held.contains_key(pos))
             .filter(|&pos| self.block(pos).is_some_and(Block::is_water))
             .collect();
         if positions.len() > MAX_FLOWING {
@@ -1788,6 +1905,10 @@ impl World {
 
 impl Basin for World {
     fn block(&self, pos: IVec3) -> Option<Block> {
+        // Nothing runs into a passing wave, or out of it.
+        if self.held.contains_key(&pos) {
+            return None;
+        }
         World::block(self, pos)
     }
 
@@ -1796,11 +1917,19 @@ impl Basin for World {
     }
 
     fn set_amount(&mut self, pos: IVec3, amount: i32) {
-        let block = if amount == 0 {
-            Block::Air
-        } else {
-            Block::Flow(amount as u8)
-        };
+        self.set_liquid(pos, if amount == 0 { Block::Air } else { Block::Flow(amount as u8) });
+    }
+
+    fn join_lake(&mut self, pos: IVec3) {
+        self.drawn_water.remove(&pos);
+        self.set_block(pos, Block::Water);
+    }
+}
+
+impl World {
+    /// Changes the water in a position, which can also be none at all or part of the sea.
+    fn set_liquid(&mut self, pos: IVec3, block: Block) {
+        let amount = if let Block::Flow(amount) = block { amount as i32 } else { 0 };
         let (chunk_pos, local) = split(pos);
         if !(0..HEIGHT).contains(&pos.y) {
             return;
@@ -1831,7 +1960,8 @@ impl Basin for World {
 
         // Rivers change a little all the time, which nobody would notice.
         let drawn = self.drawn_water.get(&pos).copied().unwrap_or(0);
-        if (amount == 0) == (drawn == 0) && (amount - drawn).abs() < VISIBLE_AMOUNT {
+        let is_sea = old == Block::Water || block == Block::Water;
+        if !is_sea && (amount == 0) == (drawn == 0) && (amount - drawn).abs() < VISIBLE_AMOUNT {
             return;
         }
         if amount == 0 {
@@ -1845,11 +1975,6 @@ impl Basin for World {
                 self.rippling.insert(split(pos + IVec3::new(x, 0, z)).0);
             }
         }
-    }
-
-    fn join_lake(&mut self, pos: IVec3) {
-        self.drawn_water.remove(&pos);
-        self.set_block(pos, Block::Water);
     }
 }
 
