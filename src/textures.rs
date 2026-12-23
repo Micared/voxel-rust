@@ -40,8 +40,11 @@ impl Layer {
 
     /// Whether it has writing on it, which shouldn't be the wrong way round.
     pub fn is_labelled(self) -> bool {
-        let electric = Texture::CableOff as u16..=Texture::ArmSide as u16;
-        self.is(Texture::TntSide) || electric.contains(&self.number())
+        let electric = Texture::CableOff as u16..=Texture::PlaneKit as u16;
+        let meters = Texture::PressureSensor as u16..=Texture::WindSensorOn as u16;
+        self.is(Texture::TntSide)
+            || electric.contains(&self.number())
+            || meters.contains(&self.number())
     }
 
     pub fn is(self, texture: Texture) -> bool {
@@ -196,11 +199,43 @@ pub enum Texture {
     PistonFront,
     PistonSide,
     ArmSide,
+    /// The sides of a logic board, in the order of `circuits::DIRECTIONS`.
+    BoardEast,
+    BoardWest,
+    BoardUp,
+    BoardDown,
+    BoardSouth,
+    BoardNorth,
+    BoardEastOn,
+    BoardWestOn,
+    BoardUpOn,
+    BoardDownOn,
+    BoardSouthOn,
+    BoardNorthOn,
+    BuggyKit,
+    BoatKit,
+    PlaneKit,
+    Tire,
+    WheelHub,
+    RedPaint,
+    YellowPaint,
+    Seat,
+    Headlight,
+    PressureSensor,
+    PressureSensorOn,
+    HumiditySensor,
+    HumiditySensorOn,
+    TemperatureSensor,
+    TemperatureSensorOn,
+    WindSensor,
+    WindSensorOn,
+    SignalOff,
+    SignalOn,
 }
 
 impl Texture {
     /// Every texture, in the same order as the layers on the graphics card.
-    pub const ALL: [Texture; 127] = [
+    pub const ALL: [Texture; 158] = [
         Texture::GrassTop,
         Texture::GrassSide,
         Texture::ForestTop,
@@ -328,6 +363,37 @@ impl Texture {
         Texture::PistonFront,
         Texture::PistonSide,
         Texture::ArmSide,
+        Texture::BoardEast,
+        Texture::BoardWest,
+        Texture::BoardUp,
+        Texture::BoardDown,
+        Texture::BoardSouth,
+        Texture::BoardNorth,
+        Texture::BoardEastOn,
+        Texture::BoardWestOn,
+        Texture::BoardUpOn,
+        Texture::BoardDownOn,
+        Texture::BoardSouthOn,
+        Texture::BoardNorthOn,
+        Texture::BuggyKit,
+        Texture::BoatKit,
+        Texture::PlaneKit,
+        Texture::Tire,
+        Texture::WheelHub,
+        Texture::RedPaint,
+        Texture::YellowPaint,
+        Texture::Seat,
+        Texture::Headlight,
+        Texture::PressureSensor,
+        Texture::PressureSensorOn,
+        Texture::HumiditySensor,
+        Texture::HumiditySensorOn,
+        Texture::TemperatureSensor,
+        Texture::TemperatureSensorOn,
+        Texture::WindSensor,
+        Texture::WindSensorOn,
+        Texture::SignalOff,
+        Texture::SignalOn,
     ];
 }
 

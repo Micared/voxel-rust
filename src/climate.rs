@@ -5,6 +5,7 @@ use glam::Vec2;
 use crate::{
     geology::{Geology, smoothstep},
     noise::Noise,
+    planet::Planet,
 };
 
 /// Latitude of the world's origin. North is towards negative Z.
@@ -51,6 +52,9 @@ impl Climate {
 pub struct Weather {
     edition: u32,
     variation: Noise,
+    /// How much warmer the planet is than now, and how much water it has left.
+    warming: f32,
+    wetness: f32,
 }
 
 /// What the wind brings from one direction.
@@ -61,17 +65,20 @@ struct Wind {
 }
 
 impl Weather {
-    pub fn new(seed: u32, edition: u32) -> Self {
+    pub fn new(seed: u32, edition: u32, planet: Planet) -> Self {
         Self {
             edition,
-            variation: Noise::new(seed.wrapping_add(20)),
+            variation: Noise::new(seed.wrapping_add(20)).turned(planet.since() / 400.0),
+            warming: planet.warming(),
+            wetness: planet.wetness(),
         }
     }
 
     pub fn climate(&self, geology: &Geology, p: Vec2) -> Climate {
         let latitude = latitude(p.y);
         let mut sea_temperature = usual_at(p.y)
-            + self.variation.fractal(p / 700.0, 2) * 10.0;
+            + self.variation.fractal(p / 700.0, 2) * 10.0
+            + self.warming;
 
         // Air circulates in three belts per hemisphere. Winds blow from the east in the
         // tropics and near the poles, and from the west in between.
@@ -96,7 +103,7 @@ impl Weather {
         let variation = 1.0 + self.variation.fractal(p / 450.0 + 77.7, 2) * 1.2;
         Climate {
             sea_temperature,
-            rainfall: 900.0 * moisture * belt * capacity * variation.max(0.2),
+            rainfall: 900.0 * moisture * belt * capacity * variation.max(0.2) * self.wetness,
         }
     }
 

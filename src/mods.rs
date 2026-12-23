@@ -17,6 +17,7 @@ use crate::{
     noise::Noise,
     save,
     sound::Effect,
+    spirits::{Design, MOST_DAYS, MOST_HASTE},
     textures::{GLINTS, Layer, RESOLUTION, SWAYS, Texture},
 };
 
@@ -38,6 +39,8 @@ const EXAMPLE: [(&str, &[u8]); 4] = [
     ("ruby.png", include_bytes!("../mods/_Gemstones/ruby.png")),
     ("lantern.png", include_bytes!("../mods/_Gemstones/lantern.png")),
 ];
+
+const SPIRIT: &str = include_str!("../mods/Eventide/mod.txt");
 
 /// Colours in linear light, row by row from the top left.
 pub type Picture = Vec<Vec3>;
@@ -104,6 +107,7 @@ struct Pack {
     /// New pictures for textures that the game already has, by their number.
     replaced: HashMap<u16, Picture>,
     ores: Vec<Ore>,
+    spirits: Vec<Design>,
     /// What to say about it on the first screen.
     note: Option<String>,
 }
@@ -178,6 +182,11 @@ pub fn pictures() -> &'static [Picture] {
 
 pub fn replacement(texture: Texture) -> Option<&'static Picture> {
     PACK.get()?.replaced.get(&(texture as u16))
+}
+
+/// Every spirit that can be called.
+pub fn spirits() -> &'static [Design] {
+    PACK.get().map_or(&[], |pack| &pack.spirits)
 }
 
 /// Something to say about the mods on the first screen, if there are any.
@@ -272,6 +281,10 @@ fn write_example(folder: &Path) -> std::io::Result<()> {
     for (name, bytes) in EXAMPLE {
         fs::write(example.join(name), bytes)?;
     }
+    // This one is switched off as well, until someone wants it.
+    let spirit = folder.join("_Eventide");
+    fs::create_dir_all(&spirit)?;
+    fs::write(spirit.join("mod.txt"), SPIRIT)?;
     Ok(())
 }
 
@@ -406,6 +419,7 @@ impl Loader {
             let added = match section.kind.as_str() {
                 "block" => self.add_block(name, folder, &section),
                 "texture" => self.replace_texture(folder, &section),
+                "spirit" => self.add_spirit(name, &section),
                 other => Err(format!("there's no such thing as a \"{other}\"")),
             };
             match added {
@@ -524,6 +538,29 @@ impl Loader {
             .ok_or("there's no room for any more pictures")?;
         self.pack.pictures.push(picture);
         Ok(layer)
+    }
+
+    fn add_spirit(&mut self, mod_name: &str, section: &Section) -> Result<(), String> {
+        section.check_keys(&["body", "trim", "glow", "days", "haste", "lasts"])?;
+        let name = section.name.as_str();
+        if name.is_empty() || name.len() > save::MAX_NAME || !name.chars().all(save::is_allowed) {
+            return Err("a name can only have up to 24 letters, digits, spaces and dashes".into());
+        }
+        let days = section.number("days", 1.0, MOST_DAYS)?.unwrap_or(MOST_DAYS);
+        let haste = section.number("haste", 1.0, MOST_HASTE)?.unwrap_or(2.0);
+        let lasts = section.number("lasts", 5.0, 600.0)?.unwrap_or(60.0);
+        let mut colors = Vec::new();
+        for key in ["body", "trim", "glow"] {
+            let color = section.get(key).ok_or(format!("it needs a color for {key}"))?;
+            colors.push(parse_color(color)?);
+        }
+        let mut layers = Vec::new();
+        for (i, color) in colors.into_iter().enumerate() {
+            layers.push(self.add_picture(paint(color, &format!("{mod_name}:{name}:{i}")), 0)?);
+        }
+        let (body, trim, glow) = (layers[0], layers[1], layers[2]);
+        self.pack.spirits.push(Design { name: name.to_string(), body, trim, glow, days, haste, lasts });
+        Ok(())
     }
 
     fn replace_texture(&mut self, folder: &Path, section: &Section) -> Result<(), String> {
@@ -738,6 +775,19 @@ mod tests {
         };
         assert!(named("Ruby Ore").is_solid() && named("Ruby Ore").texture(IVec3::Y).is_some());
         assert_eq!(named("Lantern").shine(), Some(Shine::Warm));
+    }
+
+    #[test]
+    fn the_spirit_loads() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("mods/Eventide");
+        let mut loader = Loader::default();
+        loader.add_mod("Eventide", &folder);
+        assert_eq!(loader.problems, Vec::<String>::new());
+        assert_eq!(loader.pack.spirits[0].name, "Eventide");
+        assert_eq!(loader.pack.pictures.len(), 3);
+        // Faster days than that would flicker.
+        let fast = parse("[spirit Fast]\nbody = #000000\ntrim = #000000\nglow = #000000\ndays = 5000").unwrap();
+        assert!(loader.add_spirit("Fast", &fast[0]).is_err());
     }
 
     #[test]

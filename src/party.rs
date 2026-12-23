@@ -17,8 +17,10 @@ use std::{
 use glam::{IVec2, IVec3, Vec2, Vec3};
 
 use crate::{
+    board::Board,
     body::Glide,
     camera::Camera,
+    chat,
     chunk::{Block, HEIGHT, SIZE},
     disasters::{self, Disasters},
     eruptions::{Chambers, Eruptions, Sight},
@@ -33,12 +35,15 @@ use crate::{
     save::{self, Reader, Save, put_mod_blocks, put_u32},
     shape::{CELLS, Remains},
     sound::Effect,
+    spirits::TOP_SPEED,
     storms::{Forecast, Storms},
+    planet::History,
+    vehicles::{self, Vehicles},
     world::{Change, World, bite},
 };
 
 /// Has to go up whenever the messages change, or the land that comes from a seed.
-const VERSION: u32 = 7;
+const VERSION: u32 = 12;
 /// Players in one world, including the host.
 const MOST_PLAYERS: usize = 8;
 /// Longest name of a player, in letters.
@@ -61,6 +66,12 @@ const MOST_WAITING: usize = 1000;
 const MOST_ANIMALS: usize = 300;
 /// Steps per block in the positions of animals.
 const FINENESS: f32 = 128.0;
+/// How close someone has to be to a logic board to see its wires light up, and to a vehicle to do
+/// anything with it, in blocks.
+const BOARDS_SEEN_FROM: f32 = 16.0;
+const RIDE_REACH: f32 = 12.0;
+/// Most vehicles that one can see.
+const MOST_VEHICLES: u32 = 100;
 /// Seconds between fresh looks at how much daylight reaches someone.
 const LIGHT_INTERVAL: f32 = 0.4;
 const EYE_HEIGHT: f32 = 1.62;
@@ -93,6 +104,7 @@ const KNOCKS: [Effect; 18] = [
 pub struct Stage<'a> {
     pub world: &'a mut World,
     pub mobs: &'a mut Mobs,
+    pub vehicles: &'a mut Vehicles,
     pub eruptions: &'a mut Eruptions,
     pub disasters: &'a mut Disasters,
     pub storms: &'a mut Storms,
@@ -110,12 +122,16 @@ pub enum News {
     /// The sound of a block, and how loud it is.
     Knock(Vec3, Effect, f32),
     Tell(String),
+    /// Someone's name, and what they said in the chat.
+    Say(String, String),
     /// A blow from a monster, with where it stood.
     Hurt(f32, Vec3),
     /// Something that this player gets for a kill.
     Loot(Item, u16),
     /// A stone that a monster threw, with its speed.
     Throw(Vec3, Vec3),
+    /// The planet is this many million years old now, and nothing on it is as it was.
+    Land(f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,6 +142,9 @@ pub struct Pose {
     on_ground: bool,
     swings: u8,
     gear: Gear,
+    /// The way the seat faces that they're in, if any, and the vehicle that a guest drives.
+    seat: Option<f32>,
+    drives: Option<vehicles::Sight>,
 }
 
 impl Pose {
@@ -136,6 +155,8 @@ impl Pose {
             pitch: camera.pitch(),
             on_ground: player.is_on_ground(),
             swings: player.swings(),
+            seat: player.seat,
+            drives: None,
             gear: Gear {
                 // Others may not know blocks from mods by the same number.
                 held: player.gear.held.filter(|item| !matches!(item, Item::Block(Block::Mod(_)))),
@@ -150,7 +171,7 @@ impl Pose {
 }
 
 /// Something that a guest did.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Dig(IVec3),
     /// With the cell that was hit.
@@ -165,22 +186,42 @@ pub enum Action {
     Wake,
     /// Flipped a switch or pressed a button.
     Press(IVec3),
+    /// Turned a sensor to its next setting, or to the one before.
+    Tune(IVec3, bool),
+    /// Wired up a logic board.
+    Wire(IVec3, Board),
+    /// Unfolded a vehicle, facing some way.
+    Park(vehicles::Kind, IVec3, f32),
+    /// Wants to get into a vehicle, or out of the one they're in.
+    Ride(u32),
+    GetOut,
+    /// Folded up a vehicle, or put coal in it.
+    PackUp(u32),
+    Refuel(u32),
+    /// Said something in the chat.
+    Say(String),
 }
 
 impl Action {
     /// The block it's about.
     fn target(&self) -> Option<IVec3> {
         match *self {
-            Action::Dig(pos) | Action::Place(pos, _) | Action::Ignite(pos) | Action::Press(pos) => Some(pos),
+            Action::Dig(pos)
+            | Action::Place(pos, _)
+            | Action::Ignite(pos)
+            | Action::Press(pos)
+            | Action::Tune(pos, _)
+            | Action::Wire(pos, _)
+            | Action::Park(_, pos, _) => Some(pos),
             Action::Chisel(cell) => Some(cell.div_euclid(IVec3::splat(CELLS))),
-            Action::Prod(_) | Action::Hit(..) | Action::Wake => None,
+            _ => None,
         }
     }
 
     /// Every block it might change.
     fn spots(&self) -> Vec<IVec3> {
         match *self {
-            Action::Dig(pos) | Action::Place(pos, _) => vec![pos],
+            Action::Dig(pos) | Action::Place(pos, _) | Action::Wire(pos, _) => vec![pos],
             Action::Chisel(cell) => bite(cell).into_keys().collect(),
             _ => Vec::new(),
         }
@@ -213,6 +254,8 @@ enum HostMessage {
     /// The number of the guest's last action that this takes into account comes first.
     Changes(u32, Vec<Change>),
     Embers(Vec<(IVec3, u8)>),
+    /// What's on a logic board now.
+    Board(IVec3, Board),
     Snapshot(Snapshot),
     News(News),
 }
@@ -224,6 +267,7 @@ struct Snapshot {
     /// Number of the guest's last pose that has arrived.
     echo: u32,
     time_of_day: f32,
+    day_speed: f32,
     clock: f64,
     forecast: Forecast,
     eruption: Option<Sight>,
@@ -232,6 +276,7 @@ struct Snapshot {
     /// Positions of animals are relative to this.
     near: Vec3,
     animals: Vec<Sighting>,
+    vehicles: Vec<vehicles::Sight>,
 }
 
 fn put_f32s(bytes: &mut Vec<u8>, numbers: impl IntoIterator<Item = f32>) {
@@ -259,6 +304,11 @@ fn put_pose(bytes: &mut Vec<u8>, pose: &Pose) {
         bytes.extend(held.encode());
     }
     bytes.extend(pose.gear.armor.map(|plate| plate.map_or(0, |plate| plate as u8 + 1)));
+    bytes.extend([pose.seat.is_some() as u8, pose.drives.is_some() as u8]);
+    put_f32s(bytes, pose.seat);
+    if let Some(sight) = &pose.drives {
+        sight.put(bytes);
+    }
 }
 
 fn put_blocks(bytes: &mut Vec<u8>, blocks: impl Iterator<Item = Block>) {
@@ -298,7 +348,12 @@ fn pose_from(reader: &mut Reader) -> Option<Pose> {
         let number = usize::from(number).checked_sub(1)?;
         Plate::ALL.get(number).copied()
     });
+    let [sits, drives] = reader.take()?;
+    let seat = if sits == 0 { None } else { Some(reader.f32()? % std::f32::consts::TAU) };
+    let drives = if drives == 0 { None } else { Some(vehicle_from(reader)?) };
     Some(Pose {
+        seat,
+        drives,
         position,
         yaw: yaw % std::f32::consts::TAU,
         pitch,
@@ -306,6 +361,11 @@ fn pose_from(reader: &mut Reader) -> Option<Pose> {
         swings,
         gear: Gear { held, armor },
     })
+}
+
+fn vehicle_from(reader: &mut Reader) -> Option<vehicles::Sight> {
+    let is_near = |sight: &vehicles::Sight| sight.position.abs().max_element() <= FURTHEST as f32;
+    vehicles::Sight::read(reader).filter(is_near)
 }
 
 fn forecast_from(reader: &mut Reader) -> Option<Forecast> {
@@ -342,6 +402,33 @@ impl GuestMessage {
                 bytes.push(2);
                 put_u32(&mut bytes, *number);
                 match *action {
+                    Action::Wire(pos, ref board) => {
+                        bytes.push(8);
+                        put_pos(&mut bytes, pos);
+                        board.put(&mut bytes);
+                    }
+                    Action::Park(kind, pos, yaw) => {
+                        bytes.extend([9, kind as u8]);
+                        put_pos(&mut bytes, pos);
+                        put_f32s(&mut bytes, [yaw]);
+                    }
+                    Action::Ride(id) => {
+                        bytes.push(10);
+                        put_u32(&mut bytes, id);
+                    }
+                    Action::Say(ref text) => {
+                        bytes.push(15);
+                        put_text(&mut bytes, text);
+                    }
+                    Action::GetOut => bytes.push(11),
+                    Action::PackUp(id) => {
+                        bytes.push(12);
+                        put_u32(&mut bytes, id);
+                    }
+                    Action::Refuel(id) => {
+                        bytes.push(13);
+                        put_u32(&mut bytes, id);
+                    }
                     Action::Dig(pos) => {
                         bytes.push(0);
                         put_pos(&mut bytes, pos);
@@ -365,6 +452,10 @@ impl GuestMessage {
                         put_u32(&mut bytes, id);
                     }
                     Action::Wake => bytes.push(5),
+                    Action::Tune(pos, is_back) => {
+                        bytes.extend([14, is_back as u8]);
+                        put_pos(&mut bytes, pos);
+                    }
                     Action::Press(pos) => {
                         bytes.push(7);
                         put_pos(&mut bytes, pos);
@@ -418,6 +509,22 @@ impl GuestMessage {
                         let id = reader.u32()?;
                         let [damage] = reader.take()?;
                         Action::Hit(id, damage.min(STRONGEST_BLOW))
+                    }
+                    [8] => Action::Wire(pos_from(&mut reader)?, Board::read(&mut reader)?),
+                    [9] => {
+                        let [kind] = reader.take()?;
+                        let kind = *vehicles::Kind::ALL.get(kind as usize)?;
+                        let pos = pos_from(&mut reader)?;
+                        Action::Park(kind, pos, reader.f32()? % std::f32::consts::TAU)
+                    }
+                    [10] => Action::Ride(reader.u32()?),
+                    [11] => Action::GetOut,
+                    [15] => Action::Say(chat::tidy(reader.text()?)),
+                    [12] => Action::PackUp(reader.u32()?),
+                    [13] => Action::Refuel(reader.u32()?),
+                    [14] => {
+                        let [is_back] = reader.take()?;
+                        Action::Tune(pos_from(&mut reader)?, is_back != 0)
                     }
                     _ => return None,
                 };
@@ -477,6 +584,11 @@ impl HostMessage {
                     bytes.push(ember);
                 }
             }
+            HostMessage::Board(pos, board) => {
+                bytes.push(8);
+                put_pos(&mut bytes, *pos);
+                board.put(&mut bytes);
+            }
             HostMessage::Snapshot(snapshot) => {
                 bytes.push(6);
                 snapshot.put(&mut bytes);
@@ -491,6 +603,17 @@ impl HostMessage {
                     News::Tell(text) => {
                         bytes.push(4);
                         put_text(&mut bytes, text);
+                        return bytes;
+                    }
+                    News::Say(name, text) => {
+                        bytes.push(8);
+                        put_text(&mut bytes, name);
+                        put_text(&mut bytes, text);
+                        return bytes;
+                    }
+                    News::Land(age) => {
+                        bytes.push(9);
+                        bytes.extend(age.to_le_bytes());
                         return bytes;
                     }
                     News::Hurt(damage, from) => {
@@ -563,6 +686,7 @@ impl HostMessage {
                 }
                 HostMessage::Embers(embers)
             }
+            [8] => HostMessage::Board(pos_from(&mut reader)?, Board::read(&mut reader)?),
             [6] => HostMessage::Snapshot(Snapshot::from(&mut reader)?),
             [7] => HostMessage::News(match reader.take()? {
                 [0] => News::Strike(point_from(&mut reader)?),
@@ -575,6 +699,8 @@ impl HostMessage {
                     News::Knock(point, *KNOCKS.get(number as usize)?, volume)
                 }
                 [4] => News::Tell(reader.text()?.to_string()),
+                [9] => News::Land(save::age_from(&mut reader)?),
+                [8] => News::Say(tidy_name(reader.text()?), chat::tidy(reader.text()?)),
                 [5] => News::Hurt(reader.f32()?.clamp(0.0, 200.0), point_from(&mut reader)?),
                 [6] => News::Loot(Item::decode(&mut reader)?, u16::from_le_bytes(reader.take()?).min(99)),
                 [7] => {
@@ -593,7 +719,7 @@ impl Snapshot {
     fn put(&self, bytes: &mut Vec<u8>) {
         put_u32(bytes, self.number);
         put_u32(bytes, self.echo);
-        put_f32s(bytes, [self.time_of_day]);
+        put_f32s(bytes, [self.time_of_day, self.day_speed]);
         bytes.extend(self.clock.to_le_bytes());
         bytes.push(number_of(self.forecast));
         bytes.push(self.eruption.is_some() as u8);
@@ -629,11 +755,16 @@ impl Snapshot {
             let turn = (animal.yaw / std::f32::consts::TAU).rem_euclid(1.0);
             bytes.push((turn * 256.0) as u8);
         }
+        put_u32(bytes, self.vehicles.len() as u32);
+        for vehicle in &self.vehicles {
+            vehicle.put(bytes);
+        }
     }
 
     fn from(reader: &mut Reader) -> Option<Self> {
         let (number, echo) = (reader.u32()?, reader.u32()?);
         let time_of_day = reader.f32()?.rem_euclid(1.0);
+        let day_speed = reader.f32()?.max(1.0).min(TOP_SPEED);
         let clock = clock_from(reader)?;
         let forecast = forecast_from(reader)?;
         let eruption = match reader.take()? {
@@ -685,10 +816,16 @@ impl Snapshot {
                 on_ground: kind & 0x80 != 0,
             });
         }
+        let mut vehicles = Vec::new();
+        for _ in 0..reader.u32()?.min(MOST_VEHICLES) {
+            vehicles.push(vehicle_from(reader)?);
+        }
         Some(Self {
+            vehicles,
             number,
             echo,
             time_of_day,
+            day_speed,
             clock,
             forecast,
             eruption,
@@ -733,14 +870,14 @@ impl Peer {
             self.player.swing_arm();
         }
         self.glide.aim(pose.position);
-        self.player.gear = pose.gear;
+        (self.player.gear, self.player.seat) = (pose.gear, pose.seat);
         self.pose = pose;
     }
 
     /// Moves along, and gives the sound of a step if it has taken one.
     fn update(&mut self, world: &World, dt: f32) -> Option<News> {
         let position = self.glide.step(dt);
-        self.player.follow(position, self.pose.on_ground, dt);
+        self.player.follow(position, self.pose.on_ground && self.pose.seat.is_none(), dt);
         let turned = 1.0 - (-18.0 * dt).exp();
         let half = std::f32::consts::PI;
         let turn = (self.pose.yaw - self.yaw + half).rem_euclid(2.0 * half) - half;
@@ -890,6 +1027,10 @@ impl Host {
         self.has_failed
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// What others have to type to join, once that's possible.
     pub fn invitation(&self) -> Option<String> {
         let code = self.code.as_ref()?;
@@ -962,6 +1103,8 @@ impl Host {
             }
         }
 
+        // Whoever left doesn't take their seat along.
+        stage.vehicles.keep_riders(|who| who == HOST || self.peers().any(|peer| peer.id == who));
         let spots = self.peers().map(|peer| peer.pose.position.floor().as_ivec3());
         stage.world.set_guests(spots.collect());
         for peer in self.seats.iter_mut().filter_map(|seat| seat.peer.as_mut()) {
@@ -1015,6 +1158,9 @@ impl Host {
                     && number > seat.last_pose
                 {
                     seat.last_pose = number;
+                    if let Some(sight) = &pose.drives {
+                        stage.vehicles.accept(id, sight);
+                    }
                     peer.set_pose(pose);
                 }
             }
@@ -1074,6 +1220,9 @@ impl Host {
             herds: Herds::default(),
             chambers: Chambers::new(),
             survivor: Survivor { is_on: self.is_survival, ..Survivor::default() },
+            // They come with the first snapshot.
+            vehicles: Vec::new(),
+            history: History { age: stage.world.planet().age(), eras: Vec::new() },
         };
         self.send(
             id,
@@ -1098,13 +1247,13 @@ impl Host {
     /// Does whatever a guest did, as soon as the land there has loaded.
     fn carry_out(&mut self, i: usize, stage: &mut Stage, dt: f32) {
         self.seats[i].waited += dt;
-        while let Some(&(number, action)) = self.seats[i].waiting.front() {
+        while let Some((number, action)) = self.seats[i].waiting.front().cloned() {
             let chunk = action.target().map(|pos| IVec2::new(pos.x, pos.z).div_euclid(IVec2::splat(SIZE)));
             let is_ready = chunk.is_none_or(|chunk| stage.world.is_loaded(chunk));
             if !is_ready && self.seats[i].waited < PATIENCE {
                 return;
             }
-            self.act(i, action, stage);
+            self.act(i, action.clone(), stage);
             let seat = &mut self.seats[i];
             seat.waiting.pop_front();
             (seat.waited, seat.done) = (0.0, number);
@@ -1123,6 +1272,9 @@ impl Host {
         if action.target().is_some_and(is_too_far) {
             return;
         }
+        let is_close = |vehicles: &Vehicles, vehicle: u32| {
+            vehicles.get(vehicle).is_some_and(|vehicle| vehicle.position().distance(eye) < RIDE_REACH)
+        };
         let mut knock = None;
         match action {
             Action::Dig(pos) => {
@@ -1138,6 +1290,7 @@ impl Host {
                     let mut others = self.peers().filter(|peer| peer.id != id);
                     stage.player.touches(pos)
                         || stage.mobs.touches(pos)
+                        || stage.vehicles.touches(pos)
                         || others.any(|peer| peer.touches(pos))
                 };
                 if stage.world.place_at(pos, block, is_taken) {
@@ -1149,6 +1302,43 @@ impl Host {
             }
             Action::Press(pos) => {
                 stage.world.press_at(pos);
+            }
+            Action::Tune(pos, is_back) => {
+                stage.world.tune_at(pos, is_back);
+            }
+            Action::Wire(pos, board) => {
+                stage.world.rewire(pos, board);
+            }
+            Action::Park(kind, pos, yaw) => {
+                let world = &*stage.world;
+                if world.space(pos).is_some_and(|(block, _)| !block.is_solid()) {
+                    stage.vehicles.park(&|pos| world.space(pos), kind, pos, yaw);
+                }
+            }
+            Action::Ride(vehicle) => {
+                if is_close(stage.vehicles, vehicle) {
+                    stage.vehicles.enter(vehicle, id);
+                }
+            }
+            Action::Say(text) if text.is_empty() => {}
+            Action::Say(text) => {
+                // The name is the one that everyone knows them by.
+                let news = News::Say(peer.name.clone(), text);
+                self.send_others(id, &HostMessage::News(news.clone()));
+                self.news.push(news);
+            }
+            Action::GetOut => stage.vehicles.leave(id),
+            Action::PackUp(vehicle) => {
+                if is_close(stage.vehicles, vehicle)
+                    && let Some(kind) = stage.vehicles.pack_up(vehicle)
+                {
+                    self.send(id, &HostMessage::News(News::Loot(kind.kit().into(), 1)));
+                }
+            }
+            Action::Refuel(vehicle) => {
+                if is_close(stage.vehicles, vehicle) {
+                    stage.vehicles.refuel(vehicle);
+                }
             }
             Action::Prod(animal) => stage.mobs.startle(animal, eye),
             Action::Hit(animal, damage) => {
@@ -1174,6 +1364,7 @@ impl Host {
 
     fn send_changes(&mut self, world: &mut World, with_liquids: bool) {
         let changes = world.take_changes(with_liquids);
+        let [rewired, running] = world.take_boards(with_liquids);
         if self.peers().next().is_none() {
             // Whoever joins gets the whole world anyway, but not what glows.
             if with_liquids {
@@ -1191,6 +1382,14 @@ impl Host {
                 seat.told = seat.done;
                 let message = HostMessage::Changes(seat.done, changes);
                 self.link.send(seat.id, message.encode().into());
+            }
+        }
+        for (boards, reach) in [(rewired, f32::INFINITY), (running, BOARDS_SEEN_FROM)] {
+            for (pos, board) in boards {
+                let bytes: Arc<[u8]> = HostMessage::Board(pos, board).encode().into();
+                for peer in self.peers().filter(|peer| peer.pose.eye().distance(pos.as_vec3()) < reach) {
+                    self.link.send(peer.id, bytes.clone());
+                }
             }
         }
 
@@ -1222,6 +1421,7 @@ impl Host {
                 number: self.snapshots,
                 echo: seat.last_pose,
                 time_of_day: *stage.time_of_day,
+                day_speed: stage.storms.day_speed(),
                 clock: stage.storms.clock(),
                 forecast: stage.storms.forecast(),
                 eruption: stage.eruptions.sight(),
@@ -1229,6 +1429,7 @@ impl Host {
                 players: [host].into_iter().chain(others.map(|other| (other.id, other.pose))).collect(),
                 near,
                 animals,
+                vehicles: stage.vehicles.sights(near, peer.id),
             };
             self.link.send_loose(seat.id, HostMessage::Snapshot(snapshot).encode());
         }
@@ -1282,6 +1483,10 @@ impl Guest {
 
     pub fn peers(&self) -> impl Iterator<Item = &Peer> {
         self.peers.iter()
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Time for something to get to the host and back.
@@ -1363,7 +1568,8 @@ impl Guest {
             if self.sent.len() > 100 {
                 self.sent.pop_front();
             }
-            let message = GuestMessage::Pose(self.poses, Pose::of(stage.player, stage.camera));
+            let pose = Pose { drives: stage.vehicles.driven(), ..Pose::of(stage.player, stage.camera) };
+            let message = GuestMessage::Pose(self.poses, pose);
             self.link.send_loose(HOST, message.encode());
         }
         Ok(news)
@@ -1398,13 +1604,26 @@ impl Guest {
                     stage.world.set_ember(pos, ember);
                 }
             }
+            HostMessage::Board(pos, board) => {
+                if !self.pending.contains_key(&pos) {
+                    stage.world.follow_board(pos, board);
+                }
+            }
             HostMessage::Snapshot(snapshot) => {
                 if snapshot.number > self.last_snapshot {
                     self.last_snapshot = snapshot.number;
                     self.show(snapshot, stage, news);
                 }
             }
-            HostMessage::News(heard) => news.push(heard),
+            HostMessage::News(heard) => {
+                // Changes that come after this one are about the new land.
+                if let News::Land(age) = heard {
+                    stage.world.turn_age(age, Default::default());
+                    *stage.eruptions = Eruptions::new(1, Chambers::new());
+                    self.pending.clear();
+                }
+                news.push(heard);
+            }
         }
     }
 
@@ -1420,11 +1639,13 @@ impl Guest {
         }
         self.time_of_day = Some(snapshot.time_of_day);
         stage.storms.follow(snapshot.clock, snapshot.forecast);
+        stage.storms.set_day_speed(snapshot.day_speed);
         if stage.eruptions.follow(stage.world, snapshot.eruption) {
             news.push(News::Tell("THE GROUND IS RUMBLING".to_string()));
         }
         stage.disasters.follow(snapshot.disaster);
         stage.mobs.set_sightings(&snapshot.animals);
+        stage.vehicles.show(&snapshot.vehicles);
         self.peers
             .retain(|peer| snapshot.players.iter().any(|(id, _)| *id == peer.id));
         for (id, pose) in snapshot.players {
@@ -1446,6 +1667,7 @@ mod tests {
     struct Side {
         world: World,
         mobs: Mobs,
+        vehicles: Vehicles,
         eruptions: Eruptions,
         disasters: Disasters,
         storms: Storms,
@@ -1456,12 +1678,13 @@ mod tests {
 
     impl Side {
         fn new(save: Save, role: Role) -> Self {
-            let mut world = World::with_changes(save.seed, save.edition, save.changes);
+            let mut world = World::with_changes(save.seed, save.edition, save.changes).aged(save.history.age);
             world.set_role(role);
             let player = Player::new(save.position);
             Self {
                 world,
                 mobs: Mobs::new(save.seed, save.herds),
+                vehicles: if role == Role::Guest { Vehicles::following() } else { Vehicles::new(save.vehicles) },
                 eruptions: Eruptions::new(save.seed, save.chambers),
                 disasters: Disasters::new(save.seed),
                 storms: Storms::new(save.seed),
@@ -1475,6 +1698,7 @@ mod tests {
             Stage {
                 world: &mut self.world,
                 mobs: &mut self.mobs,
+                vehicles: &mut self.vehicles,
                 eruptions: &mut self.eruptions,
                 disasters: &mut self.disasters,
                 storms: &mut self.storms,
@@ -1490,8 +1714,9 @@ mod tests {
         guest: Guest,
         here: Side,
         there: Side,
-        /// What the guest heard.
+        /// What the guest heard, and what the host did.
         news: Vec<News>,
+        heard: Vec<News>,
     }
 
     const DT: f32 = 1.0 / 60.0;
@@ -1513,6 +1738,8 @@ mod tests {
                 herds: Herds::default(),
                 chambers: Chambers::new(),
                 survivor: Survivor::default(),
+                vehicles: Vec::new(),
+                history: History::default(),
             };
             let mut here = Side::new(save, Role::Host);
             // Something from before the guest came.
@@ -1546,6 +1773,7 @@ mod tests {
                 here,
                 there,
                 news: Vec::new(),
+                heard: Vec::new(),
             };
             game.until(|game| game.there.world.block(old) == Some(Block::Marble));
             game
@@ -1558,7 +1786,11 @@ mod tests {
             here.mobs.update(&here.world, &feet, false, DT);
             here.world.update(feet[0], DT);
             here.world.power(DT, |_| false);
-            self.host.update(&mut here.stage(), DT);
+            for (side, ahead) in [(&mut *here, 0.0), (&mut *there, 1.0)] {
+                let (world, drive) = (&side.world, vehicles::Drive { ahead, ..Default::default() });
+                side.vehicles.update(&|pos| world.space(pos), &|_| 1.0, drive, Vec2::ZERO, |_| Vec3::ZERO, DT);
+            }
+            self.heard.extend(self.host.update(&mut here.stage(), DT));
             there.world.update(feet[1], DT);
             self.news.extend(self.guest.update(&mut there.stage(), DT).unwrap());
         }
@@ -1614,6 +1846,14 @@ mod tests {
         assert_eq!(game.guest.peers().next().unwrap().name, "HOST");
         assert_eq!(game.host.peers().next().unwrap().name, "Sam");
 
+        // They can talk to each other.
+        game.guest.act(Action::Say("Hello, host!".to_string()));
+        let said = News::Say("Sam".to_string(), "Hello, host!".to_string());
+        game.until(|game| game.heard.contains(&said));
+        let answer = News::Say("HOST".to_string(), "Hi (at last)".to_string());
+        game.host.shout(answer.clone());
+        game.until(|game| game.news.contains(&answer));
+
         // What the guest does shows up at once here, and a little later at the host's.
         let on_top = |game: &Game, x: i32, z: i32| {
             let spot = ground + IVec3::new(x, 0, z);
@@ -1666,6 +1906,52 @@ mod tests {
         assert!(game.there.world.press_at(bench + IVec3::X));
         game.guest.act(Action::Press(bench + IVec3::X));
         game.until(|game| game.there.world.block(lamp).unwrap().shine().is_some());
+
+        // The same with a logic board that the guest wires up: with the switch on, it's off.
+        use crate::board::{Gate, Source, Target};
+        let spot = bench + IVec3::new(1, 1, 0);
+        let block = Block::Part(Part::LogicBoard, 0);
+        assert!(game.there.world.place_at(spot, block, |_| false));
+        game.guest.act(Action::Place(spot, block));
+        let mut board = game.there.world.board_at(spot).unwrap();
+        let not = board.add(Gate::Not, board.free_place()).unwrap();
+        board.wire(Source::Side(3), Target::Chip(not, 0)).unwrap();
+        board.wire(Source::Chip(not), Target::Side(2)).unwrap();
+        assert!(game.there.world.rewire(spot, board.clone()));
+        game.guest.act(Action::Wire(spot, board.clone()));
+        let sends = |world: &World| world.block(spot) == Some(Block::Part(Part::LogicBoard, 1 << 2));
+        game.until(|game| game.guest.pending.is_empty() && game.here.world.board_at(spot).is_some());
+        game.until(|game| game.here.world.board_at(spot).unwrap().at_rest() == board);
+        for _ in 0..60 {
+            game.step();
+        }
+        assert!(!sends(&game.here.world) && !sends(&game.there.world));
+        game.guest.act(Action::Press(bench + IVec3::X));
+        game.until(|game| sends(&game.there.world));
+        game.until(|game| game.there.world.board_at(spot).unwrap().is_source_on(Source::Chip(0)));
+
+        // And the guest can go for a ride, which the host gets to see.
+        let garage = on_top(&game, 4, 4) + IVec3::Y;
+        game.guest.act(Action::Park(vehicles::Kind::Buggy, garage, 0.0));
+        let aimed = |vehicles: &Vehicles| vehicles.aimed(garage.as_vec3() + Vec3::Y * 5.0, Vec3::new(0.05, -1.0, 0.1), 9.0);
+        game.until(|game| aimed(&game.there.vehicles).is_some());
+        let id = aimed(&game.there.vehicles).unwrap();
+        game.guest.act(Action::Ride(id));
+        game.until(|game| game.there.vehicles.my_seat() == Some((id, 0)));
+        let start = game.here.vehicles.get(id).unwrap().position();
+        game.until(|game| game.here.vehicles.get(id).unwrap().position().distance(start) > 3.0);
+        assert_eq!(game.here.vehicles.pack_up(id), None);
+        game.guest.act(Action::GetOut);
+        game.until(|game| game.there.vehicles.my_seat().is_none());
+        game.there.player = Player::new(game.there.vehicles.get(id).unwrap().position());
+        game.until(|game| {
+            let peer = game.host.peers().next().unwrap();
+            peer.position().distance(game.there.player.position()) < 1.0
+        });
+        game.guest.act(Action::PackUp(id));
+        game.until(|game| game.there.vehicles.get(id).is_none());
+        assert!(game.news.contains(&News::Loot(Block::BuggyKit.into(), 1)));
+        game.there.player = Player::new(ground.as_vec3() + Vec3::new(0.5, 1.1, 0.5));
 
         // Water, fire and explosions happen at the host's, and reach the guest.
         let spring = on_top(&game, -6, 0) + IVec3::Y;
@@ -1757,6 +2043,8 @@ mod tests {
             pitch: -0.5,
             on_ground: true,
             swings: 200,
+            seat: Some(0.5),
+            drives: None,
             gear: Gear {
                 held: Some(Block::Granite.into()),
                 armor: [None, Some(Plate::Steel), Some(Plate::Leather), None],
@@ -1771,7 +2059,15 @@ mod tests {
             Action::Prod(u32::MAX),
             Action::Hit(12, 32),
             Action::Press(pos),
+            Action::Tune(pos, true),
             Action::Wake,
+            Action::Wire(pos, Board::default()),
+            Action::Park(vehicles::Kind::Plane, pos, 1.25),
+            Action::Ride(3),
+            Action::GetOut,
+            Action::PackUp(4),
+            Action::Refuel(5),
+            Action::Say("Hi, all!".to_string()),
         ] {
             let message = GuestMessage::Act(7, action);
             assert_eq!(GuestMessage::decode(&message.encode()), Some(message));
@@ -1784,6 +2080,8 @@ mod tests {
         assert_eq!(GuestMessage::decode(&far.encode()), None);
 
         let remains = Remains { block: Block::Clay, cells: 0xF0F0 };
+        let mut vehicles = Vehicles::new(Vec::new());
+        vehicles.park(&|_| Some((Block::Air, 0)), vehicles::Kind::Boat, pos, 0.5);
         let messages = [
             HostMessage::Refuse("NO".to_string()),
             HostMessage::Joined(4, "Sam".to_string()),
@@ -1796,15 +2094,19 @@ mod tests {
                 ],
             ),
             HostMessage::Embers(vec![(pos, 0x83)]),
+            HostMessage::Board(pos, Board::default()),
             HostMessage::News(News::Knock(Vec3::ONE, Effect::Wood, 0.5)),
             HostMessage::News(News::Tell("HI".to_string())),
+            HostMessage::News(News::Say("Sam".to_string(), "HI".to_string())),
             HostMessage::News(News::Hurt(14.0, Vec3::ONE)),
             HostMessage::News(News::Loot(Block::Clay.into(), 3)),
             HostMessage::News(News::Throw(Vec3::ONE, Vec3::X * 9.0)),
+            HostMessage::News(News::Land(240.1)),
             HostMessage::Snapshot(Snapshot {
                 number: 5,
                 echo: 4,
                 time_of_day: 0.25,
+                day_speed: 5e6,
                 clock: 1234.5,
                 forecast: Forecast::Storm,
                 eruption: Some(Sight {
@@ -1830,6 +2132,7 @@ mod tests {
                     is_grazing: true,
                     on_ground: false,
                 }],
+                vehicles: vehicles.sights(pos.as_vec3(), 0),
             }),
         ];
         for message in messages {

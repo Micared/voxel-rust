@@ -4,12 +4,15 @@
 //! and batteries keep up with all that's connected. Otherwise everything on it goes dark. Logic
 //! gates only have a tiny cell inside, enough for a signal or a single lamp, so anything bigger
 //! needs a relay, just like real electronics.
+//!
+//! Signals are something else. They run through their own wires, take no power, and carry what a
+//! sensor reads as well as whether it's on. Logic boards, gates and relays all listen to them.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use glam::{IVec3, Vec3};
 
-use crate::textures::Texture;
+use crate::{board::Board, meters::Reading, textures::Texture};
 
 /// Seconds between steps. A signal takes one step to get through a gate.
 pub const TICK: f32 = 0.1;
@@ -60,6 +63,15 @@ pub enum Part {
     Piston,
     /// The part of a piston that sticks out.
     PistonArm,
+    /// Holds any number of gates. Its state has a bit for every side that sends power out.
+    LogicBoard,
+    /// These measure the air, and have settings that say when they're on.
+    PressureSensor,
+    HumiditySensor,
+    TemperatureSensor,
+    WindSensor,
+    /// Carries signals, but no power.
+    SignalWire,
 }
 
 pub fn facing(state: u8) -> IVec3 {
@@ -72,6 +84,11 @@ fn sides(front: IVec3) -> (IVec3, IVec3) {
     (-right, right)
 }
 
+/// The bit for one side in the state of a logic board.
+fn side_bit(step: IVec3) -> u8 {
+    DIRECTIONS.iter().position(|&side| side == step).map_or(0, |i| 1 << i)
+}
+
 fn is_on(state: u8) -> bool {
     state & ON != 0
 }
@@ -82,7 +99,7 @@ fn switched(state: u8, on: bool) -> u8 {
 
 impl Part {
     /// In the order of their numbers in saved worlds, so new ones go at the end.
-    pub const ALL: [Part; 22] = [
+    pub const ALL: [Part; 28] = [
         Part::Cable,
         Part::Switch,
         Part::Button,
@@ -105,6 +122,12 @@ impl Part {
         Part::RainSensor,
         Part::Piston,
         Part::PistonArm,
+        Part::LogicBoard,
+        Part::PressureSensor,
+        Part::HumiditySensor,
+        Part::TemperatureSensor,
+        Part::WindSensor,
+        Part::SignalWire,
     ];
 
     /// The state of a new one.
@@ -134,10 +157,20 @@ impl Part {
         state & !FACING | number as u8
     }
 
-    fn is_gate(self) -> bool {
+    /// Whether it's a gate that takes up a whole block. Boards have replaced those, but the ones
+    /// in older worlds still work.
+    pub fn is_gate(self) -> bool {
         matches!(
             self,
             Part::NotGate | Part::AndGate | Part::OrGate | Part::XorGate | Part::DelayGate | Part::MemoryCell
+        )
+    }
+
+    /// Whether it measures the air.
+    pub fn is_meter(self) -> bool {
+        matches!(
+            self,
+            Part::PressureSensor | Part::HumiditySensor | Part::TemperatureSensor | Part::WindSensor
         )
     }
 
@@ -154,6 +187,7 @@ impl Part {
             Part::Cable | Part::Battery => true,
             Part::Switch | Part::Button | Part::PressurePlate => is_on(state),
             Part::LightSensor | Part::RainSensor => is_on(state),
+            _ if self.is_meter() => is_on(state),
             _ => self.is_generator(),
         }
     }
@@ -194,7 +228,13 @@ impl Part {
         let on_top = |top| if normal == IVec3::Y { top } else { Texture::Casing };
         let output = pick(Texture::GateOut, Texture::GateOutOn);
         match self {
+            Part::LogicBoard => {
+                let i = DIRECTIONS.iter().position(|&side| side == normal).unwrap_or(0);
+                let first = if state >> i & 1 == 1 { Texture::BoardEastOn } else { Texture::BoardEast };
+                Texture::ALL[first as usize + i]
+            }
             Part::Cable => pick(Texture::CableOff, Texture::CableOn),
+            Part::SignalWire => pick(Texture::SignalOff, Texture::SignalOn),
             Part::Switch => pick(Texture::SwitchOff, Texture::SwitchOn),
             Part::Button => pick(Texture::ButtonOff, Texture::ButtonOn),
             Part::PressurePlate => on_top(Texture::PlateTop),
@@ -231,6 +271,11 @@ impl Part {
             Part::Relay => Texture::GateRelay,
             Part::LightSensor => on_top(Texture::LightSensorTop),
             Part::RainSensor => on_top(Texture::RainSensorTop),
+            _ if self.is_meter() && normal.y != 0 => Texture::Casing,
+            Part::PressureSensor => pick(Texture::PressureSensor, Texture::PressureSensorOn),
+            Part::HumiditySensor => pick(Texture::HumiditySensor, Texture::HumiditySensorOn),
+            Part::TemperatureSensor => pick(Texture::TemperatureSensor, Texture::TemperatureSensorOn),
+            Part::WindSensor => pick(Texture::WindSensor, Texture::WindSensorOn),
             Part::Piston if normal == front && !on => Texture::PistonFront,
             Part::Piston if front == IVec3::Y && normal.y == 0 => Texture::PistonSide,
             Part::Piston => Texture::Casing,
@@ -262,6 +307,26 @@ struct Net {
     is_live: bool,
 }
 
+/// What a signal wire carries.
+#[derive(Clone, Copy, Debug, Default)]
+struct Signal {
+    is_on: bool,
+    /// What's measured, as long as only one sensor says anything.
+    reading: Option<Reading>,
+    /// Things that send something into it, and how many of those are sensors with a reading.
+    senders: u32,
+    readers: u32,
+}
+
+impl Signal {
+    fn add(&mut self, other: Signal) {
+        self.is_on |= other.is_on;
+        self.senders += other.senders;
+        self.readers += other.readers;
+        self.reading = self.reading.or(other.reading).filter(|_| self.readers == 1);
+    }
+}
+
 /// What a step leads to.
 #[derive(Default)]
 pub struct Outcome {
@@ -271,6 +336,8 @@ pub struct Outcome {
     pub pistons: Vec<(IVec3, bool)>,
     /// Everything that's live, which sets off explosives.
     pub live: Vec<IVec3>,
+    /// Logic boards where something looks different now.
+    pub boards: Vec<IVec3>,
 }
 
 #[derive(Default)]
@@ -284,9 +351,21 @@ pub struct Circuits {
     outputs: HashMap<IVec3, f32>,
     nets: Vec<Net>,
     net_of: HashMap<IVec3, usize>,
+    /// What every sensor reads.
+    readings: HashMap<IVec3, Reading>,
+    /// Signal wires that touch share a signal.
+    signals: Vec<Signal>,
+    signal_of: HashMap<IVec3, usize>,
+    /// What's on every logic board, even where the land isn't loaded.
+    pub boards: HashMap<IVec3, Board>,
 }
 
 impl Circuits {
+    /// Nothing but what's on the logic boards, for land that hasn't loaded yet.
+    pub fn with_boards(boards: HashMap<IVec3, Board>) -> Self {
+        Self { boards, ..Self::default() }
+    }
+
     pub fn set(&mut self, pos: IVec3, part: Part, state: u8) {
         if self.parts.insert(pos, (part, state)).is_none_or(|(old, _)| old != part) {
             self.forget(pos);
@@ -295,9 +374,15 @@ impl Circuits {
             let full = CAPACITY * (state >> 4) as f32 / LEVELS as f32;
             self.charges.entry(pos).or_insert(full);
         }
+        if part == Part::LogicBoard {
+            self.boards.entry(pos).or_default();
+        } else {
+            self.boards.remove(&pos);
+        }
     }
 
     pub fn remove(&mut self, pos: IVec3) {
+        self.boards.remove(&pos);
         if self.parts.remove(&pos).is_some() {
             self.forget(pos);
         }
@@ -355,10 +440,77 @@ impl Circuits {
                 Some(&(part, state)) if part.is_gate() && is_on(state) && facing(state) == -step => {
                     return Feed::Gate;
                 }
+                Some(&(Part::LogicBoard, state)) if state & side_bit(-step) != 0 => return Feed::Gate,
                 _ => break,
             }
         }
         Feed::Nothing
+    }
+
+    /// What something sends out on one of its sides, if it sends signals there at all.
+    fn sent(&self, pos: IVec3, step: IVec3) -> Option<Signal> {
+        let &(part, state) = self.parts.get(&pos)?;
+        let is_on = match part {
+            Part::Switch | Part::Button | Part::PressurePlate => is_on(state),
+            Part::LightSensor | Part::RainSensor => is_on(state),
+            _ if part.is_meter() => is_on(state),
+            _ if part.is_gate() && facing(state) == step => is_on(state),
+            Part::LogicBoard if state & side_bit(step) != 0 => true,
+            _ => return None,
+        };
+        let reading = self.readings.get(&pos).copied().filter(|_| part.is_meter());
+        Some(Signal { is_on, reading, senders: 1, readers: reading.is_some() as u32 })
+    }
+
+    /// The signal that arrives on one side of something, through a wire or straight from what
+    /// sends it.
+    fn heard(&self, pos: IVec3, step: IVec3) -> Signal {
+        let from = pos + step;
+        match self.signal_of.get(&from) {
+            Some(&number) => self.signals[number],
+            None => self.sent(from, -step).unwrap_or_default(),
+        }
+    }
+
+    /// Finds out what every signal wire carries. `reads` tells what a sensor measures.
+    pub fn trace(&mut self, reads: impl Fn(IVec3, Part) -> Reading) {
+        let meters = self.parts.iter().filter(|(_, (part, _))| part.is_meter());
+        self.readings = meters.map(|(&pos, &(part, _))| (pos, reads(pos, part))).collect();
+        self.signals.clear();
+        self.signal_of.clear();
+        let is_wire = |pos: &IVec3| matches!(self.parts.get(pos), Some((Part::SignalWire, _)));
+        let mut signal_of: HashMap<IVec3, usize> = HashMap::new();
+        for &start in self.parts.keys().filter(|&pos| is_wire(pos)) {
+            if signal_of.contains_key(&start) {
+                continue;
+            }
+            let number = self.signals.len();
+            let (mut signal, mut senders) = (Signal::default(), HashSet::new());
+            signal_of.insert(start, number);
+            let mut queue = vec![start];
+            while let Some(pos) = queue.pop() {
+                for step in DIRECTIONS {
+                    let next = pos + step;
+                    if is_wire(&next) {
+                        if signal_of.insert(next, number).is_none() {
+                            queue.push(next);
+                        }
+                    } else if let Some(sent) = self.sent(next, -step)
+                        && senders.insert(next)
+                    {
+                        signal.add(sent);
+                    }
+                }
+            }
+            self.signals.push(signal);
+        }
+        self.signal_of = signal_of;
+
+        let boards: Vec<IVec3> = self.all(Part::LogicBoard).map(|(pos, _)| pos).collect();
+        for pos in boards {
+            let readings = DIRECTIONS.map(|step| self.heard(pos, step).reading);
+            self.boards.entry(pos).or_default().hear(readings);
+        }
     }
 
     /// Finds out what's connected to what.
@@ -396,11 +548,13 @@ impl Circuits {
     }
 
     /// Moves everything on by a moment. `watts` tells what a generator gets out of its
-    /// surroundings, and `senses` whether a sensor or a pressure plate notices anything.
+    /// surroundings, `senses` whether a sensor or a pressure plate notices anything, and `reads`
+    /// what a sensor measures.
     pub fn step(
         &mut self,
         watts: impl Fn(IVec3, Part) -> f32,
-        senses: impl Fn(IVec3, Part) -> bool,
+        senses: impl Fn(IVec3, Part, u8) -> bool,
+        reads: impl Fn(IVec3, Part) -> Reading,
         dt: f32,
     ) -> Outcome {
         for left in self.timers.values_mut() {
@@ -421,6 +575,7 @@ impl Circuits {
             *output += (now - *output) * share;
         }
         self.connect();
+        self.trace(reads);
 
         // Everything that uses or adds power.
         for (&pos, &(part, state)) in &self.parts {
@@ -429,6 +584,20 @@ impl Circuits {
                 && let Feed::Wire(next) = self.reach(pos, facing(state))
             {
                 self.nets[self.net_of[&next]].signal += GATE_WATTS;
+            }
+            let board = self.boards.get(&pos).filter(|_| part == Part::LogicBoard);
+            if let Some(board) = board {
+                for (i, step) in DIRECTIONS.into_iter().enumerate() {
+                    let Feed::Wire(next) = self.reach(pos, step) else {
+                        continue;
+                    };
+                    let net = self.net_of[&next];
+                    if state >> i & 1 == 1 {
+                        self.nets[net].signal += GATE_WATTS;
+                    } else if board.listens(i as u8) {
+                        self.nets[net].used += 0.05;
+                    }
+                }
             }
             let need = part.needs();
             if need > 0.0 {
@@ -451,12 +620,15 @@ impl Circuits {
 
         let mut outcome = Outcome::default();
         let mut timers = std::mem::take(&mut self.timers);
+        let mut boards = std::mem::take(&mut self.boards);
         for (&pos, &(part, state)) in &self.parts {
             let is_live = |step: IVec3| match self.reach(pos, step) {
                 Feed::Nothing => false,
                 Feed::Gate => true,
                 Feed::Wire(next) => self.nets[self.net_of[&next]].is_live,
             };
+            // Anything that thinks also listens to signals.
+            let hears = |step: IVec3| is_live(step) || self.heard(pos, step).is_on;
             let own = self.net_of.get(&pos).is_some_and(|&number| self.nets[number].is_live);
             if own {
                 outcome.live.push(pos);
@@ -468,24 +640,34 @@ impl Circuits {
                 Part::SteamEngine => switched(state, self.outputs.get(&pos).is_some_and(|&w| w > 0.0)),
                 Part::Button => switched(state, timers.get(&pos).is_some_and(|&left| left > 0.0)),
                 Part::PressurePlate | Part::LightSensor | Part::RainSensor => {
-                    switched(state, senses(pos, part))
+                    switched(state, senses(pos, part, state))
                 }
+                _ if part.is_meter() => switched(state, senses(pos, part, state)),
                 Part::Battery => {
                     let share = self.charges.get(&pos).map_or(0.0, |charge| charge / CAPACITY);
                     let level = (share * LEVELS as f32).ceil().clamp(0.0, LEVELS as f32) as u8;
                     state & 0x0F | level << 4
                 }
-                Part::ElectricLamp => switched(state, DIRECTIONS.into_iter().any(is_live)),
-                Part::NotGate => switched(state, !is_live(-front)),
-                Part::AndGate => switched(state, is_live(left) && is_live(right)),
-                Part::OrGate => switched(state, is_live(left) || is_live(right)),
-                Part::XorGate => switched(state, is_live(left) != is_live(right)),
-                Part::Relay => switched(state, is_live(left) || is_live(right)),
+                Part::SignalWire => {
+                    switched(state, self.signal_of.get(&pos).is_some_and(|&number| self.signals[number].is_on))
+                }
+                Part::ElectricLamp => {
+                    // A signal is just enough to show that it's there.
+                    let is_shown = |step: IVec3| {
+                        self.signal_of.get(&(pos + step)).is_some_and(|&number| self.signals[number].is_on)
+                    };
+                    switched(state, DIRECTIONS.into_iter().any(|step| is_live(step) || is_shown(step)))
+                }
+                Part::NotGate => switched(state, !hears(-front)),
+                Part::AndGate => switched(state, hears(left) && hears(right)),
+                Part::OrGate => switched(state, hears(left) || hears(right)),
+                Part::XorGate => switched(state, hears(left) != hears(right)),
+                Part::Relay => switched(state, hears(left) || hears(right)),
                 Part::MemoryCell => {
-                    switched(state, !is_live(right) && (is_on(state) || is_live(left)))
+                    switched(state, !hears(right) && (is_on(state) || hears(left)))
                 }
                 Part::DelayGate => {
-                    if is_live(-front) == is_on(state) {
+                    if hears(-front) == is_on(state) {
                         timers.remove(&pos);
                         state
                     } else if *timers.entry(pos).or_insert(DELAY_TIME) <= 0.0 {
@@ -494,6 +676,17 @@ impl Circuits {
                     } else {
                         state
                     }
+                }
+                Part::LogicBoard => {
+                    let board = boards.entry(pos).or_default();
+                    let sides = DIRECTIONS.into_iter().enumerate();
+                    let powered = sides.filter(|&(i, step)| board.listens(i as u8) && hears(step));
+                    let powered = powered.fold(0, |bits, (i, _)| bits | 1 << i);
+                    let (sent, has_changed) = board.step(powered, dt);
+                    if has_changed {
+                        outcome.boards.push(pos);
+                    }
+                    sent
                 }
                 Part::Piston => {
                     let has_power = part.inputs(state).into_iter().any(is_live);
@@ -506,7 +699,7 @@ impl Circuits {
                 outcome.states.push((pos, new));
             }
         }
-        self.timers = timers;
+        (self.timers, self.boards) = (timers, boards);
         outcome
     }
 
@@ -551,6 +744,20 @@ impl Circuits {
                 Some(format!("MAKES {:.0} W", self.outputs.get(&pos).copied().unwrap_or(0.0)))
             }
             Part::Cable => circuit(),
+            Part::LogicBoard => {
+                let count = self.boards.get(&pos).map_or(0, |board| board.chips().len());
+                Some(format!("{count} GATES - RIGHT CLICK TO WIRE IT UP"))
+            }
+            Part::SignalWire => {
+                let signal = self.signal_of.get(&pos).map(|&number| self.signals[number])?;
+                let now = if signal.is_on { "ON" } else { "OFF" };
+                Some(match signal.reading {
+                    _ if signal.readers > 1 => "MIXED UP - GIVE EVERY SENSOR ITS OWN WIRE".to_string(),
+                    _ if signal.senders == 0 => "NO SIGNAL - TOUCH IT TO A SENSOR OR A SWITCH".to_string(),
+                    Some(reading) => format!("SIGNAL - {} - {now}", reading.text()),
+                    None => format!("SIGNAL - {now}"),
+                })
+            }
             Part::PistonArm => None,
             _ => Some(if is_on(state) { "ON" } else { "OFF" }.to_string()),
         }
@@ -560,6 +767,11 @@ impl Circuits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pressure is low, and drops fast.
+    fn read(_: IVec3, part: Part) -> Reading {
+        Reading { part, value: 1003.0, change: Some(-5.0) }
+    }
 
     /// A few parts in space, where every solar panel gives 5 watts.
     struct Bench(Circuits);
@@ -577,7 +789,7 @@ mod tests {
         fn run(&mut self, seconds: f32) {
             for _ in 0..(seconds / TICK).round() as i32 {
                 let sun = |_, part| if part == Part::SolarPanel { 5.0 } else { 0.0 };
-                for (pos, state) in self.0.step(sun, |_, _| false, TICK).states {
+                for (pos, state) in self.0.step(sun, |_, _, _| false, read, TICK).states {
                     let part = self.0.parts[&pos].0;
                     self.0.set(pos, part, state);
                 }
@@ -673,6 +885,94 @@ mod tests {
     }
 
     #[test]
+    fn boards_work_in_a_circuit_and_with_each_other() {
+        use crate::board::{Gate, Source, Target};
+        let mut bench = Bench::new(&[
+            (0, 0, Part::LogicBoard, X),
+            (0, -1, Part::Switch, X),
+            (0, -2, Part::Battery, X),
+            (0, 1, Part::Switch, X),
+            (0, 2, Part::Battery, X),
+            (1, 0, Part::LogicBoard, X),
+            (2, 0, Part::Cable, X),
+            (3, 0, Part::ElectricLamp, X),
+        ]);
+        // The first one asks whether both switches are on, and the second one flips that.
+        let board = bench.0.boards.get_mut(&IVec3::ZERO).unwrap();
+        let and = board.add(Gate::And, [0, 0]).unwrap();
+        board.wire(Source::Side(5), Target::Chip(and, 0)).unwrap();
+        board.wire(Source::Side(4), Target::Chip(and, 1)).unwrap();
+        board.wire(Source::Chip(and), Target::Side(0)).unwrap();
+        let board = bench.0.boards.get_mut(&X).unwrap();
+        let not = board.add(Gate::Not, [0, 0]).unwrap();
+        board.wire(Source::Side(1), Target::Chip(not, 0)).unwrap();
+        board.wire(Source::Chip(not), Target::Side(0)).unwrap();
+        bench.run(1.0);
+        assert!(bench.is_on(3, 0));
+        bench.press(0, -1);
+        bench.run(1.0);
+        assert!(bench.is_on(3, 0));
+        bench.press(0, 1);
+        bench.run(1.0);
+        assert!(!bench.is_on(3, 0));
+        // Digging one up forgets what was on it.
+        bench.0.remove(X);
+        bench.0.set(X, Part::LogicBoard, 0);
+        assert!(bench.0.boards[&X].is_empty());
+    }
+
+    #[test]
+    fn signals_carry_readings_to_boards_without_any_power() {
+        use crate::board::{Gate, Source, Target};
+        let mut bench = Bench::new(&[
+            (0, 0, Part::PressureSensor, X),
+            (1, 0, Part::SignalWire, X),
+            (2, 0, Part::SignalWire, X),
+            (3, 0, Part::LogicBoard, X),
+            (4, 0, Part::SignalWire, X),
+            (4, 1, Part::ElectricLamp, X),
+            // A relay turns the signal into real power.
+            (5, 0, Part::Relay, IVec3::Z),
+            (5, -1, Part::Battery, X),
+            (5, 1, Part::Cable, X),
+            (6, 1, Part::ElectricLamp, X),
+            (5, 2, Part::ElectricLamp, X),
+        ]);
+        let spot = X * 3;
+        let board = bench.0.boards.get_mut(&spot).unwrap();
+        let falling = board.add(Gate::Falling, [0, 0]).unwrap();
+        board.wire(Source::Side(1), Target::Chip(falling, 0)).unwrap();
+        board.wire(Source::Chip(falling), Target::Side(0)).unwrap();
+        bench.run(1.0);
+        assert_eq!(bench.0.describe(X).unwrap(), "SIGNAL - 1003 HPA FALLING 5/MIN - OFF");
+        assert!(bench.is_on(4, 0) && bench.is_on(4, 1) && bench.is_on(6, 1) && bench.is_on(5, 2));
+        // It doesn't fall that fast.
+        bench.0.boards.get_mut(&spot).unwrap().tune(0, 6).unwrap();
+        bench.run(1.0);
+        assert!(!bench.is_on(4, 0) && !bench.is_on(4, 1) && !bench.is_on(6, 1));
+        bench.0.boards.get_mut(&spot).unwrap().tune(0, -6).unwrap();
+        bench.run(1.0);
+        assert!(bench.is_on(6, 1));
+        // Two sensors on one wire can't be told apart.
+        bench.0.set(IVec3::new(1, 0, 1), Part::HumiditySensor, 0);
+        bench.run(1.0);
+        assert!(bench.0.describe(X).unwrap().starts_with("MIXED") && !bench.is_on(6, 1));
+        // Cables don't get anything from signal wires, but a board also listens to a sensor or a
+        // switch right next to it.
+        let mut bench = Bench::new(&[
+            (0, 0, Part::Switch, X),
+            (1, 0, Part::LogicBoard, X),
+            (2, 0, Part::SignalWire, X),
+            (3, 0, Part::Cable, X),
+        ]);
+        let board = bench.0.boards.get_mut(&X).unwrap();
+        board.wire(Source::Side(1), Target::Side(0)).unwrap();
+        bench.press(0, 0);
+        bench.run(1.0);
+        assert!(bench.is_on(2, 0) && !bench.is_on(3, 0));
+    }
+
+    #[test]
     fn memory_remembers_and_delays_wait() {
         let mut bench = Bench::new(&[
             (0, 0, Part::MemoryCell, X),
@@ -744,7 +1044,7 @@ mod tests {
         }
         let clock = std::time::Instant::now();
         for _ in 0..20 {
-            circuits.step(|_, _| 0.0, |_, _| false, TICK);
+            circuits.step(|_, _| 0.0, |_, _, _| false, read, TICK);
         }
         println!("a step of 2000 parts takes {:?}", clock.elapsed() / 20);
     }

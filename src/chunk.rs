@@ -76,6 +76,10 @@ pub enum Block {
     Mod(u8),
     /// Part of an electric circuit, and its state.
     Part(Part, u8),
+    /// Vehicles that are folded up for carrying. These never stand in the world.
+    BuggyKit,
+    BoatKit,
+    PlaneKit,
 }
 
 /// Light that a block gives off by itself.
@@ -168,6 +172,11 @@ impl Block {
             Block::Part(part, state) => Block::Part(part, part.turned(state, looking)),
             _ => self,
         }
+    }
+
+    /// Whether it's a vehicle to unfold instead of something to build with.
+    pub fn is_kit(self) -> bool {
+        matches!(self, Block::BuggyKit | Block::BoatKit | Block::PlaneKit)
     }
 
     /// Whether it stops the player.
@@ -306,6 +315,9 @@ impl Block {
             Block::Workbench => faces(Texture::BenchTop, Texture::BenchSide, Texture::Planks),
             Block::Furnace => faces(Texture::FurnaceTop, Texture::FurnaceSide, Texture::FurnaceTop),
             Block::Lamp => Texture::Lamp,
+            Block::BuggyKit => Texture::BuggyKit,
+            Block::BoatKit => Texture::BoatKit,
+            Block::PlaneKit => Texture::PlaneKit,
             Block::Water | Block::Flow(_) => Texture::Water,
         };
         Some(texture.into())

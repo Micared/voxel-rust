@@ -13,22 +13,26 @@ use std::{
 use glam::{IVec2, IVec3, Vec3};
 
 use crate::{
+    board::Board,
     chunk::{Block, HEIGHT, SIZE},
     eruptions::{Chamber, Chambers},
     hotbar::SLOTS,
     life::Survivor,
     mods,
     mobs::{Animal, Herds, Kind},
+    planet::{Era, History, OLDEST},
     shape::Remains,
     terrain::EDITION,
+    vehicles::Parked,
     world::Changes,
 };
 
 const MAGIC: &[u8; 4] = b"VOXW";
 /// Goes up whenever the format changes. The first one didn't store the edition of the land,
 /// the second one had no animals, the third one had volcanoes that never ran dry, the
-/// fourth one had no blocks from mods, and the fifth one had no survival.
-const VERSION: u32 = 6;
+/// fourth one had no blocks from mods, the fifth one had no survival, the sixth one had
+/// neither logic boards nor vehicles, and in the seventh one the planet never got any older.
+const VERSION: u32 = 8;
 const CHECKSUM_BYTES: usize = 8;
 
 /// Everything that makes up a saved game.
@@ -49,13 +53,17 @@ pub struct Save {
     /// The volcanoes that aren't full.
     pub chambers: Chambers,
     pub survivor: Survivor,
+    pub vehicles: Vec<Parked>,
+    /// The age of the planet, and what was built at other times.
+    pub history: History,
 }
 
 impl Save {
     /// The numbers of every block from a mod, wherever they are.
     fn mod_blocks(&self) -> BTreeSet<u8> {
-        let edits = self.changes.edits.values().flat_map(HashMap::values).copied();
-        let carvings = self.changes.carvings.values().flat_map(HashMap::values);
+        let all = || [&self.changes].into_iter().chain(self.history.eras.iter().map(|era| &era.changes));
+        let edits = all().flat_map(|changes| changes.edits.values()).flat_map(HashMap::values).copied();
+        let carvings = all().flat_map(|changes| changes.carvings.values()).flat_map(HashMap::values);
         self.slots
             .into_iter()
             .chain(edits)
@@ -86,23 +94,7 @@ impl Save {
             bytes.extend(encode_block(block));
         }
 
-        put_u32(&mut bytes, self.changes.edits.len() as u32);
-        for (&chunk, edits) in &self.changes.edits {
-            put_chunk(&mut bytes, chunk, edits.len());
-            for (&pos, &block) in edits {
-                put_u32(&mut bytes, pack(pos));
-                bytes.extend(encode_block(block));
-            }
-        }
-        put_u32(&mut bytes, self.changes.carvings.len() as u32);
-        for (&chunk, carvings) in &self.changes.carvings {
-            put_chunk(&mut bytes, chunk, carvings.len());
-            for (&pos, remains) in carvings {
-                put_u32(&mut bytes, pack(pos));
-                bytes.extend(encode_block(remains.block));
-                bytes.extend(remains.cells.to_le_bytes());
-            }
-        }
+        put_land(&mut bytes, &self.changes);
 
         put_u32(&mut bytes, self.herds.settled.len() as u32);
         for chunk in &self.herds.settled {
@@ -128,6 +120,19 @@ impl Save {
         }
 
         self.survivor.put(&mut bytes);
+
+        put_machines(&mut bytes, &self.changes, &self.vehicles);
+
+        bytes.extend(self.history.age.to_le_bytes());
+        put_u32(&mut bytes, self.history.eras.len() as u32);
+        for era in &self.history.eras {
+            bytes.extend(era.age.to_le_bytes());
+            for number in era.position.to_array() {
+                bytes.extend(number.to_le_bytes());
+            }
+            put_land(&mut bytes, &era.changes);
+            put_machines(&mut bytes, &era.changes, &era.vehicles);
+        }
 
         let checksum = checksum(&bytes);
         bytes.extend(checksum.to_le_bytes());
@@ -166,24 +171,7 @@ impl Save {
             *slot = reader.block()?;
         }
 
-        let mut changes = Changes::default();
-        for _ in 0..reader.u32()? {
-            let (chunk, count) = reader.chunk()?;
-            let edits = changes.edits.entry(chunk).or_insert_with(HashMap::new);
-            for _ in 0..count {
-                edits.insert(unpack(reader.u32()?)?, reader.block()?);
-            }
-        }
-        for _ in 0..reader.u32()? {
-            let (chunk, count) = reader.chunk()?;
-            let carvings = changes.carvings.entry(chunk).or_insert_with(HashMap::new);
-            for _ in 0..count {
-                let pos = unpack(reader.u32()?)?;
-                let block = reader.block()?;
-                let cells = u64::from_le_bytes(reader.take()?);
-                carvings.insert(pos, Remains { block, cells });
-            }
-        }
+        let mut changes = land_from(&mut reader)?;
 
         let mut herds = Herds::default();
         if version >= 3 {
@@ -216,6 +204,23 @@ impl Save {
 
         let survivor = if version >= 6 { Survivor::read(&mut reader)? } else { Survivor::default() };
 
+        let mut vehicles = Vec::new();
+        if version >= 7 {
+            vehicles = machines_from(&mut reader, &mut changes)?;
+        }
+
+        let mut history = History::default();
+        if version >= 8 {
+            history.age = age_from(&mut reader)?;
+            for _ in 0..reader.u32()? {
+                let age = age_from(&mut reader)?;
+                let position = Vec3::new(reader.f32()?, reader.f32()?, reader.f32()?);
+                let mut changes = land_from(&mut reader)?;
+                let vehicles = machines_from(&mut reader, &mut changes)?;
+                history.eras.push(Era { age, changes, position, vehicles });
+            }
+        }
+
         let is_sound = reader.0.is_empty() && (selected as usize) < SLOTS && looking != Vec3::ZERO;
         is_sound.then_some(Self {
             edition,
@@ -230,6 +235,8 @@ impl Save {
             herds,
             chambers,
             survivor,
+            vehicles,
+            history,
         })
     }
 }
@@ -255,6 +262,83 @@ fn put_chunk(bytes: &mut Vec<u8>, chunk: IVec2, count: usize) {
     put_u32(bytes, count as u32);
 }
 
+/// Every changed and carved block.
+fn put_land(bytes: &mut Vec<u8>, changes: &Changes) {
+    put_u32(bytes, changes.edits.len() as u32);
+    for (&chunk, edits) in &changes.edits {
+        put_chunk(bytes, chunk, edits.len());
+        for (&pos, &block) in edits {
+            put_u32(bytes, pack(pos));
+            bytes.extend(encode_block(block));
+        }
+    }
+    put_u32(bytes, changes.carvings.len() as u32);
+    for (&chunk, carvings) in &changes.carvings {
+        put_chunk(bytes, chunk, carvings.len());
+        for (&pos, remains) in carvings {
+            put_u32(bytes, pack(pos));
+            bytes.extend(encode_block(remains.block));
+            bytes.extend(remains.cells.to_le_bytes());
+        }
+    }
+}
+
+fn land_from(reader: &mut Reader) -> Option<Changes> {
+    let mut changes = Changes::default();
+    for _ in 0..reader.u32()? {
+        let (chunk, count) = reader.chunk()?;
+        let edits = changes.edits.entry(chunk).or_insert_with(HashMap::new);
+        for _ in 0..count {
+            edits.insert(unpack(reader.u32()?)?, reader.block()?);
+        }
+    }
+    for _ in 0..reader.u32()? {
+        let (chunk, count) = reader.chunk()?;
+        let carvings = changes.carvings.entry(chunk).or_insert_with(HashMap::new);
+        for _ in 0..count {
+            let pos = unpack(reader.u32()?)?;
+            let block = reader.block()?;
+            let cells = u64::from_le_bytes(reader.take()?);
+            carvings.insert(pos, Remains { block, cells });
+        }
+    }
+    Some(changes)
+}
+
+/// What's on the logic boards, and the vehicles.
+fn put_machines(bytes: &mut Vec<u8>, changes: &Changes, vehicles: &[Parked]) {
+    put_u32(bytes, changes.boards.len() as u32);
+    for (pos, board) in &changes.boards {
+        for number in pos.to_array() {
+            bytes.extend(number.to_le_bytes());
+        }
+        board.put(bytes);
+    }
+    put_u32(bytes, vehicles.len() as u32);
+    for vehicle in vehicles {
+        vehicle.put(bytes);
+    }
+}
+
+fn machines_from(reader: &mut Reader, changes: &mut Changes) -> Option<Vec<Parked>> {
+    for _ in 0..reader.u32()? {
+        let mut part = || reader.take().map(i32::from_le_bytes);
+        let pos = IVec3::new(part()?, part()?, part()?);
+        changes.boards.insert(pos, Board::read(reader)?);
+    }
+    let mut vehicles = Vec::new();
+    for _ in 0..reader.u32()? {
+        vehicles.push(Parked::read(reader)?);
+    }
+    Some(vehicles)
+}
+
+/// The age of a planet.
+pub fn age_from(reader: &mut Reader) -> Option<f64> {
+    let age = f64::from_le_bytes(reader.take()?);
+    (0.0..=OLDEST).contains(&age).then_some(age)
+}
+
 /// Squeezes a position inside a chunk into one number.
 fn pack(pos: IVec3) -> u32 {
     ((pos.y * SIZE + pos.z) * SIZE + pos.x) as u32
@@ -272,7 +356,7 @@ fn unpack(number: u32) -> Option<IVec3> {
 
 /// Every kind of block and its number in saved worlds. These numbers can never change, so
 /// new blocks go at the end.
-pub const BLOCKS: [Block; 43] = [
+pub const BLOCKS: [Block; 46] = [
     Block::Air,
     Block::Grass,
     Block::ForestGrass,
@@ -316,6 +400,9 @@ pub const BLOCKS: [Block; 43] = [
     Block::Workbench,
     Block::Furnace,
     Block::Lamp,
+    Block::BuggyKit,
+    Block::BoatKit,
+    Block::PlaneKit,
 ];
 /// Number for running water, which is followed by its amount.
 const FLOW: u8 = 255;
@@ -634,7 +721,22 @@ mod tests {
                 cells: 0x0123_4567_89AB_CDEF,
             },
         );
+        use crate::{board::{Gate, Source, Target}, vehicles};
+        let mut board = Board::default();
+        board.add(Gate::Memory, [40, 20]).unwrap();
+        board.wire(Source::Side(3), Target::Chip(0, 1)).unwrap();
+        changes.boards.insert(IVec3::new(-70, 60, 9), board);
+        let era = Era {
+            age: 0.05,
+            changes: changes.clone(),
+            position: Vec3::new(3.5, 70.0, 1.0),
+            vehicles: vec![Parked { kind: vehicles::Kind::Boat, position: Vec3::ONE, yaw: 0.5, fuel: 1.0 }],
+        };
         Save {
+            history: History { age: 240.5, eras: vec![era] },
+            vehicles: vehicles::Kind::ALL
+                .map(|kind| Parked { kind, position: Vec3::new(9.5, 64.0, -3.0), yaw: 1.5, fuel: 0.3 })
+                .to_vec(),
             edition: EDITION,
             seed: 1337,
             time_of_day: 0.75,
@@ -691,35 +793,53 @@ mod tests {
 
     #[test]
     fn older_worlds_still_open() {
+        let changes = Changes { boards: HashMap::new(), ..example().changes };
+        // The counts of boards and vehicles at the end, then the age of the planet, and a count of
+        // eras.
+        const NEWEST: usize = 20;
         let full = Save {
+            history: History::default(),
+            changes: changes.clone(),
+            vehicles: Vec::new(),
             survivor: Survivor::default(),
             chambers: Chambers::new(),
             ..example()
         };
         let save = Save {
+            history: History::default(),
+            changes,
+            vehicles: Vec::new(),
             survivor: Survivor::default(),
             herds: Herds::default(),
             chambers: Chambers::new(),
             ..example()
         };
         let seal = |bytes: &[u8]| [bytes, &checksum(bytes).to_le_bytes()].concat();
+        let mut bytes = Save { history: History::default(), ..example() }.encode();
+        bytes.truncate(bytes.len() - CHECKSUM_BYTES - 12);
+        bytes[4] = 7;
+        assert_eq!(Save::decode(&seal(&bytes)), Some(Save { history: History::default(), ..example() }));
+        let mut bytes = Save { survivor: survivor(), ..full.clone() }.encode();
+        bytes.truncate(bytes.len() - CHECKSUM_BYTES - NEWEST);
+        bytes[4] = 6;
+        assert_eq!(Save::decode(&seal(&bytes)), Some(Save { survivor: survivor(), ..full.clone() }));
         // The fifth version ended before everything about survival.
         let mut survival = Vec::new();
         Survivor::default().put(&mut survival);
         let mut bytes = full.encode();
-        bytes.truncate(bytes.len() - CHECKSUM_BYTES - survival.len());
+        bytes.truncate(bytes.len() - CHECKSUM_BYTES - NEWEST - survival.len());
         bytes[4] = 5;
         assert_eq!(Save::decode(&seal(&bytes)), Some(full.clone()));
         // The third version ended before the count of volcanoes, and the second one before
         // the two counts of the herds as well.
         let mut bytes = full.encode();
-        bytes.truncate(bytes.len() - CHECKSUM_BYTES - survival.len() - 4);
+        bytes.truncate(bytes.len() - CHECKSUM_BYTES - NEWEST - survival.len() - 4);
         // None of them had the count of blocks from mods.
         assert_eq!(bytes.remove(8), 0);
         bytes[4] = 3;
         assert_eq!(Save::decode(&seal(&bytes)), Some(full));
         let mut bytes = save.encode();
-        bytes.truncate(bytes.len() - CHECKSUM_BYTES - survival.len() - 12);
+        bytes.truncate(bytes.len() - CHECKSUM_BYTES - NEWEST - survival.len() - 12);
         bytes.remove(8);
         bytes[4] = 2;
         assert_eq!(Save::decode(&seal(&bytes)), Some(save.clone()));

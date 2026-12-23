@@ -71,6 +71,15 @@ impl Hud {
         self.quad(corners, color, -1);
     }
 
+    /// Draws a straight line of some width.
+    pub fn line(&mut self, from: Vec2, to: Vec2, width: f32, color: Vec4) {
+        let along = (to - from).normalize_or_zero() * width * 0.5;
+        let across = along.perp();
+        // A bit longer at both ends, so that lines which meet have no gap between them.
+        let (from, to) = (from - along * 0.5, to + along * 0.5);
+        self.quad([from + across, to + across, to - across, from - across], color, -1);
+    }
+
     /// Adds a shape with four corners, starting at the top left of its texture and going
     /// round clockwise.
     fn quad(&mut self, corners: [Vec2; 4], color: Vec4, texture: i32) {
@@ -183,6 +192,30 @@ fn glyph(letter: char) -> u32 {
         '/' => 0o11244,
         '%' => 0o51245,
         '+' => 0o02720,
+        '>' => 0o42124,
+        '<' => 0o12421,
+        '?' => 0o61202,
+        ',' => 0o00024,
+        '!' => 0o22202,
+        ';' => 0o02024,
+        '"' => 0o55000,
+        '(' => 0o12221,
+        ')' => 0o42224,
+        '[' => 0o64446,
+        ']' => 0o31113,
+        '{' => 0o32623,
+        '}' => 0o62326,
+        '_' => 0o00007,
+        '~' => 0o03600,
+        '*' => 0o05250,
+        '#' => 0o57575,
+        '@' => 0o25543,
+        '&' => 0o25253,
+        '$' => 0o36236,
+        '^' => 0o25000,
+        '\\' => 0o44211,
+        '|' => 0o22222,
+        '`' => 0o42000,
         _ => 0,
     }
 }

@@ -50,6 +50,9 @@ pub struct Ambience {
     pub fire: f32,
     pub rumble: f32,
     pub crickets: f32,
+    /// The nearest engine, and how fast it turns.
+    pub engine: f32,
+    pub revs: f32,
     /// How dull everything gets, as it does under water.
     pub muffled: f32,
     /// How closed in the player is, and how big the room or cave is.
@@ -68,6 +71,8 @@ impl Ambience {
             (&mut self.fire, other.fire),
             (&mut self.rumble, other.rumble),
             (&mut self.crickets, other.crickets),
+            (&mut self.engine, other.engine),
+            (&mut self.revs, other.revs),
             (&mut self.muffled, other.muffled),
             (&mut self.walls, other.walls),
             (&mut self.room, other.room),
@@ -257,6 +262,29 @@ impl Cricket {
     }
 }
 
+/// An engine with four cylinders, which fire one after the other.
+#[derive(Clone, Copy, Default)]
+struct Motor {
+    turn: f32,
+    exhaust: Filter,
+    body: Filter,
+    clatter: Filter,
+}
+
+impl Motor {
+    fn next(&mut self, revs: f32, noise: f32, step: f32, rate: f32) -> f32 {
+        // No two cylinders are quite alike, which makes it chug.
+        const CYLINDERS: [f32; 4] = [1.0, 0.78, 0.92, 0.7];
+        self.turn = (self.turn + (7.0 + 21.0 * revs) * step).fract();
+        let along = self.turn * 4.0;
+        let bang = CYLINDERS[along as usize % 4] * (-5.5 * along.fract()).exp();
+        let low = self.exhaust.low(bang - 0.16 + noise * bang * 0.35, 240.0 + 620.0 * revs, rate);
+        let hum = self.body.middle(bang, 95.0 + 110.0 * revs, 3.0, rate);
+        let tick = self.clatter.high(noise * bang * bang, 2600.0, rate);
+        low * 0.75 + hum * 0.5 + tick * (0.04 + 0.06 * revs)
+    }
+}
+
 /// Everything that keeps going, for one ear.
 #[derive(Default)]
 struct Ear {
@@ -279,6 +307,7 @@ struct Ear {
     crackles: [Grain; 3],
     quake: [Filter; 2],
     heave: Drift,
+    motor: Motor,
     muffle: Filter,
 }
 
@@ -370,6 +399,9 @@ impl Ear {
             let deep = self.quake[0].low(pink, 52.0, rate) * 3.4;
             let rattle = self.quake[1].middle(pink, 135.0, 1.4, rate) * 0.9;
             sound += (deep + rattle * heave) * (0.3 + 0.7 * heave) * now.rumble;
+        }
+        if now.engine > 0.001 {
+            sound += self.motor.next(now.revs, n, step, rate) * 0.5 * now.engine;
         }
         sound
     }
@@ -726,6 +758,8 @@ mod tests {
             fire: 1.0,
             rumble: 1.0,
             crickets: 1.0,
+            engine: 1.0,
+            revs: 1.0,
             ..quiet
         };
         let cases = [
@@ -737,6 +771,8 @@ mod tests {
             ("fire", Ambience { fire: 1.0, ..quiet }),
             ("rumble", Ambience { rumble: 1.0, ..quiet }),
             ("crickets", Ambience { crickets: 1.0, ..quiet }),
+            ("engine idling", Ambience { engine: 0.5, ..quiet }),
+            ("engine racing", Ambience { engine: 0.8, revs: 1.0, ..quiet }),
             ("everything", everything),
         ];
         let (sender, receiver) = mpsc::channel();

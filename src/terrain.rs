@@ -9,6 +9,7 @@ use crate::{
     geology::{Column, Geology, SEA_LEVEL, Vent},
     mods,
     noise::Noise,
+    planet::Planet,
     trees::{Species, Tree},
 };
 
@@ -45,6 +46,8 @@ struct Cover {
 /// Decides what the world looks like before anyone changes it.
 #[derive(Clone, Copy)]
 pub struct Terrain {
+    seed: u32,
+    planet: Planet,
     edition: u32,
     geology: Geology,
     weather: Weather,
@@ -121,14 +124,33 @@ impl Survey {
 
 impl Terrain {
     pub fn new(seed: u32, edition: u32) -> Self {
+        Self::of(seed, edition, Planet::default())
+    }
+
+    /// The same land when the planet is this many million years older.
+    pub fn aged(&self, age: f64) -> Self {
+        Self::of(self.seed, self.edition, Planet::new(age))
+    }
+
+    fn of(seed: u32, edition: u32, planet: Planet) -> Self {
+        // Every new world after the end of this one is a different one.
+        let world = seed.wrapping_add(planet.round().wrapping_mul(0x9E37_79B1));
+        // No tree lives for ten thousand years.
+        let forests = (planet.age() * 100.0) as u64 as u32;
         Self {
+            seed,
+            planet,
             edition,
-            geology: Geology::new(seed, edition),
-            weather: Weather::new(seed, edition),
-            caves: Caves::new(seed),
-            detail: Noise::new(seed.wrapping_add(30)),
-            trees: Noise::new(seed.wrapping_add(31)),
+            geology: Geology::new(world, edition, planet),
+            weather: Weather::new(world, edition, planet),
+            caves: Caves::new(world, planet.since()),
+            detail: Noise::new(world.wrapping_add(30)).turned(planet.since() / 100.0),
+            trees: Noise::new(world.wrapping_add(31).wrapping_add(forests.wrapping_mul(0x85EB_CA77))),
         }
+    }
+
+    pub fn planet(&self) -> Planet {
+        self.planet
     }
 
     /// Surveys the caves under a chunk and the trees around it.
@@ -248,7 +270,37 @@ impl Terrain {
         wood.sum::<usize>() >= LEAST_WOOD
     }
 
+    /// The surface somewhere, as far as the planet lets anything live on it.
     fn ground(&self, survey: &Survey, x: i32, z: i32) -> Ground {
+        let mut ground = self.living_ground(survey, x, z);
+        if self.planet.is_molten() {
+            // A crust that has only just set.
+            let is_glassy = self.detail.fractal(Vec2::new(x as f32, z as f32) / 11.0, 2) > 0.12;
+            let top = if is_glassy { Block::Obsidian } else { Block::Basalt };
+            ground.cover = Some(Cover { top, soil: Block::Basalt, depth: 5 });
+            return ground;
+        }
+        if self.planet.suits_plants(ground.temperature) {
+            return ground;
+        }
+        // Without plants there's no soil, only what's left of the rock. It rusts once there has
+        // been oxygen in the air.
+        let is_rusty = self.planet.since() > 0.0;
+        if let Some(cover) = &mut ground.cover {
+            for block in [&mut cover.top, &mut cover.soil] {
+                *block = match *block {
+                    Block::Grass | Block::DryGrass if is_rusty => Block::RedSoil,
+                    Block::Grass | Block::ForestGrass | Block::Peat | Block::Dirt => Block::Gravel,
+                    Block::DryGrass | Block::Limestone => Block::Sand,
+                    Block::RedSoil if !is_rusty => Block::Sand,
+                    other => other,
+                };
+            }
+        }
+        ground
+    }
+
+    fn living_ground(&self, survey: &Survey, x: i32, z: i32) -> Ground {
         let column = survey.column(x, z);
         let climate = survey.climate(x, z);
         let roughness = self.detail.fractal(Vec2::new(x as f32, z as f32) / 14.0, 2);
@@ -382,6 +434,8 @@ impl Terrain {
         let survey = Survey::new(self, chunk_pos);
         let caves = self.cave_map(&survey);
         let origin = survey.origin;
+        let (sea, sea_level) = self.planet.sea();
+        let has_water = self.planet.wetness() > 0.0 && sea == Block::Water;
         for z in 0..SIZE {
             for x in 0..SIZE {
                 let ground = self.ground(&survey, origin.x + x, origin.y + z);
@@ -397,7 +451,7 @@ impl Terrain {
                         _ if ground.column.is_throat() => None,
                         Cavity::Rock => None,
                         Cavity::Air => Some(Block::Air),
-                        Cavity::Water => Some(Block::Water),
+                        Cavity::Water => has_water.then_some(Block::Water),
                         Cavity::Lava => Some(Block::Lava),
                     };
                     if let Some(filling) = filling {
@@ -414,9 +468,9 @@ impl Terrain {
                     };
                     chunk.set(IVec3::new(x, y, z), block);
                 }
-                for y in height + 1..=SEA_LEVEL {
-                    let is_frozen = y == SEA_LEVEL && ground.temperature < SNOW_TEMPERATURE;
-                    let block = if is_frozen { Block::Ice } else { Block::Water };
+                for y in height + 1..=sea_level {
+                    let is_frozen = has_water && y == sea_level && ground.temperature < SNOW_TEMPERATURE;
+                    let block = if is_frozen { Block::Ice } else { sea };
                     chunk.set(IVec3::new(x, y, z), block);
                 }
                 for y in height + 1..=ground.column.lava {
@@ -447,6 +501,9 @@ impl Terrain {
                     continue;
                 }
                 let ground = self.ground(survey, spot.x, spot.y);
+                if !self.planet.suits_plants(ground.temperature) {
+                    continue;
+                }
                 if let Some(species) = species(&ground, chance * 100 / 256) {
                     let base = IVec3::new(spot.x, ground.column.height + 1, spot.y);
                     // Nothing grows in mid-air over a cave entrance.
@@ -847,7 +904,9 @@ mod tests {
     #[ignore = "writes a file"]
     fn draw_map() {
         let path = std::env::var("MAP").expect("set MAP to an output path");
-        let terrain = Terrain::new(crate::SEED, EDITION);
+        // AGE is how many million years to look ahead.
+        let age = std::env::var("AGE").ok().and_then(|age| age.parse().ok()).unwrap_or(0.0);
+        let terrain = Terrain::new(crate::SEED, EDITION).aged(age);
         const CHUNKS: i32 = 200;
         const PER_CHUNK: i32 = 4;
         let width = CHUNKS * PER_CHUNK;

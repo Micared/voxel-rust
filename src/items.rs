@@ -312,7 +312,7 @@ fn toughness(block: Block) -> (f32, Option<ToolKind>, usize) {
         Block::Wood => (2.4, Some(Axe), 0),
         Block::Planks | Block::Workbench => (1.8, Some(Axe), 0),
         Block::Lamp | Block::Tnt => (0.4, None, 0),
-        Block::Part(Part::Cable, _) => (0.4, None, 0),
+        Block::Part(Part::Cable | Part::SignalWire, _) => (0.4, None, 0),
         Block::Part(..) => (1.2, Some(Pickaxe), 0),
         Block::Ice => (1.0, Some(Pickaxe), 0),
         Block::Sandstone | Block::Limestone | Block::Shale => (5.0, Some(Pickaxe), 1),
@@ -508,6 +508,8 @@ fn all_recipes() -> Vec<Recipe> {
     let sand = block(Block::Sand);
     let electric: [(Part, u16, &[(Need, u16)]); 21] = [
         (Part::Cable, 8, &[(copper, 1)]),
+        // Light in strands of glass.
+        (Part::SignalWire, 8, &[(sand, 2), (cable, 1)]),
         (Part::Switch, 1, &[(cable, 1), (stick, 1), (Need::Rock, 1)]),
         (Part::Button, 1, &[(cable, 1), (Need::Rock, 1)]),
         (Part::PressurePlate, 1, &[(cable, 1), (Need::Rock, 2)]),
@@ -519,20 +521,29 @@ fn all_recipes() -> Vec<Recipe> {
         (Part::SteamEngine, 1, &[(iron, 4), (copper, 2), (Need::Rock, 4)]),
         (Part::LightningRod, 1, &[(copper, 3)]),
         (Part::ElectricLamp, 2, &[(sand, 2), (cable, 1), (iron, 1)]),
-        (Part::NotGate, 1, &[(sand, 1), (cable, 1)]),
-        (Part::AndGate, 1, &[(sand, 1), (cable, 2)]),
-        (Part::OrGate, 1, &[(sand, 1), (cable, 2)]),
-        (Part::XorGate, 1, &[(sand, 2), (cable, 2)]),
-        (Part::DelayGate, 1, &[(sand, 1), (cable, 1), (coal, 1)]),
-        (Part::MemoryCell, 1, &[(sand, 2), (cable, 3)]),
+        // Gates are made of silicon, and a board has plenty of them.
+        (Part::LogicBoard, 1, &[(sand, 4), (cable, 4), (planks, 1)]),
         (Part::Relay, 1, &[(iron, 1), (cable, 3)]),
         (Part::LightSensor, 1, &[(sand, 2), (cable, 1), (Need::Rock, 1)]),
         (Part::RainSensor, 1, &[(block(Block::Clay), 1), (cable, 2)]),
+        // An empty can that the air squeezes.
+        (Part::PressureSensor, 1, &[(iron, 2), (sand, 1), (cable, 1)]),
+        // Hair gets longer in humid air.
+        (Part::HumiditySensor, 1, &[(thing(Thing::Wool), 1), (planks, 1), (cable, 1)]),
+        // Two metals that grow differently in the heat bend each other.
+        (Part::TemperatureSensor, 1, &[(copper, 1), (iron, 1), (cable, 1)]),
+        (Part::WindSensor, 1, &[(planks, 2), (iron, 1), (cable, 1)]),
         (Part::Piston, 1, &[(planks, 3), (Need::Rock, 4), (iron, 1), (cable, 1)]),
     ];
     for (kind, count, needs) in electric {
         recipes.push(recipe(part(kind), count, needs, bench));
     }
+    let (leather, wool) = (thing(Thing::Leather), thing(Thing::Wool));
+    recipes.extend([
+        recipe(Block::BoatKit.into(), 1, &[(planks, 8), (wool, 3), (stick, 4)], bench),
+        recipe(Block::BuggyKit.into(), 1, &[(iron, 6), (leather, 4), (copper, 2), (coal, 4)], bench),
+        recipe(Block::PlaneKit.into(), 1, &[(planks, 12), (wool, 6), (iron, 5), (copper, 2), (coal, 4)], bench),
+    ]);
     let sulfur = block(Block::Sulfur);
     recipes.push(recipe(Block::Tnt.into(), 1, &[(sulfur, 2), (coal, 2), (block(Block::Salt), 1)], bench));
     recipes
@@ -907,7 +918,7 @@ mod tests {
             }
             have = unique;
         }
-        let parts = Part::ALL.into_iter().filter(|part| *part != Part::PistonArm);
+        let parts = Part::ALL.into_iter().filter(|part| *part != Part::PistonArm && !part.is_gate());
         for item in all().chain(parts.map(|part| Item::Block(Block::Part(part, part.fresh())))) {
             assert!(have.contains(&item), "there's no way to get a {}", item.name());
         }

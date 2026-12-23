@@ -4,12 +4,15 @@
 mod air;
 #[cfg(test)]
 mod bmp;
+mod board;
 mod body;
 mod camera;
 mod caves;
+mod chat;
 mod chunk;
 mod circuits;
 mod climate;
+mod commands;
 mod controls;
 mod cyclones;
 mod disasters;
@@ -25,6 +28,7 @@ mod life;
 mod light;
 mod menu;
 mod mesh;
+mod meters;
 mod mobs;
 mod mods;
 mod moisture;
@@ -32,6 +36,7 @@ mod net;
 mod noise;
 mod pack;
 mod party;
+mod planet;
 mod player;
 mod reader;
 mod renderer;
@@ -42,13 +47,16 @@ mod shape;
 mod shots;
 mod sky;
 mod sound;
+mod spirits;
 mod storms;
 mod studio;
 mod terrain;
 mod textures;
 mod trees;
+mod vehicles;
 mod visibility;
 mod water;
+mod workshop;
 mod world;
 
 use std::{
@@ -67,7 +75,9 @@ use winit::{
     window::{CursorGrabMode, Window, WindowId},
 };
 
+use board::Board;
 use camera::Camera;
+use chat::Chat;
 use chunk::Block;
 use controls::Controls;
 use geology::SEA_LEVEL;
@@ -85,13 +95,17 @@ use party::{Action, Guest, Host, News, Peer, Stage, Waiting};
 use player::{Gear, Player};
 use reader::Reader;
 use renderer::Renderer;
+use planet::{History, Passage};
 use save::{Save, Store};
 use scene::Moment;
 use shots::{Hit, Shots};
 use sound::{Ambience, Effect, Sound};
+use spirits::{Cap, MOST_HASTE, Spirit};
 use storms::{Forecast, Storms};
 use terrain::{EDITION, Terrain};
 use water::LAKE_LEVEL;
+use vehicles::{Drive, Vehicles};
+use workshop::Workshop;
 use world::{Changes, MeshUpdate, Role, World};
 
 /// The land behind the first screen. New worlds get a random one.
@@ -107,8 +121,17 @@ const DAY_LENGTH: f32 = 1200.0;
 const FAST_FORWARD: f32 = 80.0;
 /// Time of day at the start, where 0.25 is sunrise and 0.5 is noon.
 const START_TIME: f32 = 0.34;
+/// The sunrise that a spirit burns out in.
+const DAWN: f32 = 0.26;
 /// How far the camera stays from the player when looking from outside, in blocks.
 const VIEW_FROM: f32 = 4.5;
+/// The same in a vehicle, and how fast A and D turn the view in a plane.
+const RIDE_VIEW_FROM: f32 = 8.0;
+const BANK_SPEED: f32 = 1.2;
+/// Damage for each block per second that a crash was too fast by.
+const CRASH_DAMAGE: f32 = 3.5;
+/// How far away animals run from a vehicle, in blocks.
+const ENGINE_HEARD_FROM: f32 = 9.0;
 /// Time between blocks while a mouse button is held down.
 const EDIT_INTERVAL: Duration = Duration::from_millis(180);
 /// The same for the chisel, which takes smaller bites.
@@ -224,6 +247,8 @@ fn new_save(seed: u32) -> Save {
         herds: Herds::default(),
         chambers: Chambers::new(),
         survivor: Survivor::default(),
+        vehicles: Vec::new(),
+        history: History::default(),
     }
 }
 
@@ -273,8 +298,26 @@ struct App {
     storms: Storms,
     eruptions: Eruptions,
     disasters: Disasters,
+    /// The spirit that's here, and which one to call next, of those from mods.
+    spirit: Option<Spirit>,
+    spirit_choice: usize,
+    /// How far spirits may speed up time, until the game closes.
+    speed_cap: Cap,
+    passage: Passage,
     mobs: Mobs,
+    vehicles: Vehicles,
+    /// The vehicle and seat this player is in, and the view from before getting in.
+    ride: Option<(u32, usize)>,
+    /// Where that vehicle was in the last frame.
+    last_place: Vec3,
+    view_on_foot: View,
+    /// The screen for wiring up a logic board, while it's open, and the last design that was copied.
+    workshop: Option<Workshop>,
+    /// The controls don't know about this while a screen is open.
+    is_shift_down: bool,
+    design: Option<Board>,
     reader: Reader,
+    chat: Chat,
     /// Something to tell the player, and the seconds it stays.
     message: (String, f32),
     frame_counter: FrameCounter,
@@ -324,7 +367,7 @@ impl App {
 
     /// The start of a session in a world.
     fn playing(store: Store, save: Save) -> Self {
-        let world = World::with_changes(save.seed, save.edition, save.changes);
+        let world = World::with_changes(save.seed, save.edition, save.changes).aged(save.history.age);
         let mut player = Player::new(save.position);
         player.is_flying = save.is_flying;
         let eye = player.eye();
@@ -354,8 +397,20 @@ impl App {
             storms,
             eruptions: Eruptions::new(save.seed ^ save.time_of_day.to_bits(), save.chambers),
             disasters: Disasters::new(save.seed ^ save.time_of_day.to_bits()),
+            spirit: None,
+            spirit_choice: 0,
+            speed_cap: Cap::On,
+            passage: Passage::new(save.history.eras),
             mobs: Mobs::new(save.seed, save.herds),
+            vehicles: Vehicles::new(save.vehicles),
+            ride: None,
+            last_place: Vec3::ZERO,
+            view_on_foot: View::Eyes,
+            workshop: None,
+            is_shift_down: false,
+            design: None,
             reader: Reader::new(),
+            chat: Chat::default(),
             message: (String::new(), 0.0),
             frame_counter: FrameCounter::default(),
             shows_frame_rate: true,
@@ -396,6 +451,7 @@ impl App {
             sound: self.sound.take(),
             shows_frame_rate: self.shows_frame_rate,
             mouse: self.mouse,
+            design: self.design.take(),
             ..Self::playing(store, save)
         };
         self.reader.is_open = reads_world;
@@ -422,6 +478,7 @@ impl App {
                 self.enter(Store::nowhere(), save);
                 self.guest = guest;
                 self.world.set_role(Role::Guest);
+                self.vehicles = Vehicles::following();
                 self.storms.follow(clock, forecast);
             }
             Waiting::Failed(problem) => {
@@ -456,6 +513,7 @@ impl App {
         let mut stage = Stage {
             world: &mut self.world,
             mobs: &mut self.mobs,
+            vehicles: &mut self.vehicles,
             eruptions: &mut self.eruptions,
             disasters: &mut self.disasters,
             storms: &mut self.storms,
@@ -503,6 +561,8 @@ impl App {
                 News::Throw(from, velocity) => {
                     self.shots.throw(from, velocity, Kind::Slinger.strength());
                 }
+                News::Say(name, text) => self.chat.hear(&name, &text),
+                News::Land(_) => self.feel_new_land(),
                 News::Tell(text) => {                    let has_code = self.host.as_ref().is_some_and(|host| {
                         host.invitation().is_some_and(|invitation| text.starts_with(&invitation))
                     });
@@ -531,6 +591,106 @@ impl App {
             guest.act(action);
         }
         self.shout(News::Knock(at.as_vec3() + 0.5, effect, volume));
+    }
+
+    /// Calls a spirit, or sends it away again.
+    fn call_spirit(&mut self) {
+        if self.guest.is_some() {
+            self.tell("ONLY THE HOST CAN CALL A SPIRIT");
+            return;
+        }
+        if let Some(spirit) = &mut self.spirit {
+            let name = spirit.name();
+            spirit.send_away();
+            self.tell(&format!("{name} LETS TIME GO"));
+            return;
+        }
+        let known = mods::spirits();
+        if known.is_empty() {
+            self.tell("THERE'S NO MOD WITH A SPIRIT");
+            return;
+        }
+        if self.controls.is_held(KeyCode::ShiftLeft) {
+            self.spirit_choice += 1;
+        }
+        let design = known[self.spirit_choice % known.len()].clone();
+        if self.controls.is_held(KeyCode::ShiftLeft) {
+            self.tell(&format!("J CALLS {} NOW", design.name.to_ascii_uppercase()));
+            return;
+        }
+        let spirit = Spirit::new(design, self.camera.position + self.camera.forward() * 2.0);
+        let message = format!("{} IS HERE - TIME IS SPEEDING UP", spirit.name());
+        self.shout(News::Tell(message.clone()));
+        self.message = (message, MESSAGE_TIME);
+        self.play(Effect::Glass, 0.35, 0.5);
+        self.spirit = Some(spirit);
+    }
+
+    /// Lets the day go by, at whatever speed it has right now.
+    fn pass_time(&mut self, dt: f32) {
+        let mut speed = if self.controls.is_held(KeyCode::KeyT) && self.guest.is_none() {
+            FAST_FORWARD
+        } else {
+            1.0
+        };
+        if let Some(spirit) = &self.spirit {
+            speed = spirit.day_speed().max(speed);
+            let clock = self.storms.clock() + dt as f64 * (spirit.weather_speed() - 1.0) as f64;
+            self.storms.set_clock(clock);
+        }
+        // Guests hear from the host how fast it is.
+        if self.guest.is_none() {
+            self.storms.set_day_speed(speed);
+        }
+        let step = dt as f64 * speed as f64 / DAY_LENGTH as f64;
+        if let Some(spirit) = &mut self.spirit {
+            spirit.count_days(step);
+        }
+        let to_dawn = (DAWN - self.time_of_day).rem_euclid(1.0);
+        if to_dawn as f64 <= step && self.spirit.as_ref().is_some_and(Spirit::is_ripe) {
+            self.time_of_day = DAWN;
+            self.greet_dawn();
+        } else {
+            self.time_of_day = (self.time_of_day as f64 + step).fract() as f32 % 1.0;
+        }
+    }
+
+    /// The end of a spirit that wasn't sent away: a new day, with every wound healed.
+    fn greet_dawn(&mut self) {
+        let Some(spirit) = &mut self.spirit else {
+            return;
+        };
+        let message = format!("{} BURNS OUT - A NEW DAY BEGINS", spirit.name());
+        spirit.burn_out();
+        if self.survivor.is_on && !self.is_dead() {
+            self.survivor.life = Life::default();
+        }
+        self.flash = 1.0;
+        self.play(Effect::FarThunder, 0.7, 0.8);
+        self.play(Effect::Glass, 0.3, 0.4);
+        self.shout(News::Tell(message.clone()));
+        self.message = (message, MESSAGE_TIME);
+    }
+
+    /// Keeps the spirit in sight, a little to the right of where the player looks.
+    fn update_spirit(&mut self, dt: f32) {
+        let is_dead = self.is_dead();
+        let Some(spirit) = &mut self.spirit else {
+            return;
+        };
+        if is_dead {
+            spirit.send_away();
+        }
+        spirit.cap = self.speed_cap;
+        let eye = self.camera.position;
+        let ahead = self.camera.forward().with_y(0.0).normalize_or(Vec3::X);
+        let side = Vec3::new(-ahead.z, 0.0, ahead.x);
+        let way = ahead * 2.9 + side * 1.7 + Vec3::Y * 0.5;
+        let far = self.world.clear_distance(eye, way.normalize(), way.length());
+        spirit.update(eye + way.normalize() * (far - 0.5).max(0.5), dt);
+        if spirit.is_gone() {
+            self.spirit = None;
+        }
     }
 
     fn update_disasters(&mut self, feet: Vec3, ears: &Camera, dt: f32) {
@@ -567,7 +727,8 @@ impl App {
 
     /// Takes away some health in survival. `cause` is what to say if that was the end.
     fn hurt(&mut self, damage: f32, cause: &'static str) {
-        if !self.survivor.is_on || self.is_dead() || damage <= 0.0 || self.menu.is_some() {
+        let is_safe = self.menu.is_some() || self.passage.is_shielded();
+        if !self.survivor.is_on || self.is_dead() || damage <= 0.0 || is_safe {
             return;
         }
         let life = &mut self.survivor.life;
@@ -629,10 +790,151 @@ impl App {
     }
 
     fn respawn(&mut self) {
+        self.get_out();
+        (self.ride, self.view) = (None, self.view_on_foot);
         self.player = Player::new(self.world.start() + Vec3::new(0.5, 0.1, 0.5));
         self.survivor.life = Life::after_death();
         (self.pain, self.was_wet) = (0.0, true);
         self.capture_mouse();
+    }
+
+    fn get_out(&mut self) {
+        if let Some(guest) = &mut self.guest {
+            if self.vehicles.my_seat().is_some() {
+                guest.act(Action::GetOut);
+            }
+        } else {
+            self.vehicles.leave_myself();
+        }
+    }
+
+    /// Gets into the vehicle that's being pointed at, puts coal in it or folds it up. Tells
+    /// whether there was one.
+    fn use_vehicle(&mut self) -> bool {
+        let Some(tool) = self.tool.filter(|_| self.ride.is_none()) else {
+            return false;
+        };
+        let (eye, direction) = (self.camera.position, self.camera.forward());
+        let reach = self.world.clear_distance(eye, direction, ARM_LENGTH);
+        let Some(id) = self.vehicles.aimed(eye, direction, reach) else {
+            return false;
+        };
+        // Once is enough, however long the mouse button is held.
+        (self.tool, self.digging) = (None, None);
+        self.player.swing_arm();
+        let slot = self.hotbar.selected();
+        let has_coal = self.survivor.is_on && self.survivor.pack.item(slot) == Some(Thing::Coal.into());
+        if tool == Tool::Dig {
+            self.play(Effect::Craft, 0.4, 0.8);
+            if let Some(guest) = &mut self.guest {
+                // The kit comes from the host.
+                guest.act(Action::PackUp(id));
+            } else if let Some(kind) = self.vehicles.pack_up(id) {
+                self.gain(kind.kit().into(), 1);
+            } else {
+                self.tell("SOMEONE IS IN IT");
+            }
+        } else if has_coal && self.vehicles.is_thirsty(id) {
+            self.survivor.pack.use_up(slot);
+            self.play(Effect::Gravel, 0.4, 1.0);
+            match &mut self.guest {
+                Some(guest) => guest.act(Action::Refuel(id)),
+                None => self.vehicles.refuel(id),
+            }
+        } else if let Some(guest) = &mut self.guest {
+            guest.act(Action::Ride(id));
+        } else if !self.vehicles.enter_myself(id) {
+            self.tell("EVERY SEAT IS TAKEN");
+        }
+        true
+    }
+
+    /// Moves every vehicle, and carries the player along in one. Tells whether they're in one.
+    fn update_vehicles(&mut self, input: controls::Input, dt: f32) -> bool {
+        if self.menu.is_some() {
+            return false;
+        }
+        let seat = self.vehicles.my_seat();
+        let before = seat.and_then(|(id, _)| self.vehicles.get(id)).map(|vehicle| (vehicle.kind, vehicle.yaw));
+        if let Some((vehicles::Kind::Plane, _)) = before {
+            // Planes go where the driver looks, so the keys turn that.
+            self.camera.turn(input.right * BANK_SPEED * dt, 0.0);
+        }
+        let drive = Drive {
+            ahead: input.ahead,
+            turn: input.right,
+            handbrake: input.up > 0.0,
+            look_yaw: self.camera.yaw(),
+            look_pitch: self.camera.pitch(),
+            burns: self.survivor.is_on,
+        };
+        let wind = self.storms.conditions().wind;
+        let (world, disasters) = (&self.world, &self.disasters);
+        let pull = |position: Vec3| {
+            let spot = position.floor().as_ivec3();
+            disasters.push(position, world.surface(spot.x, spot.z).max(SEA_LEVEL) as f32)
+        };
+        let (space, daylight) = (|pos| world.space(pos), |point| world.daylight(point));
+        let crash = self.vehicles.update(&space, &daylight, drive, wind, pull, dt);
+        if crash > 0.0 {
+            self.play(Effect::Explosion, (0.15 + crash * 0.03).min(0.5), 1.6);
+            self.hurt(crash * CRASH_DAMAGE, "YOU CRASHED");
+        }
+        if self.guest.is_none() {
+            for rushing in self.vehicles.rushing() {
+                self.mobs.scare(rushing, ENGINE_HEARD_FROM);
+            }
+        }
+
+        if let (Some((id, _)), None) = (seat, self.ride) {
+            (self.view_on_foot, self.view) = (self.view, View::Behind);
+            (self.tool, self.digging) = (None, None);
+            if let Some(vehicle) = self.vehicles.get(id) {
+                self.message = (vehicle.kind.help().to_string(), MESSAGE_TIME * 1.5);
+            }
+        } else if let (None, Some((id, _))) = (seat, self.ride) {
+            // Out on one side, or wherever there's room.
+            let middle = self.player.position() + Vec3::Y * 0.4;
+            let velocity = self.vehicles.get(id).map_or(Vec3::ZERO, |vehicle| {
+                (vehicle.position() - self.last_place) / dt.max(MIN_STEP)
+            });
+            let side = Vec3::new(self.camera.yaw().cos(), 0.0, self.camera.yaw().sin());
+            let ahead = self.camera.forward().with_y(0.0).normalize_or_zero();
+            let steps = [side, -side, -ahead, ahead].map(|step| step * 1.6);
+            let places = steps.map(|step| middle + step).into_iter().chain(steps.map(|step| middle + step + Vec3::Y));
+            let places: Vec<Vec3> = places.chain([middle + Vec3::Y * 1.6]).collect();
+            let world = &self.world;
+            self.player.get_up(&|pos| world.space(pos), &places, velocity.clamp_length_max(20.0));
+            self.view = self.view_on_foot;
+        }
+        self.ride = seat;
+        let Some((id, i)) = seat else {
+            return false;
+        };
+        let Some(vehicle) = self.vehicles.get(id) else {
+            return false;
+        };
+        if let Some((kind, yaw)) = before
+            && kind != vehicles::Kind::Plane
+        {
+            let turned = (vehicle.yaw - yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU);
+            self.camera.turn(turned - std::f32::consts::PI, 0.0);
+        }
+        self.last_place = vehicle.position();
+        self.player.sit(vehicle.seat(i), vehicle.yaw, dt);
+        true
+    }
+
+    /// What the dashboard says, if there is one.
+    fn describe_ride(&self) -> Option<String> {
+        let vehicle = self.vehicles.get(self.ride?.0)?;
+        let speed = vehicle.speed() * 3.6;
+        let fuel = if self.survivor.is_on && vehicle.kind.has_engine() {
+            format!(" - FUEL {:.0}%", vehicle.fuel * 100.0)
+        } else {
+            String::new()
+        };
+        Some(format!("{} - {speed:.0} KM/H{fuel}", vehicle.kind.name()))
     }
 
     /// Hunger, breath, and everything else that hurts a bit at a time.
@@ -680,6 +982,17 @@ impl App {
                 self.gain(item, count);
             }
         }
+    }
+
+    /// Digs up a block, and remembers the design if it was a logic board.
+    fn dig(&mut self, pos: IVec3) -> Option<Block> {
+        let board = self.world.board_at(pos).filter(|board| !board.is_empty());
+        let block = self.world.dig_at(pos)?;
+        if let Some(board) = board {
+            self.design = Some(board.at_rest());
+            self.tell("BOARD DESIGN COPIED - PASTE IT ON ANOTHER ONE");
+        }
+        Some(block)
     }
 
     /// Workbenches and furnaces that are close enough to use.
@@ -784,7 +1097,7 @@ impl App {
             return;
         }
         self.digging = None;
-        if let Some(block) = self.world.dig_at(aim.pos) {
+        if let Some(block) = self.dig(aim.pos) {
             self.play(Effect::of(block), 0.5, 1.0);
             self.report(Action::Dig(aim.pos), aim.pos, Effect::of(block), 0.5);
             if let Some((item, count)) = items::drops(block, held, &mut self.random) {
@@ -808,7 +1121,7 @@ impl App {
             self.toggle_inventory();
             return;
         }
-        if aim.as_ref().is_some_and(|aim| self.press(aim.pos)) {
+        if aim.as_ref().is_some_and(|aim| self.press(aim.pos, aim.cell)) {
             return;
         }
         let Some(held) = self.survivor.pack.item(slot) else {
@@ -853,8 +1166,41 @@ impl App {
         }
     }
 
-    /// Flips a switch or presses a button, and tells whether there is one.
-    fn press(&mut self, pos: IVec3) -> bool {
+    /// Does what the player changed on the screen with a logic board.
+    fn rewire(&mut self, board: Option<Board>) {
+        let Some((pos, board)) = self.workshop.as_ref().map(|shop| shop.pos).zip(board) else {
+            return;
+        };
+        if self.world.rewire(pos, board.clone()) {
+            self.play(Effect::Click, 0.3, 1.2);
+            if let Some(guest) = &mut self.guest {
+                guest.act(Action::Wire(pos, board));
+            }
+        }
+    }
+
+    /// Flips a switch, presses a button, turns a sensor's dial or opens a logic board, and tells
+    /// whether there is one.
+    fn press(&mut self, pos: IVec3, cell: IVec3) -> bool {
+        if !self.controls.is_held(KeyCode::ShiftLeft) && self.world.board_at(pos).is_some() {
+            self.toggle_inventory();
+            // This isn't about the things in the pack.
+            self.put_back();
+            self.workshop = Some(Workshop::open(pos));
+            return true;
+        }
+        // The upper half goes to the next setting, and the lower half goes back.
+        let is_back = cell.y.rem_euclid(shape::CELLS) < shape::CELLS / 2;
+        if !self.controls.is_held(KeyCode::ShiftLeft) && self.world.tune_at(pos, is_back) {
+            self.tool = None;
+            self.player.swing_arm();
+            self.play(Effect::Click, 0.35, if is_back { 1.2 } else { 1.4 });
+            self.tell("CLICK THE TOP HALF FOR THE NEXT SETTING - THE BOTTOM HALF TO GO BACK");
+            if let Some(guest) = &mut self.guest {
+                guest.act(Action::Tune(pos, is_back));
+            }
+            return true;
+        }
         if self.controls.is_held(KeyCode::ShiftLeft) || !self.world.press_at(pos) {
             return false;
         }
@@ -871,10 +1217,16 @@ impl App {
     /// Lets everything electric go on for a moment.
     fn update_circuits(&mut self, ears: &Camera, dt: f32) {
         let height = ((self.time_of_day - 0.25) * std::f32::consts::TAU).sin().max(0.0);
-        self.world.set_sun(height.sqrt() * (1.0 - 0.8 * self.storms.conditions().cloudiness));
+        // Days that race by give the same light all the time.
+        let blur = self.storms.day_blur();
+        let sun = height.sqrt() * (1.0 - blur) + 0.38 * blur;
+        self.world.set_sun(sun * (1.0 - 0.8 * self.storms.conditions().cloudiness));
         let peers: Vec<&Peer> = self.host.iter().flat_map(Host::peers).collect();
         self.world.power(dt, |pos| {
-            self.player.touches(pos) || self.mobs.touches(pos) || peers.iter().any(|peer| peer.touches(pos))
+            self.player.touches(pos)
+                || self.mobs.touches(pos)
+                || self.vehicles.touches(pos)
+                || peers.iter().any(|peer| peer.touches(pos))
         });
         for clank in self.world.take_clanks() {
             self.shout(News::Knock(clank, Effect::Wood, 0.4));
@@ -884,11 +1236,28 @@ impl App {
 
     /// Puts a block somewhere, and tells whether that worked.
     fn place(&mut self, pos: IVec3, block: Block) -> bool {
+        if let Some(kind) = vehicles::Kind::of_kit(block) {
+            let yaw = self.camera.yaw();
+            if let Some(guest) = &mut self.guest {
+                guest.act(Action::Park(kind, pos, yaw));
+            } else {
+                let world = &self.world;
+                if self.vehicles.park(&|pos| world.space(pos), kind, pos, yaw).is_none() {
+                    self.tell("THERE ARE TOO MANY VEHICLES");
+                    return false;
+                }
+            }
+            // One at a time.
+            self.tool = None;
+            self.play(Effect::Craft, 0.45, 0.9);
+            return true;
+        }
         let others = self.host.iter().flat_map(Host::peers);
         let peers: Vec<&Peer> = others.chain(self.guest.iter().flat_map(Guest::peers)).collect();
         let is_taken = |pos| {
             self.player.touches(pos)
                 || self.mobs.touches(pos)
+                || self.vehicles.touches(pos)
                 || peers.iter().any(|peer| peer.touches(pos))
         };
         let block = block.turned(self.camera.forward());
@@ -977,6 +1346,8 @@ impl App {
         (self.host, self.guest) = (None, None);
         self.world.set_role(Role::Alone);
         self.store = Store::nowhere();
+        self.spirit = None;
+        self.chat = Chat::default();
         self.controls.release_all();
         self.release_mouse();
         self.menu = Some(Menu::new(save::folder()));
@@ -1043,6 +1414,8 @@ impl App {
             herds: self.mobs.herds(),
             chambers: self.eruptions.chambers(),
             survivor: self.survivor.clone(),
+            vehicles: self.vehicles.parked(),
+            history: History { age: self.world.planet().age(), eras: self.passage.eras.clone() },
         }
     }
 
@@ -1126,6 +1499,7 @@ impl App {
         let chirps = self.is_dark() && temperature > 9.0 && weather.precipitation < 0.1;
         let (gale, surf) = self.disasters.roar(ears.position);
         let rumble = self.disasters.shake(ears.position).max(self.eruptions.shake(ears.position));
+        let (engine, revs) = self.vehicles.noise(ears.position);
         let ambience = if self.menu.is_some() {
             Ambience {
                 wind: 0.12,
@@ -1140,6 +1514,8 @@ impl App {
                 fire: self.world.fire_noise(ears.position),
                 rumble: rumble.max(0.6 * gale),
                 crickets: if chirps { open } else { 0.0 },
+                engine,
+                revs,
                 muffled: if self.world.is_underwater(ears.position) { 1.0 } else { 0.0 },
                 walls: self.room.0,
                 room: self.room.1,
@@ -1172,7 +1548,7 @@ impl App {
     }
 
     fn is_dark(&self) -> bool {
-        !(0.24..0.77).contains(&self.time_of_day)
+        !(0.24..0.77).contains(&self.time_of_day) && self.storms.day_blur() < 0.5
     }
 
     /// The pressure and wind at the camera, for showing on the screen.
@@ -1231,10 +1607,18 @@ impl App {
         }
     }
 
+    /// Opens the chat with something already typed in. Nobody walks or digs while typing.
+    fn open_chat(&mut self, text: &str) {
+        self.chat.open(text);
+        self.controls.release_all();
+        (self.tool, self.digging) = (None, None);
+    }
+
     /// Opens or closes the inventory. The mouse is free to point at things while it's open.
     fn toggle_inventory(&mut self) {
         self.is_inventory_open = !self.is_inventory_open;
         if !self.is_inventory_open {
+            self.workshop = None;
             self.put_back();
             self.capture_mouse();
             return;
@@ -1256,13 +1640,20 @@ impl App {
 
     /// The block in the inventory that the mouse points at.
     fn pointed_block(&self) -> Option<Block> {
-        let is_shown = self.is_inventory_open && self.screen.is_none();
+        let is_shown = self.is_inventory_open && self.screen.is_none() && self.workshop.is_none();
         let renderer = self.renderer.as_ref().filter(|_| is_shown)?;
         inventory::block_at(&Hud::new(renderer.size()), self.mouse, self.inventory_row)
     }
 
     fn click_inventory(&mut self, is_right: bool) {
-        if let Some(screen) = &mut self.screen {
+        if let (Some(shop), Some(renderer)) = (&mut self.workshop, &self.renderer) {
+            if let Some(board) = self.world.board_at(shop.pos) {
+                let hud = Hud::new(renderer.size());
+                let board = shop.press(&board, &hud, self.mouse, is_right, &mut self.design);
+                self.rewire(board);
+            }
+            return;
+        }        if let Some(screen) = &mut self.screen {
             let Some(renderer) = &self.renderer else {
                 return;
             };
@@ -1297,6 +1688,12 @@ impl App {
             }
             return;
         }
+        if self.chat.is_open() {
+            if pressed && button == MouseButton::Left && !self.mouse_captured {
+                self.capture_mouse();
+            }
+            return;
+        }
         if self.is_dead() {
             if pressed && button == MouseButton::Left && self.pain < 0.35 {
                 self.respawn();
@@ -1306,6 +1703,12 @@ impl App {
         if self.is_inventory_open {
             if pressed && matches!(button, MouseButton::Left | MouseButton::Right) {
                 self.click_inventory(button == MouseButton::Right);
+            } else if button == MouseButton::Left
+                && let (Some(shop), Some(renderer)) = (&mut self.workshop, &self.renderer)
+                && let Some(board) = self.world.board_at(shop.pos)
+            {
+                let board = shop.release(&board, &Hud::new(renderer.size()), self.mouse);
+                self.rewire(board);
             }
             return;
         }
@@ -1318,6 +1721,8 @@ impl App {
             if self.tool == Some(tool) {
                 self.tool = None;
             }
+        } else if self.mouse_captured && self.ride.is_some() {
+            self.tell("PRESS X TO GET OUT FIRST");
         } else if self.mouse_captured {
             self.tool = Some(tool);
             self.next_edit = Instant::now();
@@ -1336,6 +1741,7 @@ impl App {
             KeyCode::F4 => self.toggle_mode(),
             KeyCode::KeyF if self.survivor.is_on => self.tell("NOBODY CAN FLY IN SURVIVAL"),
             KeyCode::KeyF => self.player.is_flying = !self.player.is_flying,
+            KeyCode::KeyX => self.get_out(),
             KeyCode::KeyC => self.is_chiselling = !self.is_chiselling,
             KeyCode::KeyE => self.toggle_inventory(),
             KeyCode::KeyG if !self.is_inventory_open => {
@@ -1386,6 +1792,7 @@ impl App {
                 };
                 self.message = (message, MESSAGE_TIME);
             }
+            KeyCode::KeyJ if !self.is_inventory_open => self.call_spirit(),
             KeyCode::KeyV => self.view = self.view.next(),
             KeyCode::F3 => self.shows_frame_rate = !self.shows_frame_rate,
             KeyCode::KeyR if self.guest.is_some() => {
@@ -1429,7 +1836,8 @@ impl App {
             View::Front => self.camera.forward(),
         };
         // Move in closer when there's a wall in the way.
-        let distance = self.world.clear_distance(eye, away, VIEW_FROM).max(0.1);
+        let most = if self.ride.is_some() { RIDE_VIEW_FROM } else { VIEW_FROM };
+        let distance = self.world.clear_distance(eye, away, most).max(0.1);
         let position = eye + away * distance;
         Camera::looking_at(position, eye)
     }
@@ -1463,12 +1871,9 @@ impl App {
         let dt = step(&mut self.saved_time, frame_seconds);
 
         self.time += dt as f64;
-        let day_speed = if self.controls.is_held(KeyCode::KeyT) && self.guest.is_none() {
-            FAST_FORWARD
-        } else {
-            1.0
-        };
-        self.time_of_day = (self.time_of_day + dt * day_speed / DAY_LENGTH).fract();
+        self.pass_time(dt);
+        self.age_planet(dt);
+        let haste = self.spirit.as_ref().map_or(1.0, Spirit::haste);
 
         if Instant::now() >= self.next_save {
             self.next_save = Instant::now() + SAVE_INTERVAL;
@@ -1493,17 +1898,26 @@ impl App {
         self.player.push(self.disasters.push(feet, ground), dt);
         let input = if self.is_dead() { Default::default() } else { self.controls.input() };
         self.player.gear = self.gear();
-        let world = &self.world;
-        self.player.update(&|pos| world.space(pos), &self.camera, input, dt);
+        let is_riding = self.update_vehicles(input, dt);
+        if !is_riding {
+            let world = &self.world;
+            // Someone in a hurry takes more steps, not longer ones.
+            let steps = haste.ceil();
+            for _ in 0..steps as u32 {
+                self.player.update(&|pos| world.space(pos), &self.camera, input, dt * haste / steps);
+            }
+        }
         self.camera.position = self.player.eye();
-        if self.survivor.is_on {
-            self.work(dt);
+        if self.use_vehicle() {
+            // That's all for this click.
+        } else if self.survivor.is_on {
+            self.work(dt * haste);
         } else if let Some(tool) = self.tool
             && Instant::now() >= self.next_edit
         {
             let chisels = tool == Tool::Dig && self.is_chiselling;
             let interval = if chisels { CHISEL_INTERVAL } else { EDIT_INTERVAL };
-            self.next_edit = Instant::now() + interval;
+            self.next_edit = Instant::now() + interval.div_f32(haste);
             let (eye, direction) = (self.camera.position, self.camera.forward());
             self.player.swing_arm();
             let reach = self.world.clear_distance(eye, direction, ARM_LENGTH);
@@ -1528,13 +1942,13 @@ impl App {
                     }
                 }
                 (Tool::Dig, Some(aim)) => {
-                    if let Some(block) = self.world.dig_at(aim.pos) {
+                    if let Some(block) = self.dig(aim.pos) {
                         self.play(Effect::of(block), 0.5, 1.0);
                         self.report(Action::Dig(aim.pos), aim.pos, Effect::of(block), 0.5);
                     }
                 }
                 (Tool::Place, Some(aim)) => {
-                    if !self.press(aim.pos) {
+                    if !self.press(aim.pos, aim.cell) {
                         let block = self.hotbar.block();
                         self.place(aim.beside, block);
                     }
@@ -1542,6 +1956,7 @@ impl App {
             }
         }
         self.update_life(dt);
+        self.update_spirit(dt);
 
         let daylight = self.world.daylight(self.camera.position);
         self.player_daylight += (daylight - self.player_daylight) * (1.0 - (-8.0 * dt).exp());
@@ -1558,6 +1973,13 @@ impl App {
         self.world.set_chill(weather.ground_chill);
         let rainfall = weather.precipitation * (1.0 - weather.snow_share);
         self.world.set_weather(weather.wind, rainfall, weather.wetness);
+        self.world.set_air(meters::Air {
+            pressure: weather.pressure,
+            tendency: weather.tendency,
+            vapour: weather.vapour,
+            chill: weather.chill,
+            wind: self.storms.steady_speed(),
+        });
         if self.menu.is_none() {
             self.update_circuits(&camera, dt);
         }
@@ -1604,7 +2026,9 @@ impl App {
             || conditions.precipitation > 0.15
             || conditions.wind.length() > TOO_WINDY;
         // In someone else's world, they do what the host says.
-        if self.guest.is_none() || self.menu.is_some() {
+        // Animals come back once the land stays put, if there's any life at all.
+        let is_livable = self.world.planet().has_life() && !self.world.is_settling();
+        if is_livable && (self.guest.is_none() || self.menu.is_some()) {
             let others = self.host.iter().flat_map(Host::peers).map(Peer::position);
             let players: Vec<Vec3> = [feet].into_iter().chain(others).collect();
             self.mobs.set_danger(self.survivor.is_on && self.menu.is_none(), self.is_dark());
@@ -1629,6 +2053,10 @@ impl App {
             peer.add_to(&mut animals);
         }
         self.shots.add_to(&mut animals, &self.world);
+        self.vehicles.add_to(&mut animals, camera.position);
+        if let Some(spirit) = &self.spirit {
+            spirit.add_to(&mut animals, self.camera.yaw(), self.player_daylight);
+        }
         let is_first_person = self.view == View::Eyes && self.menu.is_none() && !self.is_dead();
         let mut particles = self.eruptions.particles(&camera);
         particles.extend(self.disasters.particles(&self.world, &camera));
@@ -1638,7 +2066,7 @@ impl App {
         let shake = 0.05 * self.eruptions.shake(camera.position)
             + 0.11 * self.disasters.shake(camera.position);
         camera.position += Vec3::from_array(tremble) * shake;
-        if is_first_person {
+        if is_first_person && self.ride.is_none() {
             self.player.add_hand(&mut animals, &camera, self.player_daylight);
         }
         self.message.1 = (self.message.1 - dt).max(0.0);
@@ -1669,6 +2097,15 @@ impl App {
             _ => None,
         };
         let is_guest = self.guest.is_some();
+        self.chat.update(dt);
+        let names = if self.chat.is_open() { self.friends() } else { Vec::new() };
+        let presence = || self.describe_passage();
+        let dashboard = self.describe_ride().or_else(presence).filter(|_| !self.is_inventory_open);
+        // Someone may have dug it up in the meantime.
+        let wired = self.workshop.as_ref().map(|shop| self.world.board_at(shop.pos));
+        if matches!(wired, Some(None)) {
+            self.toggle_inventory();
+        }
         let Some(renderer) = &mut self.renderer else {
             return;
         };
@@ -1686,6 +2123,12 @@ impl App {
         }
         if self.pain > 0.02 {
             hud.rectangle(Vec2::ZERO, hud.size(), Vec4::new(0.5, 0.0, 0.0, self.pain * 0.45));
+        }
+        if let Some(text) = &dashboard {
+            let (scale, bar) = Hotbar::layout(&hud);
+            let width = Hud::text_width(scale, text);
+            let up = if self.survivor.is_on { 34.0 } else { 24.0 };
+            hud.text(Vec2::new((hud.size().x - width) * 0.5, bar.y - up * scale).round(), scale, text);
         }
         if let Some((_, progress)) = self.digging.filter(|_| !self.is_inventory_open) {
             // A small bar under the crosshair.
@@ -1716,6 +2159,8 @@ impl App {
         self.hotbar.update(dt);
         if let Some(screen) = &self.screen {
             screen.draw(&self.survivor.pack, self.hotbar.selected(), &mut hud, self.mouse);
+        } else if let (Some(shop), Some(Some(board))) = (&self.workshop, &wired) {
+            shop.draw(board, &mut hud, self.mouse);
         } else if self.is_inventory_open {
             inventory::draw(&mut hud, self.mouse, self.inventory_row);
         }
@@ -1728,7 +2173,7 @@ impl App {
             menu.draw(&mut hud, self.mouse);
         } else {
             let survivor = Some(&self.survivor).filter(|survivor| survivor.is_on);
-            if self.screen.is_none() {
+            if self.screen.is_none() && self.workshop.is_none() {
                 self.hotbar.draw_with(&mut hud, note, survivor);
             }
             if self.message.1 > 0.0 {
@@ -1738,6 +2183,9 @@ impl App {
                 hud.text(corner.round(), scale, &self.message.0);
             }
             let is_dead = survivor.is_some_and(|survivor| survivor.life.is_over());
+            if !self.is_inventory_open {
+                self.chat.draw(&mut hud, &names);
+            }
             if is_dead {
                 hud.rectangle(Vec2::ZERO, hud.size(), Vec4::new(0.05, 0.0, 0.0, 0.6));
                 let scale = hud.scale();
@@ -1766,7 +2214,8 @@ impl App {
             }
         }
         renderer.set_hud(&hud.vertices);
-        for update in self.world.update(self.camera.position, dt) {
+        // Water, fire and lava hurry along too.
+        for update in self.world.update(self.camera.position, dt * haste.min(MOST_HASTE)) {
             match update {
                 MeshUpdate::Upload(pos, mesh) => renderer.upload_chunk(pos, &mesh),
                 MeshUpdate::Remove(pos) => renderer.remove_chunk(pos),
@@ -1831,8 +2280,16 @@ impl ApplicationHandler for App {
                 };
                 if let Some(menu) = &mut self.menu {
                     menu.scroll(notches);
+                } else if self.chat.is_open() {
+                    self.chat.scroll(notches);
                 } else if let Some(screen) = &mut self.screen {
                     screen.scroll(notches);
+                } else if let (Some(shop), Some(renderer)) = (&mut self.workshop, &self.renderer) {
+                    if let Some(board) = self.world.board_at(shop.pos).filter(|_| notches != 0.0) {
+                        let by = notches.signum() as i16 * if self.is_shift_down { 10 } else { 1 };
+                        let board = shop.scroll(&board, &Hud::new(renderer.size()), self.mouse, by);
+                        self.rewire(board);
+                    }
                 } else if self.is_inventory_open && inventory::hidden_rows() > 0 {
                     let row = self.inventory_row as f32 - notches.signum();
                     self.inventory_row = row.clamp(0.0, inventory::hidden_rows() as f32) as usize;
@@ -1846,12 +2303,38 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(key) = event.physical_key {
+                    if key == KeyCode::ShiftLeft {
+                        self.is_shift_down = event.state.is_pressed();
+                    }
                     if let Some(menu) = &mut self.menu {
                         if event.state.is_pressed()
                             && let Some(choice) = menu.key(key, event.text.as_deref())
                         {
                             self.choose(choice);
                         }
+                    } else if self.chat.is_open() {
+                        // The key that opened it may still be down.
+                        let is_stuck = event.repeat
+                            && (event.text.as_deref() == Some("/")
+                                || matches!(key, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape));
+                        if event.state.is_pressed() && !is_stuck {
+                            let friends = self.friends();
+                            if let Some(line) = self.chat.key(key, event.text.as_deref(), &friends) {
+                                self.enter_line(&line);
+                            }
+                        }
+                    } else if event.state.is_pressed()
+                        && !event.repeat
+                        && !self.is_inventory_open
+                        && (key == KeyCode::Slash || event.text.as_deref() == Some("/"))
+                    {
+                        self.open_chat("/");
+                    } else if event.state.is_pressed()
+                        && !event.repeat
+                        && !self.is_inventory_open
+                        && matches!(key, KeyCode::Enter | KeyCode::NumpadEnter)
+                    {
+                        self.open_chat("");
                     } else if key == KeyCode::Escape {
                         if !event.state.is_pressed() || event.repeat {
                             return;
@@ -1874,6 +2357,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Focused(false) => {
+                self.is_shift_down = false;
                 self.controls.release_all();
                 self.release_mouse();
             }
@@ -1884,6 +2368,7 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && self.mouse_captured
+            && !self.chat.is_open()
         {
             self.controls.look(&mut self.camera, dx, dy);
         }
@@ -1939,6 +2424,61 @@ mod tests {
     use super::*;
 
     const DT: f32 = 1.0 / 60.0;
+
+    #[test]
+    fn a_spirit_races_to_a_new_day() {
+        let mut save = new_save(SEED);
+        save.survivor.is_on = true;
+        let mut app = App::playing(Store::nowhere(), save);
+        app.call_spirit();
+        assert!(app.spirit.is_none(), "there's no mod here");
+        app.survivor.life.health = 20.0;
+        let clock = app.storms.clock();
+        app.spirit = Some(Spirit::new(spirits::sample(), app.player.position()));
+        let (mut seconds, mut fastest) = (0.0, 0.0f32);
+        while app.spirit.as_ref().is_some_and(|spirit| !spirit.is_leaving()) {
+            let before = app.time_of_day;
+            app.pass_time(DT);
+            app.update_spirit(DT);
+            fastest = fastest.max((app.time_of_day - before).rem_euclid(1.0));
+            seconds += DT;
+            assert!(seconds < 30.0, "the sun never rose");
+        }
+        println!("a new day after {seconds} seconds, and the shortest day took {}", DT / fastest);
+        assert!(app.time_of_day == DAWN && app.survivor.life.health == life::FULL);
+        assert!(DT / fastest > 3.9 && app.storms.clock() - clock > 60.0);
+        // It fades, and then time goes at its usual pace.
+        for _ in 0..200 {
+            app.pass_time(DT);
+            app.update_spirit(DT);
+        }
+        assert!(app.spirit.is_none());
+        let before = app.time_of_day;
+        app.pass_time(1.0);
+        assert!((app.time_of_day - before - 1.0 / DAY_LENGTH).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_speed_limit_can_go() {
+        let mut app = App::playing(Store::nowhere(), new_save(SEED));
+        app.enter_line("/speedcap off");
+        app.spirit = Some(Spirit::new(spirits::sample(), app.player.position()));
+        let run = |app: &mut App, seconds: u32| {
+            for _ in 0..seconds * 60 {
+                app.pass_time(DT);
+                app.update_spirit(DT);
+                assert!((0.0..1.0).contains(&app.time_of_day));
+            }
+        };
+        run(&mut app, 60);
+        assert!(app.storms.day_speed() > 1e6 && app.storms.day_blur() == 1.0 && !app.is_dark());
+        println!("{}", app.spirit.as_ref().unwrap().describe());
+        app.enter_line("/speedcap on");
+        run(&mut app, 30);
+        assert!(app.spirit.is_none() && app.storms.day_speed() == 1.0 && app.storms.day_blur() == 0.0);
+        app.enter_line("/speedcap 1");
+        assert!(app.speed_cap == Cap::On);
+    }
 
     /// Someone in survival on a small stone platform high up, looking at a block ahead.
     fn survivor_in_the_air() -> (App, IVec3) {
@@ -2072,6 +2612,72 @@ mod tests {
         app.toggle_mode();
         app.hurt(500.0, "");
         assert!(!app.is_dead() && app.survivor.life.health == life::FULL);
+    }
+
+    #[test]
+    fn boards_open_and_their_design_outlives_them() {
+        use circuits::Part;
+        let (mut app, front) = survivor_in_the_air();
+        app.menu = None;
+        app.world.place_at(front, Block::Part(Part::LogicBoard, 0), |_| false);
+        hold(&mut app, Tool::Place, |app| app.workshop.is_some());
+        assert!(app.is_inventory_open && app.screen.is_none());
+        let mut board = Board::default();
+        board.add(board::Gate::Xor, [40, 40]).unwrap();
+        app.rewire(Some(board.clone()));
+        assert_eq!(app.world.board_at(front), Some(board.clone()));
+        app.toggle_inventory();
+        assert!(app.workshop.is_none());
+        let saved = Save::decode(&app.to_save().encode()).unwrap();
+        assert_eq!(saved.changes.boards.get(&front), Some(&board));
+        hold(&mut app, Tool::Dig, |app| app.world.block(front) == Some(Block::Air));
+        assert_eq!(app.design, Some(board));
+        assert_eq!(app.survivor.pack.item(0), Some(Block::Part(Part::LogicBoard, 0).into()));
+    }
+
+    #[test]
+    fn players_unfold_ride_and_fold_up_vehicles() {
+        let (mut app, front) = survivor_in_the_air();
+        app.menu = None;
+        let floor = front - IVec3::Y * 2;
+        for i in 0..81 {
+            app.world.place_at(floor + IVec3::new(i % 9 - 4, 0, i / 9 - 6), Block::Stone, |_| false);
+        }
+        assert!(app.place(floor + IVec3::Y, Block::BuggyKit));
+        let still = controls::Input::default();
+        let step = |app: &mut App, input: controls::Input, count: u32| {
+            for _ in 0..count {
+                if !app.update_vehicles(input, DT) {
+                    let world = &app.world;
+                    app.player.update(&|pos| world.space(pos), &app.camera, input, DT);
+                }
+                app.camera.position = app.player.eye();
+            }
+        };
+        step(&mut app, still, 20);
+        app.camera = Camera::looking_at(app.player.eye(), floor.as_vec3() + Vec3::new(0.5, 1.6, 0.5));
+        app.tool = Some(Tool::Place);
+        assert!(app.use_vehicle() && app.tool.is_none());
+        step(&mut app, still, 5);
+        assert!(app.ride.is_some() && app.view == View::Behind && app.player.seat.is_some());
+        let before = app.player.position();
+        step(&mut app, controls::Input { ahead: 1.0, ..still }, 40);
+        assert!(app.player.position().distance(before) > 1.0);
+        println!("{}", app.describe_ride().unwrap());
+        step(&mut app, controls::Input { ahead: -1.0, ..still }, 15);
+        assert_eq!(app.to_save().vehicles.len(), 1);
+        app.get_out();
+        step(&mut app, still, 30);
+        assert!(app.ride.is_none() && app.view == View::Eyes && app.player.seat.is_none());
+
+        let id = app.vehicles.aimed(app.player.position() + Vec3::Y * 9.0, Vec3::new(0.01, -1.0, 0.01), 0.0);
+        assert_eq!(id, None);
+        let car = app.vehicles.parked()[0].position + Vec3::Y * 0.6;
+        app.camera = Camera::looking_at(app.player.eye(), car);
+        app.tool = Some(Tool::Dig);
+        assert!(app.use_vehicle(), "the buggy at {car} is out of reach from {}", app.player.position());
+        assert_eq!(app.survivor.pack.item(0), Some(Block::BuggyKit.into()));
+        assert!(app.vehicles.parked().is_empty());
     }
 
     #[test]

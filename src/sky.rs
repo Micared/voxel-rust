@@ -41,6 +41,30 @@ impl Sky {
         }
     }
 
+    /// The sky when days go by too fast to tell apart: the light of a whole day at once. `blur`
+    /// goes from 0 to 1.
+    pub fn smeared(self, blur: f32) -> Self {
+        if blur <= 0.0 {
+            return self;
+        }
+        const HOURS: u32 = 48;
+        let (mut light, mut ambient) = (Vec3::ZERO, Vec3::ZERO);
+        for i in 0..HOURS {
+            let sky = Self::at(i as f32 / HOURS as f32);
+            light += sky.light_color / HOURS as f32;
+            ambient += sky.ambient / HOURS as f32;
+        }
+        // Everything comes from the middle of the sun's path.
+        let middle = Vec3::new(0.0, 0.87, 0.49).normalize();
+        let toward = |from: Vec3| from.lerp(middle, blur).try_normalize().unwrap_or(middle);
+        Self {
+            sun_direction: toward(self.sun_direction),
+            light_direction: toward(self.light_direction),
+            light_color: self.light_color.lerp(light, blur),
+            ambient: self.ambient.lerp(ambient, blur),
+        }
+    }
+
     /// The same sky with weather in front of it.
     pub fn under(self, weather: &Conditions) -> Self {
         // Clouds block direct light and scatter some of it, which turns everything grey.
@@ -49,13 +73,16 @@ impl Sky {
         // Deep in a hurricane it's like dusk, with the sickly green of very thick cloud.
         let gloom = Vec3::ONE.lerp(Vec3::new(0.76, 0.87, 0.83), weather.menace);
         // Kept gentle by day and night, because bright flashes are hard on the eyes.
+        // A red giant gives a dim, deep red light.
+        let hue = Vec3::ONE.lerp(Vec3::new(1.1, 0.42, 0.2), weather.star);
         let flash = (self.ambient * 0.45 + Vec3::new(0.03, 0.035, 0.05)) * weather.lightning;
         Self {
             light_color: self.light_color
+                * hue
                 * (1.0 - 0.95 * weather.cloudiness)
                 * (1.0 - 0.7 * weather.fog)
                 * (1.0 - 0.6 * weather.dust),
-            ambient: self.ambient.lerp(gray * dimming, weather.cloudiness.max(weather.fog * 0.8)) * gloom
+            ambient: self.ambient.lerp(gray * dimming, weather.cloudiness.max(weather.fog * 0.8)) * gloom * hue
                 + flash,
             ..self
         }

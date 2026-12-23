@@ -60,6 +60,24 @@ The names are like those of the blocks. Some have more than one, such as GrassTo
 GrassSide, WoodEnd and Bark.
 
 
+SPIRITS
+
+This adds a spirit that you call with J, and send away with J. While it's there, time runs
+faster and faster, and so do you. In the end it burns out in a sunrise.
+
+    [spirit Eventide]
+    body = #2c4a78             The colors of its wings, its metal and its light.
+    trim = #c9973f
+    glow = #ffd98a
+    days = 300                 How many times faster days get, up to 300.
+                                (Typing /speedcap off in the chat removes that limit.)
+    haste = 2.5                How many times faster you get, up to 3.
+    lasts = 60                 Seconds until the end, from 5 to 600.
+
+If there are several, hold Shift and press J to pick another one. In someone else's world,
+only the host can call one.
+
+
 REMOVING A MOD
 
 Your worlds still open. Blocks that you placed turn into orange question marks, and they

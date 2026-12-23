@@ -330,6 +330,10 @@ impl Disasters {
         format!("DISASTER: {} - PRESS K", self.chosen.name())
     }
 
+    pub fn choose(&mut self, kind: Kind) {
+        self.chosen = kind;
+    }
+
     /// Starts the chosen disaster, or ends the one that's going on. Gives what to tell about it.
     pub fn unleash(&mut self, world: &mut World, viewer: Vec3, forward: Vec3) -> String {
         if let Some(sight) = self.sight() {

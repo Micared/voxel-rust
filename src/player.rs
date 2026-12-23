@@ -48,6 +48,8 @@ pub struct Gear {
 
 pub struct Player {
     pub gear: Gear,
+    /// The way the seat faces, for someone who rides in something.
+    pub seat: Option<f32>,
     body: Body,
     pub is_flying: bool,
     /// How far through a pair of steps the legs are, in radians.
@@ -67,6 +69,7 @@ impl Player {
     pub fn new(position: Vec3) -> Self {
         Self {
             gear: Gear::default(),
+            seat: None,
             body: Body::new(position, HALF_WIDTH, HEIGHT),
             is_flying: false,
             stride: 0.0,
@@ -111,6 +114,12 @@ impl Player {
         self.body.position
     }
 
+    /// Puts the player down somewhere else, standing still.
+    pub fn place(&mut self, position: Vec3) {
+        (self.body.position, self.body.velocity, self.body.lag) = (position, Vec3::ZERO, 0.0);
+        self.landing = None;
+    }
+
     pub fn eye(&self) -> Vec3 {
         self.body.position + Vec3::Y * (EYE_HEIGHT - self.body.lag)
     }
@@ -141,6 +150,29 @@ impl Player {
         self.body.position = position;
         self.body.on_ground = on_ground;
         self.stride_along((moved / dt.max(0.001)).min(FAST_FLY_SPEED), dt);
+    }
+
+    /// Carries the body along in a seat that faces some way.
+    pub fn sit(&mut self, position: Vec3, yaw: f32, dt: f32) {
+        self.seat = Some(yaw);
+        self.swing = (self.swing - dt).max(0.0);
+        self.body.position = position;
+        (self.body.velocity, self.body.lag) = (Vec3::ZERO, 0.0);
+        (self.body.on_ground, self.effort, self.landing) = (false, 0.0, None);
+    }
+
+    /// Gets up again next to the seat, in the first of some places with enough room.
+    pub fn get_up(&mut self, space: &impl Fn(IVec3) -> Option<(Block, u64)>, places: &[Vec3], velocity: Vec3) {
+        self.seat = None;
+        let start = self.body.position;
+        for &place in places {
+            self.body.position = place;
+            if !self.body.is_blocked(space) {
+                self.body.velocity = velocity;
+                return;
+            }
+        }
+        self.body.position = start;
     }
 
     /// Whether the body is at least partly inside a block's space.
@@ -274,7 +306,10 @@ impl Player {
 
     /// The same, added to other models.
     pub fn add_to(&self, mesh: &mut MeshData, camera: &Camera, daylight: f32) {
-        let body = Mat4::from_translation(self.body.position) * Mat4::from_rotation_y(-camera.yaw());
+        let facing = self.seat.unwrap_or(camera.yaw());
+        let body = Mat4::from_translation(self.body.position) * Mat4::from_rotation_y(-facing);
+        // In a seat only the head turns, as far as a neck can.
+        let turn = ((camera.yaw() - facing + PI).rem_euclid(TAU) - PI).clamp(-1.3, 1.3);
         // Something that hangs from a joint and swings forwards by `angle`.
         let hinged = |joint: Vec3, angle: f32| {
             body * Mat4::from_translation(joint) * Mat4::from_rotation_x(angle)
@@ -290,8 +325,12 @@ impl Player {
             Texture::PlayerHair,
             Texture::PlayerFace,
         ];
+        let head_joint = body
+            * Mat4::from_translation(Vec3::Y * 1.36)
+            * Mat4::from_rotation_y(-turn)
+            * Mat4::from_rotation_x(camera.pitch() * 0.8);
         mesh.add_box(
-            hinged(Vec3::Y * 1.36, camera.pitch() * 0.8),
+            head_joint,
             Vec3::new(-0.22, 0.0, -0.22),
             Vec3::new(0.22, 0.44, 0.22),
             head,
@@ -308,7 +347,7 @@ impl Player {
         let [helmet, chestplate, leggings, boots] =
             self.gear.armor.map(|plate| plate.map(|plate| wrap(plate.texture())));
         if let Some(metal) = helmet {
-            let head = hinged(Vec3::Y * 1.36, camera.pitch() * 0.8);
+            let head = head_joint;
             for (a, b) in [
                 ([-0.25, 0.27, -0.25], [0.25, 0.47, 0.25]),
                 ([-0.25, 0.06, -0.06], [0.25, 0.27, 0.25]),
@@ -330,7 +369,8 @@ impl Player {
         let chop = (self.swing / SWING_TIME * PI).sin() * 1.5;
         for side in [-1.0, 1.0] {
             // Arms and legs on the same side swing opposite ways.
-            let leg = hinged(Vec3::new(side * 0.12, 0.72, 0.0), step * side);
+            let bend = if self.seat.is_some() { 1.45 } else { step * side };
+            let leg = hinged(Vec3::new(side * 0.12, 0.72, 0.0), bend);
             mesh.add_box(
                 leg,
                 Vec3::new(-0.115, -0.72, -0.12),
@@ -345,7 +385,8 @@ impl Player {
                 }
             }
             let reach = if side > 0.0 { chop } else { 0.0 };
-            let arm = hinged(Vec3::new(side * 0.335, 1.28, 0.0), -step * side + reach);
+            let rest = if self.seat.is_some() { 0.95 } else { -step * side };
+            let arm = hinged(Vec3::new(side * 0.335, 1.28, 0.0), rest + reach);
             mesh.add_box(
                 arm,
                 Vec3::new(-0.09, -0.6, -0.1),

@@ -1209,6 +1209,18 @@ impl Mobs {
         mesh
     }
 
+    /// Puts someone new in a place, and tells whether there was room.
+    pub fn spawn(&mut self, world: &World, kind: Kind, position: Vec3, yaw: f32) -> bool {
+        let animal = Animal { kind, position, home: position, yaw };
+        let mob = Mob::new(animal, &mut self.random);
+        let (body, space) = (&mob.body, |pos| world.space(pos));
+        if !body.is_loaded(&space) || body.is_blocked(&space) {
+            return false;
+        }
+        self.mobs.push(mob);
+        true
+    }
+
     /// Where some animal of a kind is.
     #[cfg(test)]
     pub fn find(&self, kind: Kind, near: Vec3) -> Option<Vec3> {

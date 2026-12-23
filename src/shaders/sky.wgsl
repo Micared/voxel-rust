@@ -22,10 +22,20 @@ fn fs_sky(in: Fullscreen) -> @location(0) vec4<f32> {
         color += point * brightness * twinkle * night * smoothstep(0.0, 0.25, direction.y) * 1.6;
     }
 
-    let sun = smoothstep(0.9993, 0.9996, dot(direction, frame.sun_direction)) * clear;
-    color += vec3<f32>(1.0, 0.8, 0.5) * sun * 45.0 * smoothstep(-0.05, 0.02, direction.y);
-    let moon = smoothstep(0.9994, 0.9997, dot(direction, -frame.sun_direction)) * clear;
+    // It swells to many times its size, and its light gets dimmer and redder.
+    let rim = mix(0.9993, 0.93, frame.star);
+    let sun = smoothstep(rim, rim + mix(0.0003, 0.006, frame.star), dot(direction, frame.sun_direction)) * clear * (1.0 - frame.day_blur);
+    let sun_color = mix(vec3<f32>(1.0, 0.8, 0.5) * 45.0, vec3<f32>(3.2, 0.75, 0.16), sqrt(frame.star));
+    color += sun_color * sun * smoothstep(-0.05, 0.02, direction.y);
+    let moon = smoothstep(0.9994, 0.9997, dot(direction, -frame.sun_direction)) * clear * (1.0 - frame.day_blur);
     color += vec3<f32>(0.75, 0.83, 1.0) * moon * 2.2 * smoothstep(-0.02, 0.05, direction.y);
+
+    // When days race by, the sun is everywhere on its path at once.
+    let off_path = dot(direction, vec3<f32>(0.0, -0.4907, 0.8713));
+    let wide = 1.0 + 24.0 * frame.star;
+    let arc = exp(-pow(off_path / (0.012 * wide), 2.0)) + 0.14 * exp(-pow(off_path / (0.08 * (1.0 + 2.0 * frame.star)), 2.0));
+    let low = mix(vec3<f32>(1.0, 0.5, 0.2), vec3<f32>(1.0, 0.88, 0.66), smoothstep(0.0, 0.4, direction.y));
+    color += low * mix(vec3<f32>(1.0), vec3<f32>(0.9, 0.3, 0.1), frame.star) * arc * 2.4 * frame.day_blur * clear * smoothstep(-0.03, 0.04, direction.y);
 
     // Raindrops bend sunlight back at about 42 degrees, red on the outside. It takes
     // fresh rain, and a sun that's out but low.

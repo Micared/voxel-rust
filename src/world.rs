@@ -9,6 +9,7 @@ use std::{
 use glam::{IVec2, IVec3, Vec2, Vec3};
 
 use crate::{
+    board::Board,
     chunk::{Block, Chunk, HEIGHT, SIZE},
     circuits::{self, Circuits, Part},
     climate::Climate,
@@ -16,7 +17,9 @@ use crate::{
     heat::{self, Heat},
     lava::{self, Bed},
     light::{self, lets_light_through},
+    meters,
     mesh::{MeshData, Neighborhood},
+    planet::Planet,
     shape::{self, CELLS, Remains, WHOLE},
     terrain::{EDITION, Terrain},
     water::{self, Basin, SIDES},
@@ -189,7 +192,8 @@ pub enum MeshUpdate {
 }
 
 enum JobResult {
-    Generated(IVec2, Chunk),
+    /// With how often the planet had changed its age by then.
+    Generated(IVec2, Chunk, u32),
     Meshed(IVec2, MeshData),
 }
 
@@ -198,6 +202,8 @@ enum JobResult {
 pub struct Changes {
     pub edits: HashMap<IVec2, HashMap<IVec3, Block>>,
     pub carvings: HashMap<IVec2, HashMap<IVec3, Remains>>,
+    /// What's on every logic board, by its position in the world.
+    pub boards: HashMap<IVec3, Board>,
 }
 
 /// Keeps the chunks around the viewer loaded, doing the heavy work on background threads.
@@ -247,8 +253,14 @@ pub struct World {
     wind: Vec2,
     rainfall: f32,
     wetness: f32,
+    /// What sensors measure.
+    air: meters::Air,
     circuits: Circuits,
     circuit_timer: f32,
+    /// Logic boards that others haven't heard about yet: those that were wired differently, and
+    /// those that only do something else now.
+    rewired: HashSet<IVec3>,
+    running: HashSet<IVec3>,
     /// How bright the sun is, from 0 to 1, and where pistons have just moved.
     sun: f32,
     clanks: Vec<Vec3>,
@@ -260,6 +272,11 @@ pub struct World {
     meshed: HashSet<IVec2>,
     generating: HashSet<IVec2>,
     meshing: HashSet<IVec2>,
+    /// How often the planet has changed its age, and what's still from before the last time: land,
+    /// and meshes. Those stay until there's something to take their place.
+    turns: u32,
+    old_land: HashSet<IVec2>,
+    old_meshes: HashSet<IVec2>,
     /// Every chunk offset within the load radius, nearest first.
     offsets: Vec<IVec2>,
     max_jobs: usize,
@@ -314,8 +331,11 @@ impl World {
             rainfall: 0.0,
             wetness: 0.0,
             steams: Vec::new(),
+            air: meters::Air::default(),
             circuits: Circuits::default(),
             circuit_timer: 0.0,
+            rewired: HashSet::new(),
+            running: HashSet::new(),
             sun: 0.0,
             clanks: Vec::new(),
             // Xorshift can't start from zero.
@@ -324,6 +344,9 @@ impl World {
             meshed: HashSet::new(),
             generating: HashSet::new(),
             meshing: HashSet::new(),
+            turns: 0,
+            old_land: HashSet::new(),
+            old_meshes: HashSet::new(),
             offsets,
             max_jobs: rayon::current_num_threads() * 2,
             tidied_from: None,
@@ -403,6 +426,9 @@ impl World {
         if !(0..HEIGHT).contains(&pos.y) {
             return;
         }
+        if !matches!(block, Block::Part(Part::LogicBoard, _)) {
+            self.circuits.boards.remove(&pos);
+        }
         let (chunk_pos, local) = split(pos);
         self.edits.entry(chunk_pos).or_default().insert(local, block);
         let carvings = self.carvings.entry(chunk_pos).or_default();
@@ -461,7 +487,98 @@ impl World {
             terrain: Terrain::new(seed, edition),
             edits: changes.edits,
             carvings: changes.carvings,
+            circuits: Circuits::with_boards(changes.boards),
             ..Self::new(seed)
+        }
+    }
+
+    /// The same world on a planet that's this many million years older.
+    pub fn aged(mut self, age: f64) -> Self {
+        self.terrain = self.terrain.aged(age);
+        self
+    }
+
+    pub fn planet(&self) -> Planet {
+        self.terrain.planet()
+    }
+
+    /// Changes the age of the planet, along with everything that anyone did to the land. What's
+    /// loaded gets replaced bit by bit, starting with what's closest.
+    pub fn turn_age(&mut self, age: f64, changes: Changes) {
+        self.terrain = self.terrain.aged(age);
+        self.turns += 1;
+        self.old_land = self.chunks.keys().copied().collect();
+        self.old_meshes = self.meshed.union(&self.meshing).copied().collect();
+        (self.edits, self.carvings) = (changes.edits, changes.carvings);
+        self.circuits = Circuits::with_boards(changes.boards);
+        for spots in [&mut self.unsettled, &mut self.flowing, &mut self.restless, &mut self.chilling, &mut self.running] {
+            spots.clear();
+        }
+        self.held.clear();
+        self.currents.clear();
+        self.drawn_water.clear();
+        self.rippling.clear();
+        self.fuses.clear();
+        self.fires.clear();
+        self.dirty.clear();
+        self.heat.retain(|_| false);
+        self.changed.clear();
+        self.rewired.clear();
+        if self.role == Role::Host {
+            // Others only know the bare land of that time.
+            let spots = |(chunk, edits): (&IVec2, &HashMap<IVec3, Block>)| {
+                let origin = IVec3::new(chunk.x, 0, chunk.y) * SIZE;
+                edits.keys().map(|&local| origin + local).collect::<Vec<_>>()
+            };
+            self.changed.extend(self.edits.iter().flat_map(spots));
+            let carved = |(chunk, carvings): (&IVec2, &HashMap<IVec3, Remains>)| {
+                let origin = IVec3::new(chunk.x, 0, chunk.y) * SIZE;
+                carvings.keys().map(|&local| origin + local).collect::<Vec<_>>()
+            };
+            self.changed.extend(self.carvings.iter().flat_map(carved));
+            self.rewired.extend(self.circuits.boards.keys());
+        }
+    }
+
+    /// Whether some of the land is still from before the planet last changed its age.
+    pub fn is_settling(&self) -> bool {
+        !self.old_land.is_empty() || !self.old_meshes.is_empty()
+    }
+
+    pub fn is_old_land(&self, pos: IVec3) -> bool {
+        self.old_land.contains(&split(pos).0)
+    }
+
+    /// Height of the lowest place where someone can stand or float in the open, or nothing if
+    /// it isn't loaded.
+    pub fn landing(&self, spot: IVec3) -> Option<f32> {
+        self.block(spot.with_y(0))?;
+        let ground = self.surface(spot.x, spot.z).max(self.planet().sea().1) + 1;
+        let is_free = |y: i32| self.space(spot.with_y(y)).is_some_and(|(_, cells)| cells == 0);
+        (ground..HEIGHT + 1).find(|&y| is_free(y) && is_free(y + 1)).map(|y| y as f32 + 0.05)
+    }
+
+    /// Lets go of old land and meshes that are too far away to be replaced.
+    fn drop_old_land(&mut self, center: IVec2, updates: &mut Vec<MeshUpdate>) {
+        if !self.is_settling() {
+            return;
+        }
+        let guests = self.near(center).guests;
+        let stays = |pos: &IVec2| {
+            within(*pos - center, LOAD_RADIUS) || guests.iter().any(|guest| within(*pos - guest, GUEST_RADIUS))
+        };
+        let lost: Vec<IVec2> = self.old_land.iter().filter(|pos| !stays(pos)).copied().collect();
+        for pos in lost {
+            self.old_land.remove(&pos);
+            self.chunks.remove(&pos);
+        }
+        let is_lost = |pos: &&IVec2| !within(**pos - center, VIEW_RADIUS) && !self.meshing.contains(*pos);
+        let lost: Vec<IVec2> = self.old_meshes.iter().filter(is_lost).copied().collect();
+        for pos in lost {
+            self.old_meshes.remove(&pos);
+            if self.meshed.remove(&pos) {
+                updates.push(MeshUpdate::Remove(pos));
+            }
         }
     }
 
@@ -480,6 +597,7 @@ impl World {
         Changes {
             edits,
             carvings: self.carvings.clone(),
+            boards: self.circuits.boards.clone(),
         }
     }
 
@@ -871,6 +989,11 @@ impl World {
         (self.wind, self.rainfall, self.wetness) = (wind, rainfall, wetness);
     }
 
+    /// Tells what there is to measure in the air.
+    pub fn set_air(&mut self, air: meters::Air) {
+        self.air = air;
+    }
+
     /// Burning blocks within some distance of a point.
     pub fn fires_near(&self, point: Vec3, reach: f32) -> Vec<(IVec3, Block)> {
         self.fires
@@ -1137,7 +1260,7 @@ impl World {
     /// standing, which only water can share. Tells whether it worked.
     pub fn place_at(&mut self, pos: IVec3, block: Block, is_taken: impl Fn(IVec3) -> bool) -> bool {
         let is_free = self.block(pos).is_some_and(Block::is_see_through);
-        if !is_free || !(block.is_water() || !is_taken(pos)) {
+        if !is_free || block.is_kit() || !(block.is_water() || !is_taken(pos)) {
             return false;
         }
         self.set_block(pos, block);
@@ -1780,6 +1903,7 @@ impl World {
             self.update_fuses(dt);
             self.update_fires(dt);
         }
+        self.drop_old_land(center, &mut updates);
         self.start_jobs(center);
         updates
     }
@@ -1811,6 +1935,8 @@ impl World {
         self.flowing.retain(|&pos| near.contains(split(pos).0));
         self.drawn_water.retain(|&pos, _| near.contains(split(pos).0));
         self.climates.retain(|&pos, _| near.contains(pos));
+        self.old_land.retain(|&pos| near.contains(pos));
+        self.old_meshes.retain(|&pos| within(pos - center, KEEP_RADIUS));
         self.circuits.retain(|pos| near.contains(split(pos).0));
         // The host only tells guests about these once.
         if self.role != Role::Guest {
@@ -1832,9 +1958,11 @@ impl World {
         for result in self.receiver.try_iter().take(MAX_RESULTS_PER_FRAME) {
             // The viewer may have moved away while a job was running.
             match result {
-                JobResult::Generated(pos, mut chunk) => {
+                JobResult::Generated(pos, mut chunk, turns) => {
                     self.generating.remove(&pos);
-                    if near.contains(pos) {
+                    // Land from another time is of no use any more.
+                    if near.contains(pos) && turns == self.turns {
+                        self.old_land.remove(&pos);
                         for (&local, &block) in self.edits.get(&pos).into_iter().flatten() {
                             chunk.set(local, block);
                         }
@@ -1876,13 +2004,18 @@ impl World {
             }
             let pos = center + offset;
 
-            if !self.chunks.contains_key(&pos) {
+            if !self.chunks.contains_key(&pos) || self.old_land.contains(&pos) {
                 self.start_generating(pos);
             } else if within(offset, VIEW_RADIUS)
-                && !self.meshed.contains(&pos)
+                && (!self.meshed.contains(&pos) || self.old_meshes.contains(&pos))
                 && !self.meshing.contains(&pos)
+                // Next to old land there would be a gap.
+                && !self.is_next_to_old_land(pos)
             {
                 self.start_mesh(pos);
+                if self.meshing.contains(&pos) {
+                    self.old_meshes.remove(&pos);
+                }
             }
         }
 
@@ -1894,21 +2027,26 @@ impl World {
                 if is_busy || !within(offset, GUEST_RADIUS) {
                     break;
                 }
-                if !self.chunks.contains_key(&(guest + offset)) {
+                if !self.chunks.contains_key(&(guest + offset)) || self.old_land.contains(&(guest + offset)) {
                     self.start_generating(guest + offset);
                 }
             }
         }
     }
 
+    fn is_next_to_old_land(&self, pos: IVec2) -> bool {
+        !self.old_land.is_empty()
+            && (-1..=1).any(|x| (-1..=1).any(|z| self.old_land.contains(&(pos + IVec2::new(x, z)))))
+    }
+
     /// Makes a chunk's land in the background, unless that's already happening.
     fn start_generating(&mut self, pos: IVec2) {
         if self.generating.insert(pos) {
-            let terrain = self.terrain;
+            let (terrain, turns) = (self.terrain, self.turns);
             let sender = self.sender.clone();
             // Sending only fails when the world is gone, and then nobody needs the result.
             rayon::spawn(move || {
-                let _ = sender.send(JobResult::Generated(pos, terrain.generate(pos)));
+                let _ = sender.send(JobResult::Generated(pos, terrain.generate(pos), turns));
             });
         }
     }
@@ -1969,6 +2107,67 @@ impl World {
         true
     }
 
+    /// Turns a sensor to its next setting or the one before, and tells whether there is one.
+    pub fn tune_at(&mut self, pos: IVec3, is_back: bool) -> bool {
+        match self.block(pos) {
+            Some(Block::Part(part, state)) if part.is_meter() => {
+                if self.role != Role::Guest {
+                    self.set_part(pos, part, meters::turned(state, is_back));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The usual temperature at a block.
+    fn usual_at(&self, pos: IVec3) -> f32 {
+        self.climate(pos.as_vec3() + 0.5).0
+    }
+
+    /// What a sensor measures.
+    fn measure(&self, pos: IVec3, part: Part) -> meters::Reading {
+        let reading = self.air.reading(part, self.usual_at(pos));
+        // Wind doesn't get below a roof.
+        let is_sheltered = part == Part::WindSensor && !self.is_under_sky(pos);
+        meters::Reading { value: if is_sheltered { 0.0 } else { reading.value }, ..reading }
+    }
+
+    /// What's on a logic board, if there is one.
+    pub fn board_at(&self, pos: IVec3) -> Option<Board> {
+        let is_there = matches!(self.block(pos), Some(Block::Part(Part::LogicBoard, _)));
+        is_there.then(|| self.circuits.boards.get(&pos).cloned().unwrap_or_default())
+    }
+
+    /// Wires up a logic board, and tells whether there is one.
+    pub fn rewire(&mut self, pos: IVec3, mut board: Board) -> bool {
+        let Some(old) = self.board_at(pos) else {
+            return false;
+        };
+        board.adopt(&old);
+        self.circuits.boards.insert(pos, board);
+        if self.role == Role::Host {
+            self.rewired.insert(pos);
+        }
+        true
+    }
+
+    /// Takes over what the host says is on a logic board.
+    pub fn follow_board(&mut self, pos: IVec3, board: Board) {
+        self.circuits.boards.insert(pos, board);
+    }
+
+    /// Logic boards that were wired differently since the last time this was asked, and with
+    /// `with_running` also those that only do something else now.
+    pub fn take_boards(&mut self, with_running: bool) -> [Vec<(IVec3, Board)>; 2] {
+        let rewired = std::mem::take(&mut self.rewired);
+        let running = if with_running { std::mem::take(&mut self.running) } else { HashSet::new() };
+        let look_up = |spots: HashSet<IVec3>| {
+            spots.into_iter().filter_map(|pos| Some((pos, self.board_at(pos)?))).collect()
+        };
+        [rewired, running].map(look_up)
+    }
+
     /// Where pistons moved since the last time this was asked.
     pub fn take_clanks(&mut self) -> Vec<Vec3> {
         std::mem::take(&mut self.clanks)
@@ -1976,7 +2175,16 @@ impl World {
 
     /// What a meter says about the part that someone looks at, if it's one.
     pub fn reading(&self, eye: Vec3, direction: Vec3) -> Option<String> {
-        self.circuits.describe(self.raycast(eye, direction)?.pos())
+        let pos = self.raycast(eye, direction)?.pos();
+        match self.block(pos) {
+            Some(Block::Part(Part::WindSensor, _)) if !self.is_under_sky(pos) => {
+                Some("OFF - NO WIND GETS TO IT".to_string())
+            }
+            Some(Block::Part(part, state)) if part.is_meter() => {
+                self.air.describe(part, state, self.usual_at(pos))
+            }
+            _ => self.circuits.describe(pos),
+        }
     }
 
     /// The top of the closest lightning rod that protects a spot.
@@ -1996,7 +2204,7 @@ impl World {
 
     /// Lets electricity do its work. `is_taken` tells where someone is standing.
     pub fn power(&mut self, dt: f32, is_taken: impl Fn(IVec3) -> bool) {
-        if self.role == Role::Guest || self.circuits.is_empty() {
+        if self.circuits.is_empty() {
             return;
         }
         self.circuit_timer += dt;
@@ -2005,13 +2213,22 @@ impl World {
         }
         self.circuit_timer = (self.circuit_timer - circuits::TICK).min(circuits::TICK);
         let mut circuits = std::mem::take(&mut self.circuits);
+        if self.role == Role::Guest {
+            // The host does the work, but this is what the wires and boards say.
+            circuits.trace(|pos, part| self.measure(pos, part));
+            self.circuits = circuits;
+            return;
+        }
         let outcome = circuits.step(
             |pos, part| self.watts(pos, part),
-            |pos, part| match part {
+            |pos, part, state| match part {
+                Part::WindSensor if !self.is_under_sky(pos) => false,
+                _ if part.is_meter() => self.air.notices(part, state, self.usual_at(pos)),
                 Part::PressurePlate => is_taken(pos + IVec3::Y),
                 Part::LightSensor => self.sun > 0.2 && self.is_under_sky(pos),
                 _ => self.rainfall > 0.1 && self.is_under_sky(pos),
             },
+            |pos, part| self.measure(pos, part),
             circuits::TICK,
         );
         let arms: Vec<(IVec3, u8)> = circuits.all(Part::PistonArm).collect();
@@ -2020,6 +2237,9 @@ impl World {
             if let Some(Block::Part(part, _)) = self.block(pos) {
                 self.set_part(pos, part, state);
             }
+        }
+        if self.role == Role::Host {
+            self.running.extend(outcome.boards);
         }
         for pos in outcome.live {
             for next in circuits::DIRECTIONS.map(|step| pos + step) {
@@ -2100,6 +2320,16 @@ impl World {
         !is_stuck && (1..HEIGHT - 1).contains(&pos.y) && !self.fuses.contains_key(&pos)
     }
 
+    /// Keeps the wiring of a logic board that a piston has moved.
+    fn put_board(&mut self, pos: IVec3, board: Option<Board>) {
+        if let Some(board) = board {
+            self.circuits.boards.insert(pos, board);
+            if self.role == Role::Host {
+                self.rewired.insert(pos);
+            }
+        }
+    }
+
     fn drive_piston(&mut self, pos: IVec3, has_power: bool, is_taken: &impl Fn(IVec3) -> bool) {
         let Some(Block::Part(Part::Piston, state)) = self.block(pos) else {
             return;
@@ -2132,7 +2362,9 @@ impl World {
             }
             for from in pushed.into_iter().rev() {
                 if let Some(block) = self.block(from) {
+                    let board = self.board_at(from);
                     self.set_block(from + front, block);
+                    self.put_board(from + front, board);
                 }
             }
             self.set_block(head, Block::Part(Part::PistonArm, state & !circuits::ON));
@@ -2144,8 +2376,10 @@ impl World {
             if self.is_movable(head + front)
                 && let Some(block) = self.block(head + front)
             {
+                let board = self.board_at(head + front);
                 self.set_block(head + front, Block::Air);
                 self.set_block(head, block);
+                self.put_board(head, board);
             }
         }
         self.clanks.push(pos.as_vec3() + 0.5);
@@ -2431,6 +2665,52 @@ mod tests {
         assert!((world.watts(turbine, Part::WindTurbine) - 24.0).abs() < 0.1);
         put(&mut world, 4, 2, Block::Stone);
         assert_eq!(world.watts(panel, Part::SolarPanel), 0.0);
+
+        // Falling pressure lights a lamp, until the sensor is set to rising pressure.
+        let sensor = base + IVec3::X * 9;
+        for (x, kind) in [(8, Part::Battery), (9, Part::PressureSensor), (10, Part::ElectricLamp)] {
+            put(&mut world, x, 0, part(kind));
+        }
+        put(&mut world, 9, 3, part(Part::WindSensor));
+        let falling = meters::Air { tendency: -6.0, wind: 17.0, ..Default::default() };
+        let is_lit = |world: &World| at(world, 10, 0).shine().is_some();
+        run(&mut world, 0.5, &nobody);
+        assert!(!is_lit(&world));
+        world.set_air(falling);
+        run(&mut world, 0.5, &nobody);
+        assert!(is_lit(&world));
+        assert_eq!(at(&world, 9, 3), Block::Part(Part::WindSensor, circuits::ON));
+        assert!(world.tune_at(sensor, false) && world.tune_at(sensor, false));
+        run(&mut world, 0.5, &nobody);
+        assert!(!is_lit(&world));
+        assert_eq!(at(&world, 9, 0), Block::Part(Part::PressureSensor, 2 << 4));
+        assert!(world.tune_at(sensor, true) && world.tune_at(sensor, true));
+        run(&mut world, 0.5, &nobody);
+        assert!(is_lit(&world) && !world.tune_at(base, true));
+        // Its reading goes through a wire to a board, which decides by itself.
+        put(&mut world, 9, -1, part(Part::SignalWire));
+        put(&mut world, 9, -2, part(Part::LogicBoard));
+        put(&mut world, 9, -3, part(Part::SignalWire));
+        put(&mut world, 9, -4, part(Part::ElectricLamp));
+        let spot = base + IVec3::new(9, -2, 0);
+        let mut board = Board::default();
+        use crate::board::{Gate, Source, Target};
+        let i = board.add(Gate::Falling, [0, 0]).unwrap();
+        board.wire(Source::Side(2), Target::Chip(i, 0)).unwrap();
+        board.wire(Source::Chip(i), Target::Side(3)).unwrap();
+        assert!(world.rewire(spot, board));
+        run(&mut world, 1.0, &nobody);
+        assert!(at(&world, 9, -4).shine().is_some());
+        let heard = world.board_at(spot).unwrap().reading(2).unwrap();
+        assert_eq!((heard.part, heard.change), (Part::PressureSensor, Some(-6.0)));
+        world.set_air(meters::Air { tendency: 1.0, ..falling });
+        run(&mut world, 1.0, &nobody);
+        assert!(at(&world, 9, -4).shine().is_none());
+        world.set_air(falling);
+        // No wind gets below a roof.
+        put(&mut world, 9, 5, Block::Stone);
+        run(&mut world, 0.5, &nobody);
+        assert_eq!(at(&world, 9, 3), Block::Part(Part::WindSensor, 0));
     }
 
     #[test]

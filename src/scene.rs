@@ -125,7 +125,8 @@ struct FrameUniform {
     storm_hand: f32,
     storm_turn: f32,
     menace: f32,
-    padding: [f32; 2],
+    day_blur: f32,
+    star: f32,
     tornado: Vec4,
     tornado_look: Vec4,
     surge: Vec4,
@@ -514,7 +515,7 @@ impl Scene {
         let viewport = self.size.as_vec2();
         let aspect = viewport.x / viewport.y;
         let weather = moment.weather;
-        let sky = Sky::at(moment.time_of_day).under(&weather);
+        let sky = Sky::at(moment.time_of_day).smeared(weather.day_blur).under(&weather);
         // Shadows further away change too little to redraw them for every frame.
         let is_due = [true, self.frames % 2 == 0, self.frames % 4 == 1];
         self.frames = self.frames.wrapping_add(1);
@@ -563,7 +564,8 @@ impl Scene {
             storm_hand: weather.storm_hand,
             storm_turn: weather.storm_turn,
             menace: weather.menace,
-            padding: [0.0; 2],
+            day_blur: weather.day_blur,
+            star: weather.star,
             tornado: weather.tornado,
             tornado_look: weather.tornado_look,
             surge: weather.surge,
@@ -1942,6 +1944,9 @@ mod tests {
         for (i, part) in Part::ALL.into_iter().take(21).enumerate() {
             put(i as i32 % 11, i as i32 / 11 * 2, 5, part, Vec3::X);
         }
+        for (i, part) in Part::ALL.into_iter().filter(|part| part.is_meter()).enumerate() {
+            put(i as i32 * 2 + 1, 0, 3, part, Vec3::X);
+        }
         put(0, 0, 1, Part::Battery, Vec3::X);
         for x in 1..8 {
             put(x, 0, 1, if x == 3 { Part::Switch } else { Part::Cable }, Vec3::X);
@@ -1949,9 +1954,35 @@ mod tests {
         put(5, 0, 2, Part::ElectricLamp, Vec3::X);
         put(8, 0, 1, Part::Piston, Vec3::Y);
         put(7, 0, 0, Part::ElectricLamp, Vec3::X);
-        world.place_at(base + IVec3::new(8, 1, 1), Block::Planks, |_| false);
+        // A sensor that tells a board what it reads.
+        for (x, part) in [
+            (1, Part::PressureSensor),
+            (2, Part::SignalWire),
+            (3, Part::SignalWire),
+            (4, Part::LogicBoard),
+            (5, Part::SignalWire),
+            (6, Part::SignalWire),
+            (7, Part::ElectricLamp),
+        ] {
+            put(x, 0, -1, part, Vec3::X);
+        }
+        let spot = base + IVec3::new(4, 0, -1);
+        {
+            use crate::board::{Board, Gate, Source, Target};
+            let mut board = Board::default();
+            let falling = board.add(Gate::Falling, [60, 16]).unwrap();
+            let below = board.add(Gate::Below, [60, 56]).unwrap();
+            let or = board.add(Gate::Or, [132, 36]).unwrap();
+            for (i, chip) in [falling, below].into_iter().enumerate() {
+                board.wire(Source::Side(1), Target::Chip(chip, 0)).unwrap();
+                board.wire(Source::Chip(chip), Target::Chip(or, i as u8)).unwrap();
+            }
+            board.wire(Source::Chip(or), Target::Side(0)).unwrap();
+            assert!(world.rewire(spot, board));
+        }        world.place_at(base + IVec3::new(8, 1, 1), Block::Planks, |_| false);
         world.press_at(base + IVec3::new(3, 0, 1));
         world.set_sun(1.0);
+        world.set_air(crate::meters::Air { tendency: -5.0, wind: 14.0, ..Default::default() });
         for _ in 0..400 {
             for update in world.update(start, 0.02) {
                 if let MeshUpdate::Upload(pos, mesh) = update {
@@ -1978,6 +2009,237 @@ mod tests {
             };
             take_picture(&device, &queue, &mut scene, &moment, &folder.join(name).with_extension("bmp"));
         }
+        let mut hud = crate::hud::Hud::new(SIZE);
+        crate::workshop::Workshop::open(spot).draw(&world.board_at(spot).unwrap(), &mut hud, Vec2::ZERO);
+        scene.set_hud(&device, &hud.vertices);
+        let moment = Moment {
+            camera: &camera,
+            time: 20.0,
+            time_of_day: 0.42,
+            underwater: false,
+            weather: Conditions::default(),
+        };
+        take_picture(&device, &queue, &mut scene, &moment, &folder.join("signal board.bmp"));
+    }
+
+    /// Takes pictures of the spirit from the mod that comes with the game.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_spirit_pictures() {
+        use crate::{mesh::MeshData, mods, spirits::Spirit};
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let place = folder.join("mods").join("Eventide");
+        std::fs::create_dir_all(&place).unwrap();
+        std::fs::write(place.join("mod.txt"), include_str!("../mods/Eventide/mod.txt")).unwrap();
+        mods::load_from(&folder.join("mods"));
+        let design = mods::spirits().first().expect("run this test by itself").clone();
+        let (device, queue, mut scene, world) = load_world(SIZE);
+        let spot = world.start() + Vec3::Y * 6.0;
+        let mut spirit = Spirit::new(design, spot);
+        for (seconds, away, time_of_day, name) in [
+            (4.0, Vec3::new(-0.4, 0.2, 2.6), 0.42, "spirit new"),
+            (26.0, Vec3::new(1.6, 0.5, 2.2), 0.42, "spirit half"),
+            (29.0, Vec3::new(-0.8, 0.1, 2.6), 0.95, "spirit night"),
+        ] {
+            for _ in 0..(seconds * 60.0) as u32 {
+                spirit.update(spot, 1.0 / 60.0);
+            }
+            let mut mesh = MeshData::default();
+            spirit.add_to(&mut mesh, 0.0, 1.0);
+            scene.set_animals(&device, &mesh);
+            let camera = Camera::looking_at(spot + away, spot);
+            let weather = Conditions::default();
+            let moment = Moment { camera: &camera, time: 20.0, time_of_day, underwater: false, weather };
+            take_picture(&device, &queue, &mut scene, &moment, &folder.join(name).with_extension("bmp"));
+        }
+        // Days that go by faster and faster, until the sun is a band across the sky.
+        for (day_blur, time_of_day, name) in [(0.5, 0.42, "blur half"), (1.0, 0.42, "blur day"), (1.0, 0.95, "blur night")] {
+            let eye = spot + Vec3::Y * 4.0;
+            let camera = Camera::looking_at(eye, eye + Vec3::new(1.0, 0.3, 0.6));
+            let weather = Conditions { day_blur, ..Conditions::default() };
+            let moment = Moment { camera: &camera, time: 20.0, time_of_day, underwater: false, weather };
+            take_picture(&device, &queue, &mut scene, &moment, &folder.join(name).with_extension("bmp"));
+        }
+    }
+
+    /// Takes pictures of the same place while the planet gets older.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_planet_pictures() {
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        const AGES: [f64; 16] = [0.0, 0.05, 35.0, 60.0, 85.0, 110.0, 250.0, 700.0, 1150.0, 2000.0, 4700.0, 5200.0, 5550.0, 5750.0, 7000.0, 9900.0];
+        let lands = AGES.map(|age| crate::terrain::Terrain::new(crate::SEED, crate::terrain::EDITION).aged(age));
+        let center = world.start();
+        let start = (0..41 * 41)
+            .map(|i| center + Vec3::new((i % 41 - 20) as f32, 0.0, (i / 41 - 20) as f32) * 120.0)
+            .max_by_key(|spot| {
+                // Land below, and some of it ahead.
+                let ahead = [0.0, 60.0, 130.0, 200.0].map(|far| *spot + Vec3::new(0.85, 0.0, 0.53) * far);
+                lands.iter().map(|land| {
+                    ahead.iter().filter(|p| (66..125).contains(&land.surface(p.x as i32, p.z as i32))).count()
+                }).sum::<usize>()
+            })
+            .unwrap();
+        println!("the pictures are from {start}");
+        for age in AGES {
+            let clock = Instant::now();
+            world.turn_age(age, Default::default());
+            let mut done = None;
+            while done.is_none_or(|done: Instant| done.elapsed() < Duration::from_millis(700)) {
+                for update in world.update(start, 1.0 / 60.0) {
+                    match update {
+                        MeshUpdate::Upload(pos, mesh) => scene.upload_chunk(&device, pos, &mesh),
+                        MeshUpdate::Remove(pos) => scene.remove_chunk(pos),
+                    }
+                }
+                if done.is_none() && !world.is_settling() {
+                    println!("{age}: {} - took {:?}", world.planet().describe(), clock.elapsed());
+                    done = Some(Instant::now());
+                }
+                assert!(clock.elapsed() < Duration::from_secs(90), "the land never settled");
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            let eye = start.with_y(150.0);
+            let camera = Camera::looking_at(eye, eye + Vec3::new(1.0, -0.38, 0.62));
+            let weather = Conditions { star: world.planet().star(), ..Conditions::default() };
+            let moment = Moment { camera: &camera, time: 20.0, time_of_day: 0.36, underwater: false, weather };
+            // Distant shadows only get redrawn every few frames.
+            for _ in 0..5 {
+                take_picture(&device, &queue, &mut scene, &moment, &folder.join(format!("planet {age}.bmp")));
+            }
+        }
+        // The swollen sun, from the ground.
+        let eye = start.with_y(130.0);
+        let camera = Camera::looking_at(eye, eye + Vec3::new(1.0, 0.35, 0.2));
+        for (star, day_blur, name) in [(1.0, 0.0, "star"), (1.0, 1.0, "star blur"), (0.4, 0.0, "star young")] {
+            let weather = Conditions { star, day_blur, ..Conditions::default() };
+            let moment = Moment { camera: &camera, time: 20.0, time_of_day: 0.32, underwater: false, weather };
+            take_picture(&device, &queue, &mut scene, &moment, &folder.join(format!("planet {name}.bmp")));
+        }
+    }
+
+    /// Takes pictures of vehicles with people in them, and of logic boards.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_vehicle_pictures() {
+        use crate::{
+            board::{Board, Gate, Source, Target},
+            chunk::Block,
+            circuits::Part,
+            geology::SEA_LEVEL,
+            hud::Hud,
+            mesh::MeshData,
+            player::Player,
+            vehicles::{Drive, Kind, Vehicles},
+            workshop::Workshop,
+        };
+        use glam::IVec3;
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        let start = world.start();
+        let shoot = |scene: &mut Scene, camera: &Camera, name: &str, time_of_day: f32| {
+            let moment = Moment {
+                camera,
+                time: 20.0,
+                time_of_day,
+                underwater: false,
+                weather: Conditions::default(),
+            };
+            take_picture(&device, &queue, scene, &moment, &folder.join(name).with_extension("bmp"));
+        };
+        let base = start.floor().as_ivec3() + IVec3::Y * 25;
+        for i in 0..11 * 11 {
+            world.place_at(base + IVec3::new(i % 11 - 5, -1, i / 11 - 5), Block::Slate, |_| false);
+        }
+        // Two boards, one of which adds up what the switches say.
+        let mut board = Board::default();
+        let xor = board.add(Gate::Xor, [72, 16]).unwrap();
+        let and = board.add(Gate::And, [72, 72]).unwrap();
+        let not = board.add(Gate::Not, [132, 72]).unwrap();
+        for (from, to) in [
+            (Source::Side(5), Target::Chip(xor, 0)),
+            (Source::Side(4), Target::Chip(xor, 1)),
+            (Source::Side(5), Target::Chip(and, 0)),
+            (Source::Side(4), Target::Chip(and, 1)),
+            (Source::Chip(and), Target::Chip(not, 0)),
+            (Source::Chip(xor), Target::Side(0)),
+            (Source::Chip(not), Target::Side(2)),
+        ] {
+            board.wire(from, to).unwrap();
+        }
+        let spot = base + IVec3::new(0, 0, 4);
+        let part = |part: Part| Block::Part(part, part.fresh());
+        for (x, y, z, block) in [
+            (0, 0, 0, part(Part::LogicBoard)),
+            (0, 0, -1, part(Part::Switch)),
+            (1, 0, -1, part(Part::Battery)),
+            (1, 0, 0, part(Part::ElectricLamp)),
+            (0, 1, 0, part(Part::ElectricLamp)),
+            (-2, 0, 0, part(Part::LogicBoard)),
+        ] {
+            world.place_at(spot + IVec3::new(x, y, z), block, |_| false);
+        }
+        world.rewire(spot, board);
+        world.press_at(spot - IVec3::Z);
+        for _ in 0..200 {
+            for update in world.update(start, 0.02) {
+                if let MeshUpdate::Upload(pos, mesh) = update {
+                    scene.upload_chunk(&device, pos, &mesh);
+                }
+            }
+            world.power(0.02, |_| false);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+
+        // Out at sea, on the side where the water is deep enough.
+        let sea = (0..4000)
+            .map(|i| start + { let away = Vec2::from_angle(i as f32 * 2.4) * (20.0 + i as f32 * 0.03); Vec3::new(away.x, 0.0, away.y) })
+            .map(|p| IVec3::new(p.x as i32, SEA_LEVEL, p.z as i32))
+            .find(|p| world.surface(p.x, p.z) < SEA_LEVEL - 4 && world.block(p.with_y(SEA_LEVEL)) == Some(Block::Water))
+            .expect("there's no sea");
+        for (kind, pos, away, name) in [
+            (Kind::Buggy, base, Vec3::new(-3.0, 1.7, -3.6), "buggy"),
+            (Kind::Plane, base, Vec3::new(-4.6, 2.4, -5.0), "plane"),
+            (Kind::Boat, sea, Vec3::new(-3.4, 2.2, -4.2), "boat"),
+        ] {
+            let mut vehicles = Vehicles::new(Vec::new());
+            let id = vehicles.park(&|pos| world.space(pos), kind, pos, 0.4).unwrap();
+            for _ in 0..120 {
+                vehicles.update(&|pos| world.space(pos), &|_| 1.0, Drive::default(), Vec2::ZERO, |_| Vec3::ZERO, 0.02);
+            }
+            assert!(vehicles.enter_myself(id));
+            let vehicle = vehicles.get(id).unwrap();
+            let mut mesh = MeshData::default();
+            vehicles.add_to(&mut mesh, vehicle.position());
+            for seat in 0..2 {
+                let mut rider = Player::new(start);
+                rider.sit(vehicle.seat(seat), vehicle.yaw, 0.0);
+                rider.add_to(&mut mesh, &Camera::facing(Vec3::ZERO, 0.4 - 0.5 * seat as f32, 0.0), 1.0);
+            }
+            scene.set_animals(&device, &mesh);
+            let middle = vehicle.position() + Vec3::Y * 0.8;
+            shoot(&mut scene, &Camera::looking_at(middle + away, middle), name, 0.42);
+            let behind = middle + Vec3::new(-2.6, 3.0, 7.0);
+            shoot(&mut scene, &Camera::looking_at(behind, middle), &format!("{name} behind"), 0.42);
+        }
+
+        scene.set_animals(&device, &MeshData::default());
+        let middle = spot.as_vec3() + Vec3::new(0.2, 0.8, 0.0);
+        let camera = Camera::looking_at(middle + Vec3::new(-2.2, 1.9, -3.6), middle);
+        shoot(&mut scene, &camera, "board", 0.42);
+        let mut hud = Hud::new(SIZE);
+        let shop = Workshop::open(spot);
+        shop.draw(&world.board_at(spot).unwrap(), &mut hud, Vec2::new(560.0, 215.0));
+        scene.set_hud(&device, &hud.vertices);
+        shoot(&mut scene, &camera, "workshop", 0.42);
+        let mut hud = Hud::new(SIZE);
+        crate::inventory::draw(&mut hud, Vec2::ZERO, 0);
+        scene.set_hud(&device, &hud.vertices);
+        shoot(&mut scene, &camera, "inventory kits", 0.42);
     }
 
     /// Takes pictures of a tree that lava has set on fire.
@@ -2076,6 +2338,40 @@ mod tests {
                 weather: Conditions::default(),
             };
             take_picture(&device, &queue, &mut scene, &moment, &folder.join(name));
+        }
+    }
+
+    /// Takes pictures of the chat, while someone types and afterwards.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_chat_pictures() {
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, world) = load_world(SIZE);
+        let eye = world.start() + Vec3::new(0.5, 6.0, 0.5);
+        let moment = Moment {
+            camera: &Camera::looking_at(eye, eye + Vec3::new(1.0, -0.2, 0.6)),
+            time: 20.0,
+            time_of_day: 0.42,
+            underwater: false,
+            weather: Conditions::default(),
+        };
+        let mut chat = crate::chat::Chat::default();
+        chat.hear("Micah", "Hello! Can you see this (yes, you)?");
+        chat.hear("Sam", "Loud & clear, it's 100% working; let's meet @ the start...");
+        chat.reply("/help /where /tp /time /weather /disaster /give /spawn /heal /mode /players /seed /clear");
+        chat.complain("THERE'S NO \"BANANA\"");
+        let names = ["Sam".to_string()];
+        for (name, text) in [("chat", None), ("chat typing", Some("/give iron ")), ("chat start", Some("/"))] {
+            if let Some(text) = text {
+                chat.open(text);
+            }
+            let mut hud = crate::hud::Hud::new(SIZE);
+            let survivor = crate::life::Survivor { is_on: true, ..Default::default() };
+            crate::hotbar::Hotbar::new().draw_with(&mut hud, None, Some(&survivor));
+            chat.draw(&mut hud, &names);
+            scene.set_hud(&device, &hud.vertices);
+            take_picture(&device, &queue, &mut scene, &moment, &folder.join(name).with_extension("bmp"));
         }
     }
 

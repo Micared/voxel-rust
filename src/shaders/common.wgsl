@@ -43,6 +43,10 @@ struct Frame {
     storm_turn: f32,
     // How dark and wild it makes everything around the camera.
     menace: f32,
+    // How much days that race by blur into one another, from 0 to 1.
+    day_blur: f32,
+    // How far the sun has swollen into a red giant, from 0 to 1.
+    star: f32,
     // Where a tornado touches the ground, and how strong it is from 0 to 1.
     tornado: vec4<f32>,
     // Its age in seconds, something random, how thin and loose it has got, and 1 at sea.

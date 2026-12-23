@@ -65,6 +65,8 @@ pub struct Body {
     pub lag: f32,
     pub half_width: f32,
     pub height: f32,
+    /// How high a ledge can be to get up without jumping, in cells.
+    pub ledge: i32,
 }
 
 impl Body {
@@ -76,6 +78,7 @@ impl Body {
             lag: 0.0,
             half_width,
             height,
+            ledge: LEDGE_CELLS,
         }
     }
 
@@ -142,7 +145,7 @@ impl Body {
     /// Steps up onto something low that's in the way, if there's room.
     fn climb_ledge(&mut self, space: &impl Fn(IVec3) -> Option<(Block, u64)>) -> bool {
         let start = self.position.y;
-        for height in 1..=LEDGE_CELLS {
+        for height in 1..=self.ledge {
             let rise = height as f32 / CELLS as f32;
             self.position.y = start + rise;
             if !self.is_blocked(space) {

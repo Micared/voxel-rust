@@ -1,0 +1,10 @@
+# Eventide, the lantern moth. Press J to call it, and J again to send it away.
+# Time runs faster and faster while it's there, and it burns out in a sunrise.
+
+[spirit Eventide]
+body = #2c4a78
+trim = #c9973f
+glow = #ffd98a
+days = 300
+haste = 2.5
+lasts = 60

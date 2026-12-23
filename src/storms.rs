@@ -23,6 +23,7 @@ use crate::{
     climate::{signed_latitude, usual_at},
     cyclones::{self, Cyclone, EYE_WALL, HURRICANE, TURNING},
     geology::{SEA_LEVEL, smoothstep},
+    meters,
     moisture::{self, dew_point, saturation},
     noise::Noise,
     world::World,
@@ -112,6 +113,8 @@ const SNOW_SPEED: f64 = 2.4;
 const CARRIED: f64 = 0.75;
 /// Difference in pressure between an average place and the middle of a strong front.
 const FRONT_DEPTH: f32 = 38.0;
+/// Seconds between looks at how the pressure has changed.
+const TENDENCY_INTERVAL: f32 = 1.0;
 /// Distance to either side at which pressures are compared, in blocks.
 const SLOPE_SPAN: f32 = 150.0;
 /// How fast clouds move across their pattern for each block of wind. Matches the scale in
@@ -184,9 +187,17 @@ impl Forecast {
         }
     }
 }
+
+/// A time of day when it's neither warmer nor colder than on average.
+const AVERAGE_TIME: f32 = 0.4;
+
 /// The weather right now. Everything is from 0 to 1 unless it says otherwise.
 #[derive(Clone, Copy, Default)]
 pub struct Conditions {
+    /// How much days that race by blur into one another.
+    pub day_blur: f32,
+    /// How far the sun has swollen into a red giant.
+    pub star: f32,
     pub cloudiness: f32,
     pub precipitation: f32,
     /// How much of what falls is snow.
@@ -219,6 +230,8 @@ pub struct Conditions {
     pub cause: &'static str,
     /// Pressure at sea level, in hectopascals.
     pub pressure: f32,
+    /// How much that changes per minute, for someone who stays in one place.
+    pub tendency: f32,
     /// Towards positive X and Z, in blocks per second.
     pub wind: Vec2,
     /// How far the wind has carried the clouds, in units of their pattern.
@@ -330,6 +343,11 @@ pub struct Storms {
     forecast: Forecast,
     conditions: Conditions,
     clock: f64,
+    /// How many times faster than usual the days go by.
+    day_speed: f32,
+    /// Where the viewer was a moment ago with the pressure there, and the seconds since then.
+    felt: Option<(Vec3, f32)>,
+    felt_timer: f32,
     /// The wind without gusts, and how far it has carried whatever is falling.
     steady_wind: Vec2,
     drift: DVec2,
@@ -371,6 +389,9 @@ impl Storms {
                 ..Default::default()
             },
             clock: 0.0,
+            day_speed: 1.0,
+            felt: None,
+            felt_timer: 0.0,
             steady_wind: Vec2::ZERO,
             drift: DVec2::ZERO,
             bolt: None,
@@ -434,7 +455,24 @@ impl Storms {
         self.strike.take()
     }
 
+    pub fn day_speed(&self) -> f32 {
+        self.day_speed
+    }
+
+    pub fn set_day_speed(&mut self, speed: f32) {
+        self.day_speed = speed;
+    }
+
+    /// How much days that race by blur into one another, from 0 to 1.
+    pub fn day_blur(&self) -> f32 {
+        crate::spirits::blur(self.day_speed)
+    }
+
     pub fn update(&mut self, world: &World, viewer: Vec3, time_of_day: f32, dt: f32) {
+        self.conditions.day_blur = self.day_blur();
+        self.conditions.star = world.planet().star();
+        // The air can't follow days this short, and stays as warm as it is on average.
+        let time_of_day = if self.day_blur() > 0.5 { AVERAGE_TIME } else { time_of_day };
         self.clock += dt as f64;
         self.roof_timer += dt;
         if self.roof_timer > ROOF_INTERVAL {
@@ -461,6 +499,7 @@ impl Storms {
         };
         let temperature = usual + outlook.warmth + outlook.swing;
         self.update_wind(viewer, &outlook, dt);
+        self.update_tendency(viewer, time_of_day, dt);
         self.update_storm_view(viewer, dt);
         self.scan(world, viewer, time_of_day);
 
@@ -468,12 +507,14 @@ impl Storms {
         let approach = |value: &mut f32, target: f32, rate: f32| {
             *value += (target - *value).clamp(-rate * dt, rate * dt);
         };
-        approach(&mut now.cloudiness, outlook.clouds, 0.12);
+        // Without seas there's nothing for clouds to be made of.
+        let wet = if is_natural { world.planet().wetness() } else { 1.0 };
+        approach(&mut now.cloudiness, outlook.clouds * wet, 0.12);
         // Rain waits for the clouds to gather.
         let ready = smoothstep(0.35, 0.8, now.cloudiness);
-        approach(&mut now.precipitation, outlook.falling * ready, 0.1);
+        approach(&mut now.precipitation, outlook.falling * ready * wet, 0.1);
         approach(&mut now.snow_share, 1.0 - smoothstep(-0.5, 2.5, temperature), 0.15);
-        approach(&mut now.thunder, outlook.thunder, 0.1);
+        approach(&mut now.thunder, outlook.thunder * wet, 0.1);
         approach(&mut now.spin, outlook.spin, 0.05);
 
         let snowfall = now.precipitation * now.snow_share;
@@ -841,6 +882,37 @@ impl Storms {
         };
         let slope = Vec2::new(rise(Vec3::X * SLOPE_SPAN), rise(Vec3::Z * SLOPE_SPAN));
         air::wind(slope, signed_latitude(spot.z))
+    }
+
+    /// Speed of the wind without its gusts.
+    pub fn steady_speed(&self) -> f32 {
+        self.steady_wind.length()
+    }
+
+    /// Where the pressure at sea level is heading, with tropical storms.
+    fn pressure_at(&self, spot: Vec3, time_of_day: f32) -> f32 {
+        if self.forecast != Forecast::Natural {
+            return self.ordered(self.forecast, spot, self.place.usual, time_of_day).pressure;
+        }
+        let flat = Vec2::new(spot.x, spot.z);
+        let drops = self.cyclones.iter().map(|storm| storm.felt(flat, self.clock).pressure_drop);
+        self.natural_pressure(spot) - drops.sum::<f32>()
+    }
+
+    /// Keeps track of how fast the pressure changes. Walking somewhere else doesn't count.
+    fn update_tendency(&mut self, viewer: Vec3, time_of_day: f32, dt: f32) {
+        self.felt_timer += dt;
+        if self.felt_timer < TENDENCY_INTERVAL {
+            return;
+        }
+        let seconds = std::mem::take(&mut self.felt_timer);
+        if let Some((spot, before)) = self.felt {
+            // Weather that was picked comes all at once, but the air takes a while to follow.
+            let change = (self.pressure_at(spot, time_of_day) - before).clamp(-5.0 * seconds, 5.0 * seconds);
+            let now = &mut self.conditions;
+            now.tendency = meters::follow_tendency(now.tendency, change / seconds * 60.0, seconds);
+        }
+        self.felt = Some((viewer, self.pressure_at(viewer, time_of_day)));
     }
 
     fn update_wind(&mut self, viewer: Vec3, outlook: &Outlook, dt: f32) {
@@ -1460,6 +1532,65 @@ mod tests {
         assert!(days.iter().all(|day| (950.0..1070.0).contains(&day.pressure)));
         assert!(average(&wet) < average(&dry) - 8.0);
         assert!((2.0..9.0).contains(&speed));
+    }
+
+    /// How well different sensors see rain coming.
+    #[test]
+    fn machines_can_predict_rain() {
+        const STEP: f32 = 5.0;
+        for (name, place) in [("grassland", GRASSLAND), ("rainforest", RAINFOREST)] {
+            let mut storms = Storms::new(crate::SEED);
+            let (mut tendency, mut before) = (0.0, None);
+            let days: Vec<(f32, f32, f32, f32)> = (0..40_000)
+                .map(|i| {
+                    storms.clock = (i as f32 * STEP) as f64;
+                    let time_of_day = (i as f32 * STEP / 1200.0).fract();
+                    let place = Place { usual: place.0, damp: place.1, upwind: place.1, ..Default::default() };
+                    let day = storms.outlook(Vec3::ZERO, &place, time_of_day);
+                    let change = (day.pressure - before.unwrap_or(day.pressure)) / STEP * 60.0;
+                    before = Some(day.pressure);
+                    tendency = meters::follow_tendency(tendency, change, STEP);
+                    let temperature = place.usual + day.warmth + day.swing;
+                    let humidity = (day.vapour / saturation(temperature)).min(1.0) * 100.0;
+                    (day.falling, day.pressure, tendency, humidity)
+                })
+                .collect();
+            let mut speeds: Vec<f32> = days.iter().map(|day| day.2.abs()).collect();
+            speeds.sort_by(f32::total_cmp);
+            println!("{name}: changes {:.1} usually, {:.1} at times", speeds[speeds.len() / 2], speeds[speeds.len() * 9 / 10]);
+            let rules: [(&str, fn(&(f32, f32, f32, f32)) -> bool); 6] = [
+                ("falling 3", |day| day.2 < -3.0),
+                ("falling 8", |day| day.2 < -8.0),
+                ("falling 3 and below 1015", |day| day.2 < -3.0 && day.1 < 1015.0),
+                ("falling 3 and below 1010", |day| day.2 < -3.0 && day.1 < 1010.0),
+                ("falling 3 and above 80%", |day| day.2 < -3.0 && day.3 > 80.0),
+                ("falling 3 and above 60%", |day| day.2 < -3.0 && day.3 > 60.0),
+            ];
+            let starts: Vec<usize> = (24..days.len())
+                .filter(|&i| days[i].0 > 0.1 && days[i - 12..i].iter().all(|day| day.0 <= 0.1))
+                .collect();
+            for (rule, is_on) in rules {
+                // On 20 seconds ahead of the first drops, and right about rain within 3 minutes.
+                let seen = starts.iter().filter(|&&i| is_on(&days[i - 4])).count();
+                let calls: Vec<usize> = (0..days.len() - 36).filter(|&i| days[i].0 <= 0.1 && is_on(&days[i])).collect();
+                let right = calls.iter().filter(|&&i| days[i..i + 36].iter().any(|day| day.0 > 0.1)).count();
+                let any = (0..days.len() - 36).filter(|&i| days[i].0 <= 0.1);
+                let (mut dry, mut lucky) = (0, 0);
+                for i in any {
+                    dry += 1;
+                    lucky += days[i..i + 36].iter().any(|day| day.0 > 0.1) as usize;
+                }
+                println!(
+                    "{name}, {rule}: sees {seen} of {} coming, right {:.0}% of the time, against {:.0}% by chance",
+                    starts.len(),
+                    100.0 * right as f32 / calls.len().max(1) as f32,
+                    100.0 * lucky as f32 / dry as f32,
+                );
+                let share = right as f32 / calls.len().max(1) as f32;
+                assert!(share > lucky as f32 / dry as f32 + 0.08, "{rule} is no better than guessing");
+                assert!(rule != "falling 3" || seen * 10 > starts.len() * 8);
+            }
+        }
     }
 
     #[test]

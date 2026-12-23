@@ -51,8 +51,9 @@ pub struct Caves {
 }
 
 impl Caves {
-    pub fn new(seed: u32) -> Self {
-        let noise = |n| Noise::new(seed.wrapping_add(n));
+    /// `age` is in millions of years. Ravines and entrances move along with it.
+    pub fn new(seed: u32, age: f64) -> Self {
+        let noise = |n| Noise::new(seed.wrapping_add(n)).turned(age / 250.0);
         Self {
             tunnels: [noise(40), noise(41)],
             caverns: noise(42),

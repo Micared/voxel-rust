@@ -7,6 +7,7 @@ use crate::{
     chunk::{Block, HEIGHT},
     climate::latitude,
     noise::Noise,
+    planet::Planet,
 };
 
 /// Height of the topmost water block in rivers, lakes and seas.
@@ -17,6 +18,11 @@ const SEA: f32 = SEA_LEVEL as f32;
 const PLATE_SIZE: f32 = 1300.0;
 /// How abruptly one plate gives way to the next.
 const PLATE_SHARPNESS: f32 = 12.0;
+/// Plates go round in wide circles, this big compared to `PLATE_SIZE`, and the fastest ones get
+/// this far in a million years. A block across stands for a few kilometres, so that's a few
+/// centimetres a year, just like the real ones.
+const PLATE_ORBIT: f64 = 0.25;
+const PLATE_SPEED: f64 = 0.004;
 /// Continental crust is thick and light, so it floats higher than oceanic crust.
 const CONTINENT_LEVEL: f32 = 11.0;
 const OCEAN_LEVEL: f32 = -27.0;
@@ -197,29 +203,38 @@ pub struct Geology {
     basins: Noise,
     vents: Noise,
     sinks: Noise,
+    /// Millions of years since the plates were where they are now, and how far the land has come
+    /// up out of the sea since then.
+    age: f64,
+    rise: f32,
 }
 
 impl Geology {
-    pub fn new(seed: u32, edition: u32) -> Self {
+    pub fn new(seed: u32, edition: u32, planet: Planet) -> Self {
+        let age = planet.since();
         let noise = |n| Noise::new(seed.wrapping_add(n));
+        // Ranges wear down as others rise. The second number is how long that takes.
+        let slow = |n, time: f64| noise(n).turned(age / time);
         Self {
             edition,
             plates: noise(0),
             motion: noise(1),
-            warp: noise(2),
-            regions: noise(3),
-            hills: noise(4),
-            ridges: noise(5),
-            rivers: noise(6),
-            folds: noise(7),
+            warp: slow(2, 1500.0),
+            regions: slow(3, 900.0),
+            hills: slow(4, 300.0),
+            ridges: slow(5, 500.0),
+            rivers: slow(6, 500.0),
+            folds: slow(7, 600.0),
             layers: noise(8),
             swamps: noise(50),
             pipes: noise(51),
             lumps: noise(52),
             geodes: noise(53),
-            basins: noise(54),
+            basins: slow(54, 800.0),
             vents: noise(55),
             sinks: noise(56),
+            age,
+            rise: planet.rise(),
         }
     }
 
@@ -411,7 +426,7 @@ impl Geology {
 
     fn lowland(&self, p: Vec2, oceanic: f32) -> f32 {
         let crust = CONTINENT_LEVEL + (OCEAN_LEVEL - CONTINENT_LEVEL) * oceanic;
-        SEA + crust + self.regions.fractal(p / 520.0, 4) * 34.0
+        SEA + crust + self.regions.fractal(p / 520.0, 4) * 34.0 + self.rise
     }
 
     /// How oceanic the crust is here, and what colliding plates do to it.
@@ -495,12 +510,24 @@ impl Geology {
 
     fn plate(&self, cell: IVec2) -> Plate {
         let [x, y, crust, _] = self.plates.hash(cell).to_le_bytes().map(|b| b as f32 / 255.0);
-        let [heading, speed, ..] = self.motion.hash(cell).to_le_bytes().map(|b| b as f32 / 255.0);
-        Plate {
+        let [heading, speed, side, _] = self.motion.hash(cell).to_le_bytes().map(|b| b as f32 / 255.0);
+        let mut plate = Plate {
             center: cell.as_vec2() + 0.15 + 0.7 * Vec2::new(x, y),
             velocity: Vec2::from_angle(heading * std::f32::consts::TAU) * (0.3 + 0.7 * speed),
             is_oceanic: crust < 0.42,
+        };
+        if self.age != 0.0 {
+            // It turns as it goes, so what collides now tears apart later on.
+            let speed = plate.velocity.length();
+            let way = plate.velocity / speed;
+            let turned = self.age * speed as f64 * PLATE_SPEED / PLATE_ORBIT;
+            let turned = (turned % std::f64::consts::TAU) as f32;
+            let hand = if side < 0.5 { -1.0 } else { 1.0 };
+            let gone = way * turned.sin() + way.perp() * hand * (1.0 - turned.cos());
+            plate.center += gone * PLATE_ORBIT as f32;
+            plate.velocity = Vec2::from_angle(turned * hand).rotate(plate.velocity);
         }
+        plate
     }
 
     /// Cuts winding valleys down to the sea, except through high ground. Where there have

@@ -115,7 +115,8 @@ fn storm_bank(direction: vec3<f32>) -> f32 {
 // Colour of clear sky, without the sun itself.
 fn clear_sky(direction: vec3<f32>) -> vec3<f32> {
     let sun_height = frame.sun_direction.y;
-    let day = smoothstep(-0.18, 0.2, sun_height);
+    // Blurred days have their nights mixed in.
+    let day = smoothstep(-0.18, 0.2, sun_height) * (1.0 - 0.4 * frame.day_blur);
     let up = max(direction.y, 0.0);
     let toward_sun = max(dot(direction, frame.sun_direction), 0.0);
 
@@ -128,10 +129,13 @@ fn clear_sky(direction: vec3<f32>) -> vec3<f32> {
     let glow = dusk * pow(1.0 - up, 2.5) * (0.3 + 0.7 * pow(toward_sun, 2.0));
     color = mix(color, vec3<f32>(1.7, 0.5, 0.12), glow * 0.92);
     // Haze lit up around the sun.
-    let haze = smoothstep(-0.12, 0.1, sun_height) * pow(toward_sun, 14.0);
+    let haze = smoothstep(-0.12, 0.1, sun_height) * pow(toward_sun, 14.0)
+        * (1.0 - frame.day_blur);
     let haze_color = mix(vec3<f32>(1.0, 0.45, 0.14), vec3<f32>(1.0, 0.86, 0.66),
         smoothstep(0.05, 0.45, sun_height));
     color += haze_color * haze * 0.6;
+    // A red giant hardly has any blue light for the air to scatter.
+    color *= mix(vec3<f32>(1.0), vec3<f32>(1.35, 0.4, 0.16), frame.star);
     // A closed layer of cloud hides all of that, and is brightest overhead.
     let overcast = frame.ambient * (0.95 + 0.25 * up);
     color = mix(color, overcast, frame.cloudiness * 0.95);

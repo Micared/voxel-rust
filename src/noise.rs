@@ -4,11 +4,19 @@ use glam::{IVec2, IVec3, Vec2, Vec2Swizzles, Vec3};
 #[derive(Clone, Copy)]
 pub struct Noise {
     seed: u32,
+    /// How many times its slopes have turned round, which slowly changes its shape.
+    turn: f64,
 }
 
 impl Noise {
     pub fn new(seed: u32) -> Self {
-        Self { seed }
+        Self { seed, turn: 0.0 }
+    }
+
+    /// The same noise after it has changed for a while. Every slope turns at its own pace, so
+    /// it never repeats, and a small turn makes a small difference.
+    pub fn turned(self, turn: f64) -> Self {
+        Self { turn, ..self }
     }
 
     /// Gradient noise, roughly between -0.7 and 0.7, with features about one unit across.
@@ -100,7 +108,13 @@ impl Noise {
     }
 
     fn gradient(&self, cell: IVec2) -> Vec2 {
-        let turn = self.hash(cell) as f32 / u32::MAX as f32;
+        let hash = self.hash(cell);
+        let mut turn = hash as f32 / u32::MAX as f32;
+        if self.turn != 0.0 {
+            let pace = 0.5 + (hash >> 9 & 0xFF) as f64 / 255.0;
+            let pace = if hash >> 17 & 1 == 0 { pace } else { -pace };
+            turn += (self.turn * pace).rem_euclid(1.0) as f32;
+        }
         Vec2::from_angle(turn * std::f32::consts::TAU)
     }
 

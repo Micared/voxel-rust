@@ -10,7 +10,7 @@ use crate::{
     mods,
 };
 
-const BLOCKS: [Block; 63] = [
+const BLOCKS: [Block; 66] = [
     Block::Grass,
     Block::ForestGrass,
     Block::DryGrass,
@@ -54,6 +54,7 @@ const BLOCKS: [Block; 63] = [
     Block::PineLeaves,
     Block::Tnt,
     Block::Part(Part::Cable, 0),
+    Block::Part(Part::SignalWire, 0),
     Block::Part(Part::Switch, 0),
     Block::Part(Part::Button, 0),
     Block::Part(Part::PressurePlate, 0),
@@ -64,28 +65,30 @@ const BLOCKS: [Block; 63] = [
     Block::Part(Part::SteamEngine, 0),
     Block::Part(Part::LightningRod, 0),
     Block::Part(Part::ElectricLamp, 0),
-    Block::Part(Part::NotGate, 0),
-    Block::Part(Part::AndGate, 0),
-    Block::Part(Part::OrGate, 0),
-    Block::Part(Part::XorGate, 0),
-    Block::Part(Part::DelayGate, 0),
-    Block::Part(Part::MemoryCell, 0),
+    Block::Part(Part::LogicBoard, 0),
     Block::Part(Part::Relay, 0),
     Block::Part(Part::LightSensor, 0),
     Block::Part(Part::RainSensor, 0),
+    Block::Part(Part::PressureSensor, 0),
+    Block::Part(Part::HumiditySensor, 0),
+    Block::Part(Part::TemperatureSensor, 0),
+    Block::Part(Part::WindSensor, 0),
     Block::Part(Part::Piston, 0),
+    Block::BuggyKit,
+    Block::BoatKit,
+    Block::PlaneKit,
 ];
 
 /// Sizes in units of a letter's pixels.
 const COLUMNS: usize = 9;
 /// Rows on the screen at once. The rest can be scrolled to.
-const ROWS: usize = 7;
+const ROWS: usize = 8;
 const MARGIN: f32 = 6.0;
 /// Room for the line above the blocks and the one below them.
 const LINE: f32 = LETTER_HEIGHT as f32 + 6.0;
 
 /// Every block there is, with those from mods at the end.
-fn blocks() -> Vec<Block> {
+pub fn blocks() -> Vec<Block> {
     BLOCKS.into_iter().chain(mods::blocks()).collect()
 }
 
