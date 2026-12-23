@@ -18,6 +18,8 @@ pub const MIP_LEVELS: u32 = 5;
 pub const SWAYS: u16 = 256;
 /// Set on the number of anything that glints. Matches blocks.wgsl.
 pub const GLINTS: u16 = 512;
+/// Set on the number of gray pictures that get a colour of their own. Matches blocks.wgsl.
+pub const TINTED: u16 = 1024;
 
 /// A picture on the graphics card, whether it was painted here or came from a mod. Holds its
 /// number, along with `SWAYS` and `GLINTS`.
@@ -43,6 +45,7 @@ impl Layer {
         let electric = Texture::CableOff as u16..=Texture::PlaneKit as u16;
         let meters = Texture::PressureSensor as u16..=Texture::WindSensorOn as u16;
         self.is(Texture::TntSide)
+            || self.is(Texture::RocketKit)
             || electric.contains(&self.number())
             || meters.contains(&self.number())
     }
@@ -231,11 +234,22 @@ pub enum Texture {
     WindSensorOn,
     SignalOff,
     SignalOn,
+    /// Gray, for evolved creatures, whose genes decide the colour.
+    Fur,
+    Scales,
+    Feathers,
+    Shell,
+    BareSkin,
+    Spots,
+    Stripes,
+    CreatureEye,
+    Hull,
+    RocketKit,
 }
 
 impl Texture {
     /// Every texture, in the same order as the layers on the graphics card.
-    pub const ALL: [Texture; 158] = [
+    pub const ALL: [Texture; 168] = [
         Texture::GrassTop,
         Texture::GrassSide,
         Texture::ForestTop,
@@ -394,6 +408,16 @@ impl Texture {
         Texture::WindSensorOn,
         Texture::SignalOff,
         Texture::SignalOn,
+        Texture::Fur,
+        Texture::Scales,
+        Texture::Feathers,
+        Texture::Shell,
+        Texture::BareSkin,
+        Texture::Spots,
+        Texture::Stripes,
+        Texture::CreatureEye,
+        Texture::Hull,
+        Texture::RocketKit,
     ];
 }
 

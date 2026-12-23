@@ -8,10 +8,13 @@ use glam::{IVec2, IVec3, Mat4, Vec2, Vec3};
 use crate::{
     body::{Body, Glide},
     chunk::{Block, SIZE},
+    creatures::{self, Form, Pose},
+    evolution::{Gene, Genes, Life, Zone},
     geology::SEA_LEVEL,
     items::{self, Item},
     mesh::MeshData,
     noise::Noise,
+    planet::Planet,
     shots,
     textures::Texture,
     world::{World, next_random},
@@ -21,6 +24,8 @@ use crate::{
 const SETTLE_RADIUS: i32 = 5;
 /// Animals further away than this stand still and aren't drawn, in blocks.
 const AWAKE_WITHIN: f32 = 120.0;
+/// How quickly lifted creatures drift up, in blocks per second.
+const DRIFT: f32 = 2.2;
 /// How far they stray from where they belong.
 const ROAM: f32 = 14.0;
 const GRAVITY: f32 = 28.0;
@@ -30,6 +35,14 @@ const JUMP_SPEED: f32 = 8.6;
 const FRIGHT: f32 = 4.0;
 /// Seconds between fresh looks at how much daylight reaches an animal.
 const LIGHT_INTERVAL: f32 = 0.7;
+
+/// Seconds between births near the players, how big the young are compared to grown ones, and
+/// how long it takes them to grow up.
+const BIRTH_INTERVAL: f32 = 75.0;
+const NEWBORN: f32 = 0.4;
+const GROWS_UP: f32 = 240.0;
+/// Most of one kind around a place. With more than that, the one that suits it least dies first.
+const MOST_IN_HERD: usize = 7;
 
 /// Most monsters around one player, and how far away they appear, in blocks.
 const MOST_MONSTERS: usize = 4;
@@ -65,11 +78,21 @@ pub enum Kind {
     Slinger,
     /// Lives in caves, under a thick shell.
     Crawler,
+    /// The rest have evolved. What they look like depends on their genes.
+    Beast,
+    Critter,
+    Swimmer,
+    Flier,
+    Stalker,
+    /// Throws stones as well.
+    Spitter,
+    /// The one that lives in caves.
+    Lurker,
 }
 
 impl Kind {
     /// In the order of their numbers in saved worlds, so new ones go at the end.
-    pub const ALL: [Kind; 8] = [
+    pub const ALL: [Kind; 15] = [
         Kind::Cow,
         Kind::Sheep,
         Kind::Hen,
@@ -78,12 +101,57 @@ impl Kind {
         Kind::Gloam,
         Kind::Slinger,
         Kind::Crawler,
+        Kind::Beast,
+        Kind::Critter,
+        Kind::Swimmer,
+        Kind::Flier,
+        Kind::Stalker,
+        Kind::Spitter,
+        Kind::Lurker,
     ];
     #[cfg(test)]
     pub const ANIMALS: [Kind; 5] = [Kind::Cow, Kind::Sheep, Kind::Hen, Kind::Fish, Kind::Bee];
 
     pub fn is_monster(self) -> bool {
-        matches!(self, Kind::Gloam | Kind::Slinger | Kind::Crawler)
+        matches!(self, Kind::Gloam | Kind::Slinger | Kind::Crawler | Kind::Stalker | Kind::Spitter | Kind::Lurker)
+    }
+
+    pub fn has_evolved(self) -> bool {
+        self as usize >= Kind::Beast as usize
+    }
+
+    pub fn swims(self) -> bool {
+        matches!(self, Kind::Fish | Kind::Swimmer)
+    }
+
+    fn flies(self) -> bool {
+        matches!(self, Kind::Bee | Kind::Flier)
+    }
+
+    fn throws(self) -> bool {
+        matches!(self, Kind::Slinger | Kind::Spitter)
+    }
+
+    /// How it makes a living.
+    pub fn role(self) -> &'static str {
+        match self {
+            Kind::Beast => "GRAZER",
+            Kind::Critter => "CRITTER",
+            Kind::Swimmer | Kind::Fish => "SWIMMER",
+            Kind::Flier | Kind::Bee => "FLIER",
+            Kind::Stalker | Kind::Gloam => "HUNTER",
+            Kind::Spitter | Kind::Slinger => "STONE THROWER",
+            Kind::Lurker | Kind::Crawler => "CAVE DWELLER",
+            _ => "ANIMAL",
+        }
+    }
+
+    fn form(self, genes: Genes) -> Form {
+        if self.has_evolved() {
+            return creatures::form(self, genes);
+        }
+        let (half_width, height) = self.size();
+        Form { half_width, height, speed: self.speed(), health: self.health(), strength: self.strength() }
     }
 
     fn health(self) -> f32 {
@@ -96,6 +164,7 @@ impl Kind {
             Kind::Gloam => 50.0,
             Kind::Slinger => 36.0,
             Kind::Crawler => 64.0,
+            _ => 20.0,
         }
     }
 
@@ -120,6 +189,7 @@ impl Kind {
             Kind::Gloam => (0.28, 2.1),
             Kind::Slinger => (0.34, 1.35),
             Kind::Crawler => (0.48, 0.7),
+            _ => (0.3, 1.0),
         }
     }
 
@@ -134,6 +204,7 @@ impl Kind {
             Kind::Gloam => 3.5,
             Kind::Slinger => 2.7,
             Kind::Crawler => 2.5,
+            _ => 1.5,
         }
     }
 }
@@ -146,6 +217,9 @@ pub struct Animal {
     /// Where it belongs, together with the rest of its group.
     pub home: Vec3,
     pub yaw: f32,
+    pub genes: Genes,
+    /// Its size compared to a grown one.
+    pub grown: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -164,6 +238,9 @@ pub struct Sighting {
     pub yaw: f32,
     pub is_grazing: bool,
     pub on_ground: bool,
+    pub grown: f32,
+    /// Left out most of the time, because they never change.
+    pub genes: Option<Genes>,
 }
 
 struct Mob {
@@ -172,6 +249,11 @@ struct Mob {
     /// Where it's going on the host's computer, for guests.
     glide: Glide,
     kind: Kind,
+    genes: Genes,
+    form: Form,
+    grown: f32,
+    /// How strongly everything is pulled down here, compared to usual.
+    gravity: f32,
     body: Body,
     home: Vec3,
     /// The way it faces and the way it wants to face. Zero is towards negative Z.
@@ -203,6 +285,19 @@ struct Mob {
     grudge: f32,
     /// What it has just done to its prey.
     strike: Option<Strike>,
+    /// The height that it floats to while something holds it up.
+    lift: Option<f32>,
+}
+
+/// What a spirit does to every creature around a place.
+#[derive(Clone, Copy, Debug)]
+pub struct Spell {
+    pub middle: Vec3,
+    pub reach: f32,
+    /// How far above the middle they float, if they do.
+    pub lift: Option<f32>,
+    /// How fast they live, compared to usual.
+    pub pace: f32,
 }
 
 enum Strike {
@@ -213,14 +308,18 @@ enum Strike {
 
 impl Mob {
     fn new(animal: Animal, random: &mut u32) -> Self {
-        let (half_width, height) = animal.kind.size();
+        let form = animal.kind.form(animal.genes);
         next_random(random);
         Self {
             // The state of a random sequence like this one never repeats.
             id: *random,
             glide: Glide::new(animal.position),
             kind: animal.kind,
-            body: Body::new(animal.position, half_width, height),
+            genes: animal.genes,
+            form,
+            grown: animal.grown,
+            gravity: 1.0,
+            body: Body::new(animal.position, form.half_width * animal.grown, form.height * animal.grown),
             home: animal.home,
             yaw: animal.yaw,
             heading: animal.yaw,
@@ -236,11 +335,12 @@ impl Mob {
             daylight: 1.0,
             light_timer: next_random(random) * LIGHT_INTERVAL,
             voice_timer: next_random(random) * 20.0,
-            health: animal.kind.health(),
+            health: form.health * animal.grown,
             prey: None,
             strike_timer: 1.0,
             grudge: 0.0,
             strike: None,
+            lift: None,
         }
     }
 
@@ -264,7 +364,7 @@ impl Mob {
         self.is_grazing = false;
         let away = self.body.position - from;
         self.face(away);
-        if self.kind == Kind::Bee {
+        if self.kind.flies() {
             self.target = self.body.position + away.with_y(0.0).normalize_or_zero() * 8.0 + Vec3::Y * 2.0;
             self.timer = 2.0;
         }
@@ -282,6 +382,7 @@ impl Mob {
         self.fear = (self.fear - dt).max(0.0);
         self.body.lag *= (-14.0 * dt).exp();
         self.update_light(world, dt);
+        self.set_grown(self.grown + (1.0 - NEWBORN) / GROWS_UP * dt);
         if self.body.is_blocked(&space) {
             // Something appeared around it, so it works its way out.
             self.body.position.y += 8.0 * dt;
@@ -290,13 +391,18 @@ impl Mob {
         }
 
         match self.kind {
-            Kind::Fish => self.swim(world, time, dt, random),
-            Kind::Bee => self.fly(world, rests, dt, random),
+            Kind::Fish | Kind::Swimmer => self.swim(world, time, dt, random),
+            Kind::Bee | Kind::Flier => self.fly(world, rests, dt, random),
             _ if self.kind.is_monster() => self.hunt(world, dt, random),
             _ => self.walk(world, dt, random),
         }
 
         self.animate(dt);
+    }
+
+    fn set_grown(&mut self, grown: f32) {
+        self.grown = grown.min(1.0);
+        (self.body.half_width, self.body.height) = (self.form.half_width * self.grown, self.form.height * self.grown);
     }
 
     fn update_light(&mut self, world: &World, dt: f32) {
@@ -325,8 +431,8 @@ impl Mob {
         let graze = if self.is_grazing { 1.0 } else { 0.0 };
         self.graze += (graze - self.graze) * (1.0 - (-4.0 * dt).exp());
         let speed = self.body.velocity.with_y(0.0).length();
-        self.stride = (self.stride + speed * dt * 5.0 / self.kind.size().1.max(0.5)) % TAU;
-        let effort = (speed / self.kind.speed()).min(1.4);
+        self.stride = (self.stride + speed * dt * 5.0 / self.body.height.max(0.5)) % TAU;
+        let effort = (speed / self.form.speed).min(1.4);
         self.effort += (effort - self.effort) * (1.0 - (-8.0 * dt).exp());
     }
 
@@ -340,7 +446,7 @@ impl Mob {
             Kind::Bee => 0.55,
             _ => 9.0 + 22.0 * next_random(random),
         };
-        self.kind != Kind::Fish
+        !self.kind.swims()
     }
 
     fn middle(&self) -> Vec3 {
@@ -377,7 +483,7 @@ impl Mob {
         if self.timer <= 0.0 {
             self.face(away);
             self.is_moving = distance > self.body.half_width + 0.7;
-            if self.kind == Kind::Slinger {
+            if self.kind.throws() {
                 self.is_moving = !(KEEPS_AWAY.0..KEEPS_AWAY.1).contains(&distance);
                 if distance < KEEPS_AWAY.0 {
                     self.face(-away);
@@ -390,7 +496,7 @@ impl Mob {
             let can_reach = |length: f32| {
                 world.clear_distance(eye, aim.normalize_or_zero(), length) >= length - 0.05
             };
-            if self.kind == Kind::Slinger {
+            if self.kind.throws() {
                 self.strike_timer = 0.5;
                 if distance < KEEPS_AWAY.1 + 3.0 && can_reach(aim.length() - 0.5) {
                     self.strike_timer = THROW_INTERVAL * (0.8 + 0.4 * next_random(random));
@@ -417,8 +523,8 @@ impl Mob {
 
         let speed = match (self.is_moving || is_swimming, self.fear > 0.0) {
             (false, _) => 0.0,
-            (true, false) => self.kind.speed(),
-            (true, true) => self.kind.speed() * 3.2,
+            (true, false) => self.form.speed,
+            (true, true) => self.form.speed * if self.kind.has_evolved() { 2.4 } else { 3.2 },
         };
         let grip = if self.body.on_ground { 10.0 } else { 3.0 };
         let change = self.ahead() * speed - self.body.velocity.with_y(0.0);
@@ -426,17 +532,22 @@ impl Mob {
         let was_on_ground = self.body.on_ground;
         if is_swimming {
             self.body.velocity.y += (2.2 - self.body.velocity.y) * (1.0 - (-5.0 * dt).exp());
+        } else if let Some(height) = self.lift {
+            let climb = (height - self.body.position.y).clamp(-1.0, 1.0) * DRIFT;
+            self.body.velocity.y += (climb - self.body.velocity.y) * (1.0 - (-2.0 * dt).exp());
         } else {
-            // Hens flutter down.
-            let fastest = if self.kind == Kind::Hen { 2.6 } else { 45.0 };
-            self.body.velocity.y = (self.body.velocity.y - GRAVITY * dt).max(-fastest);
+            // Hens flutter down, and so does anything else with feathers.
+            let flutters = self.kind == Kind::Hen || self.kind.has_evolved() && self.genes.get(Gene::Plumes) > 0.5;
+            let fastest = if flutters { 2.6 } else { 45.0 };
+            self.body.velocity.y = (self.body.velocity.y - GRAVITY * self.gravity * dt).max(-fastest);
         }
         let bumped = self.travel(world, dt);
         if bumped && (was_on_ground || is_swimming) && self.is_moving {
             let feet = self.body.position + self.ahead() * (self.body.half_width + 0.4);
             let above = (feet + Vec3::Y * 1.1).floor().as_ivec3();
             if is_swimming || matches!(world.space(above), Some((_, 0))) {
-                self.body.velocity.y = JUMP_SPEED;
+                // Strong gravity makes for strong legs.
+                self.body.velocity.y = JUMP_SPEED * self.gravity.max(1.0).sqrt();
             } else {
                 self.heading += 1.8 + next_random(random);
                 self.timer = self.timer.max(0.7);
@@ -477,7 +588,7 @@ impl Mob {
                     self.body.velocity = Vec3::new(hop.x, 4.5, hop.y);
                 }
             }
-            self.body.velocity.y -= GRAVITY * dt;
+            self.body.velocity.y -= GRAVITY * self.gravity * dt;
             self.travel(world, dt);
             return;
         }
@@ -497,7 +608,7 @@ impl Mob {
             self.heading += 6.0 * dt;
             self.yaw = self.heading;
         }
-        let speed = self.kind.speed() * if self.fear > 0.0 { 3.0 } else { 1.0 };
+        let speed = self.form.speed * if self.fear > 0.0 { 3.0 } else { 1.0 };
         let mut climb = (self.clock * 0.6).sin() * 0.35;
         if !is_deep(middle + Vec3::Y * 0.6) {
             climb = -0.5;
@@ -520,7 +631,8 @@ impl Mob {
             let x = (self.home.x + angle.x).floor() as i32;
             let z = (self.home.z + angle.y).floor() as i32;
             // Mostly low, where the flowers would be.
-            let low = self.home.y - 2.0 + 3.0 * next_random(random) * next_random(random);
+            let up = if self.kind == Kind::Flier { 9.0 * next_random(random) } else { 0.0 };
+            let low = self.home.y - 2.0 + up + 3.0 * next_random(random) * next_random(random);
             let ground = ground(world, IVec2::new(x, z)).map_or(low, |ground| {
                 low.max(ground.pos.y as f32 + 1.4)
             });
@@ -530,7 +642,7 @@ impl Mob {
         if away.with_y(0.0).length() > 0.4 {
             self.face(away);
         }
-        let speed = self.kind.speed() * if self.fear > 0.0 { 2.2 } else { 1.0 };
+        let speed = self.form.speed * if self.fear > 0.0 { 2.2 } else { 1.0 };
         let bob = Vec3::Y * (self.clock * 5.0).sin() * 0.35;
         let mut wanted = (away * 1.6).clamp_length_max(speed) + bob;
         if world.is_underwater(self.body.position - Vec3::Y * 0.3) {
@@ -548,6 +660,19 @@ impl Mob {
         self.body.travel(&|pos| world.space(pos), distance, true)
     }
 
+    /// The older animal that it sounds like.
+    fn voice(&self) -> Kind {
+        match self.kind {
+            Kind::Beast if self.genes.get(Gene::Size) > 0.5 => Kind::Cow,
+            Kind::Beast => Kind::Sheep,
+            Kind::Critter | Kind::Flier => Kind::Hen,
+            Kind::Stalker => Kind::Gloam,
+            Kind::Spitter => Kind::Slinger,
+            Kind::Lurker => Kind::Crawler,
+            kind => kind,
+        }
+    }
+
     /// Distance along a ray to where it hits, if it does.
     fn hit_by(&self, eye: Vec3, direction: Vec3) -> Option<f32> {
         let (low, high) = self.body.corners();
@@ -560,6 +685,22 @@ impl Mob {
         let position = self.body.position - Vec3::Y * self.body.lag;
         let body = Mat4::from_translation(position) * Mat4::from_rotation_y(-self.yaw);
         let light = self.daylight;
+        if self.kind.has_evolved() {
+            let reach = if self.kind.throws() { 1.0 - self.strike_timer / 0.7 } else { self.strike_timer / 0.6 };
+            let pose = Pose {
+                body,
+                grown: self.grown,
+                stride: self.stride,
+                effort: self.effort,
+                clock: self.clock,
+                graze: self.graze,
+                reach: reach.clamp(0.0, 1.0),
+                on_ground: self.body.on_ground,
+                climb: self.body.velocity.y,
+                daylight: light,
+            };
+            return creatures::add_to(mesh, self.kind, self.genes, &pose);
+        }
         let step = self.stride.sin() * self.effort * 0.55;
         // Something that hangs from a joint and swings forwards by `angle`.
         let hinged = |joint: Vec3, angle: f32| {
@@ -752,6 +893,7 @@ impl Mob {
                     add(middle, [side * 0.04, 0.06, -0.26], [side * 0.06, 0.08, -0.17], wrap(Texture::SheepSkin));
                 }
             }
+            _ => {}
         }
     }
 }
@@ -818,10 +960,20 @@ pub struct Mobs {
     /// Whether there are any monsters at all, and whether it's dark outside.
     is_dangerous: bool,
     is_night: bool,
+    spell: Option<Spell>,
     appear_timer: f32,
     /// Blows that landed, with who was hit, and stones that were thrown.
     blows: Vec<(usize, f32, Vec3)>,
     throws: Vec<(Vec3, Vec3)>,
+    /// Everything that has evolved, and the seed and the planet that it's for.
+    life: Life,
+    life_of: Option<(u32, Planet)>,
+    /// How much faster than usual generations go by, and the seconds until the next birth.
+    tempo: f32,
+    birth_timer: f32,
+    /// How many were born, and how many had to make room for them.
+    pub births: u32,
+    pub losses: u32,
 }
 
 impl Mobs {
@@ -840,9 +992,16 @@ impl Mobs {
             voices: Vec::new(),
             is_dangerous: false,
             is_night: false,
+            spell: None,
             appear_timer: 0.0,
             blows: Vec::new(),
             throws: Vec::new(),
+            life: Life::default(),
+            life_of: None,
+            tempo: 1.0,
+            birth_timer: BIRTH_INTERVAL,
+            births: 0,
+            losses: 0,
         }
     }
 
@@ -858,6 +1017,8 @@ impl Mobs {
             position: mob.body.position,
             home: mob.home,
             yaw: mob.yaw,
+            genes: mob.genes,
+            grown: mob.grown,
         });
         Herds {
             animals: animals.collect(),
@@ -865,11 +1026,99 @@ impl Mobs {
         }
     }
 
+    /// Everything that lives on this planet.
+    pub fn life(&mut self, world: &World) -> &Life {
+        let planet = (world.land_seed(), world.planet());
+        if self.life_of != Some(planet) {
+            self.life = Life::new(planet.0, planet.1);
+            self.life_of = Some(planet);
+        }
+        &self.life
+    }
+
+    /// Generations go by faster along with the days, up to a point.
+    pub fn set_tempo(&mut self, day_speed: f32) {
+        self.tempo = day_speed.clamp(1.0, 60.0);
+    }
+
+    /// The genes of someone new, who isn't quite like the rest of its species. Those that never
+    /// evolved are all the same.
+    fn genes_for(&mut self, world: &World, kind: Kind, position: Vec3) -> Option<Genes> {
+        if !kind.has_evolved() {
+            return Some(Genes::PLAIN);
+        }
+        let (temperature, humidity) = world.climate(position);
+        let genes = self.life(world).find(kind, Zone::new(temperature, humidity))?.genes;
+        Some(genes.child(genes, &mut self.random))
+    }
+
+    /// Has two of a kind raise a young one. Where it's crowded, that costs the one that suits the
+    /// place least its life, so herds slowly get better at living where they are.
+    fn breed(&mut self, world: &World, players: &[Vec3], dt: f32) {
+        self.birth_timer -= dt * self.tempo;
+        if self.birth_timer > 0.0 {
+            return;
+        }
+        self.birth_timer = BIRTH_INTERVAL;
+        self.life(world);
+        let is_near = |mob: &Mob, reach: f32| players.iter().any(|player| player.distance(mob.body.position) < reach);
+        let grown: Vec<usize> = (0..self.mobs.len())
+            .filter(|&i| {
+                let mob = &self.mobs[i];
+                mob.kind.has_evolved() && !mob.kind.is_monster() && mob.grown >= 1.0 && is_near(mob, AWAKE_WITHIN)
+            })
+            .collect();
+        if grown.is_empty() {
+            return;
+        }
+        let pick = ((next_random(&mut self.random) * grown.len() as f32) as usize).min(grown.len() - 1);
+        let (first, kind) = (grown[pick], self.mobs[grown[pick]].kind);
+        let place = self.mobs[first].body.position;
+        let herd: Vec<usize> = (0..self.mobs.len())
+            .filter(|&i| self.mobs[i].kind == kind && self.mobs[i].body.position.distance(place) < 28.0)
+            .collect();
+        let Some(&second) = herd.iter().find(|&&i| i != first && grown.contains(&i)) else {
+            return;
+        };
+        let genes = self.mobs[first].genes.child(self.mobs[second].genes, &mut self.random);
+        let (home, yaw) = (self.mobs[first].home, self.mobs[first].yaw);
+        let position = self.mobs[first].body.position + Vec3::Y * 0.02;
+        if herd.len() >= MOST_IN_HERD {
+            let (temperature, humidity) = world.climate(place);
+            let zone = Zone::new(temperature, humidity);
+            let fitness = |i: &usize| self.life.suits(kind, self.mobs[*i].genes, zone);
+            // Nobody has to watch it happen.
+            let far = herd.iter().copied().filter(|&i| !is_near(&self.mobs[i], 14.0));
+            let Some(weakest) = far.min_by(|a, b| fitness(a).total_cmp(&fitness(b))) else {
+                return;
+            };
+            self.mobs.swap_remove(weakest);
+            self.losses += 1;
+        }
+        let young = Mob::new(Animal { kind, position, home, yaw, genes, grown: NEWBORN }, &mut self.random);
+        self.mobs.push(young);
+        self.births += 1;
+    }
+
+    /// What the creature is that someone points at.
+    pub fn describe(&self, eye: Vec3, direction: Vec3, reach: f32) -> Option<String> {
+        let id = self.aimed(eye, direction, reach)?;
+        let mob = self.mobs.iter().find(|mob| mob.id == id)?;
+        let young = if mob.grown < 0.8 { "YOUNG " } else { "" };
+        let Some(species) = self.life.species_of(mob.kind, mob.genes).filter(|_| mob.kind.has_evolved()) else {
+            return Some(format!("{young}{:?}", mob.kind).to_ascii_uppercase());
+        };
+        Some(format!("{young}{} {} - {}", mob.genes.looks(mob.kind), species.name, mob.kind.role()))
+    }
+
     pub fn update(&mut self, world: &World, players: &[Vec3], rests: bool, dt: f32) {
         if dt <= 0.0 {
             return;
         }
         self.clock += dt;
+        let gravity = world.planet().nature().gravity;
+        self.breed(world, players, dt);
+
         for &player in players {
             self.settle_nearby(world, player);
         }
@@ -904,13 +1153,19 @@ impl Mobs {
                     mob.health -= SUNBURN * dt;
                 }
             }
-            mob.update(world, rests, self.clock, dt, &mut self.random);
+            let spell = self.spell.filter(|spell| spell.middle.distance(mob.body.position) < spell.reach);
+            // Each one floats at a height of its own.
+            let own = (mob.id % 5) as f32 * 0.7;
+            mob.lift = spell.and_then(|spell| Some(spell.middle.y + spell.lift? + own));
+            let pace = spell.map_or(1.0, |spell| spell.pace);
+            mob.gravity = gravity;
+            mob.update(world, rests, self.clock, dt * pace, &mut self.random);
             match mob.strike.take() {
-                Some(Strike::Blow(i)) => self.blows.push((i, mob.kind.strength(), mob.middle())),
+                Some(Strike::Blow(i)) => self.blows.push((i, mob.form.strength, mob.middle())),
                 Some(Strike::Throw(from, velocity)) => self.throws.push((from, velocity)),
                 None => {}
             }            if mob.speaks(dt, &mut self.random) && self.voices.len() < 32 {
-                self.voices.push((mob.kind, mob.middle()));
+                self.voices.push((mob.voice(), mob.middle()));
             }
         }
     }
@@ -918,6 +1173,10 @@ impl Mobs {
     /// Lets monsters come, or sends them all away.
     pub fn set_danger(&mut self, is_dangerous: bool, is_night: bool) {
         (self.is_dangerous, self.is_night) = (is_dangerous, is_night);
+    }
+
+    pub fn set_spell(&mut self, spell: Option<Spell>) {
+        self.spell = spell;
     }
 
     /// Blows that landed since the last time this was asked: who was hit, by their place in the
@@ -963,7 +1222,7 @@ impl Mobs {
             if world.daylight(pos.as_vec3() + 0.5) > 0.2 {
                 return;
             }
-            (if pick < 0.55 { Kind::Crawler } else { Kind::Gloam }, pos)
+            (if pick < 0.55 { Kind::Lurker } else { Kind::Stalker }, pos)
         } else if self.is_night {
             let Some(ground) = ground(world, spot).filter(|ground| ground.block.is_solid()) else {
                 return;
@@ -972,7 +1231,7 @@ impl Mobs {
             if !is_floor(world, pos) {
                 return;
             }
-            (if pick < 0.6 { Kind::Gloam } else { Kind::Slinger }, pos)
+            (if pick < 0.6 { Kind::Stalker } else { Kind::Spitter }, pos)
         } else {
             return;
         };
@@ -980,7 +1239,10 @@ impl Mobs {
             return;
         }
         let position = pos.as_vec3() + Vec3::new(0.5, 0.01, 0.5);
-        let animal = Animal { kind, position, home: position, yaw };
+        let Some(genes) = self.genes_for(world, kind, position) else {
+            return;
+        };
+        let animal = Animal { kind, position, home: position, yaw, genes, grown: 1.0 };
         let mob = Mob::new(animal, &mut self.random);
         if !mob.body.is_blocked(&|pos| world.space(pos)) {
             self.mobs.push(mob);
@@ -1010,8 +1272,8 @@ impl Mobs {
         if mob.health > 0.0 {
             return None;
         }
-        let kind = self.mobs.swap_remove(i).kind;
-        Some(items::loot(kind, &mut self.random))
+        let mob = self.mobs.swap_remove(i);
+        Some(items::loot(mob.kind, mob.genes, &mut self.random))
     }
 
     /// Wounds everyone near an explosion. Nothing is left of those who don't survive it.
@@ -1037,6 +1299,8 @@ impl Mobs {
                 yaw: mob.yaw,
                 is_grazing: mob.is_grazing,
                 on_ground: mob.body.on_ground,
+                grown: mob.grown,
+                genes: Some(mob.genes),
             })
             .collect()
     }
@@ -1047,12 +1311,19 @@ impl Mobs {
             .retain(|mob| sightings.iter().any(|sighting| sighting.id == mob.id));
         for sighting in sightings {
             let known = self.mobs.iter().position(|mob| mob.id == sighting.id);
+            let genes = sighting.genes.or((!sighting.kind.has_evolved()).then_some(Genes::PLAIN));
+            if known.is_none() && genes.is_none() {
+                // Nobody has told yet what it looks like, but that won't take long.
+                continue;
+            }
             let i = known.unwrap_or_else(|| {
                 let animal = Animal {
                     kind: sighting.kind,
                     position: sighting.position,
                     home: sighting.position,
                     yaw: sighting.yaw,
+                    genes: genes.unwrap_or(Genes::PLAIN),
+                    grown: sighting.grown,
                 };
                 let mut mob = Mob::new(animal, &mut self.random);
                 mob.id = sighting.id;
@@ -1064,6 +1335,7 @@ impl Mobs {
             mob.heading = sighting.yaw;
             mob.is_grazing = sighting.is_grazing;
             mob.body.on_ground = sighting.on_ground;
+            mob.set_grown(sighting.grown);
         }
     }
 
@@ -1072,10 +1344,11 @@ impl Mobs {
         if dt <= 0.0 {
             return;
         }
+        self.life(world);
         for mob in &mut self.mobs {
             mob.follow(world, dt);
             if mob.speaks(dt, &mut self.random) && self.voices.len() < 32 {
-                self.voices.push((mob.kind, mob.middle()));
+                self.voices.push((mob.voice(), mob.middle()));
             }
         }
     }
@@ -1105,31 +1378,26 @@ impl Mobs {
             Block::Grass | Block::ForestGrass | Block::DryGrass
         );
         let is_sea = ground.block == Block::Water
-            && ground.pos.y == SEA_LEVEL
+            && ground.pos.y >= SEA_LEVEL
             && world.block(ground.pos - IVec3::Y * 2) == Some(Block::Water);
+        // A few can live off what grows among stones and sand.
+        let bare = matches!(ground.block, Block::Sand | Block::Snow | Block::Gravel | Block::RedSoil);
         let (kind, count) = if is_sea && chance < 42 {
-            (Kind::Fish, 3 + size % 4)
-        } else if grass && ground.is_under_leaves && chance < 80 {
-            (Kind::Bee, 2 + size % 3)
-        } else if grass && chance < 95 {
-            let (temperature, _) = world.climate(ground.pos.as_vec3());
-            let kind = match pick {
-                // Wool is best where it's cold, and hens like cover.
-                0..120 if temperature < 6.0 => Kind::Sheep,
-                0..90 if ground.block == Block::ForestGrass => Kind::Hen,
-                0..60 => Kind::Hen,
-                60..130 if ground.block == Block::Grass => Kind::Sheep,
-                _ => Kind::Cow,
-            };
-            (kind, 2 + size % 4)
+            (Kind::Swimmer, 3 + size % 4)
+        } else if grass && (ground.is_under_leaves && chance < 60 || chance < 12) {
+            (Kind::Flier, 2 + size % 3)
+        } else if grass && chance < 95 || bare && ground.pos.y > SEA_LEVEL && chance < 26 {
+            // Small ones like cover.
+            let small = if ground.block == Block::ForestGrass { 120 } else { 80 };
+            (if pick < small { Kind::Critter } else { Kind::Beast }, 2 + size % 4)
         } else {
             return;
         };
 
         let home = ground.pos.as_vec3() + Vec3::new(0.5, 1.0, 0.5);
         let home = match kind {
-            Kind::Fish => home - Vec3::Y * 2.3,
-            Kind::Bee => home + Vec3::Y * 1.5,
+            Kind::Swimmer => home - Vec3::Y * 2.3,
+            Kind::Flier => home + Vec3::Y * 1.5,
             _ => home,
         };
         for _ in 0..count {
@@ -1137,7 +1405,7 @@ impl Mobs {
             let offset = IVec2::new(offset(), offset());
             let position = home + Vec3::new(offset.x as f32, 0.0, offset.y as f32);
             let position = match kind {
-                Kind::Fish | Kind::Bee => position,
+                Kind::Swimmer | Kind::Flier => position,
                 _ => match self::ground(world, spot + offset) {
                     Some(ground) if !ground.block.is_water() && !ground.block.is_lava() => {
                         position.with_y(ground.pos.y as f32 + 1.0)
@@ -1146,15 +1414,13 @@ impl Mobs {
                 },
             };
             let yaw = next_random(&mut self.random) * TAU;
-            let animal = Animal {
-                kind,
-                position,
-                home,
-                yaw,
+            let Some(genes) = self.genes_for(world, kind, home) else {
+                return;
             };
+            let animal = Animal { kind, position, home, yaw, genes, grown: 1.0 };
             let mob = Mob::new(animal, &mut self.random);
             let is_wet = world.block(position.floor().as_ivec3()) == Some(Block::Water);
-            if !mob.body.is_blocked(&|pos| world.space(pos)) && is_wet == (kind == Kind::Fish) {
+            if !mob.body.is_blocked(&|pos| world.space(pos)) && is_wet == kind.swims() {
                 self.mobs.push(mob);
             }
         }
@@ -1211,7 +1477,10 @@ impl Mobs {
 
     /// Puts someone new in a place, and tells whether there was room.
     pub fn spawn(&mut self, world: &World, kind: Kind, position: Vec3, yaw: f32) -> bool {
-        let animal = Animal { kind, position, home: position, yaw };
+        let Some(genes) = self.genes_for(world, kind, position) else {
+            return false;
+        };
+        let animal = Animal { kind, position, home: position, yaw, genes, grown: 1.0 };
         let mob = Mob::new(animal, &mut self.random);
         let (body, space) = (&mob.body, |pos| world.space(pos));
         if !body.is_loaded(&space) || body.is_blocked(&space) {
@@ -1233,12 +1502,12 @@ impl Mobs {
 
     #[cfg(test)]
     pub fn add(&mut self, kind: Kind, position: Vec3, yaw: f32, is_grazing: bool) {
-        let animal = Animal {
-            kind,
-            position,
-            home: position,
-            yaw,
-        };
+        self.add_with(kind, Genes::PLAIN, position, yaw, is_grazing);
+    }
+
+    #[cfg(test)]
+    pub fn add_with(&mut self, kind: Kind, genes: Genes, position: Vec3, yaw: f32, is_grazing: bool) {
+        let animal = Animal { kind, position, home: position, yaw, genes, grown: 1.0 };
         let mut mob = Mob::new(animal, &mut self.random);
         (mob.is_grazing, mob.timer) = (is_grazing, 1000.0);
         self.mobs.push(mob);
@@ -1306,19 +1575,21 @@ mod tests {
                 mobs.update(&world, &[viewer], false, 1.0 / 60.0);
             }
             println!("{settled} animals, {:?} per frame", clock.elapsed() / 2400);
-            assert_eq!(mobs.mobs.len(), settled, "they settled twice");
+            let expected = settled + mobs.births as usize - mobs.losses as usize;
+            assert_eq!(mobs.mobs.len(), expected, "they settled twice");
+            (mobs.births, mobs.losses) = (0, 0);
             for mob in mobs.mobs.iter().filter(|mob| mob.body.position.distance(viewer) < 100.0) {
                 let position = mob.body.position;
                 assert!(position.is_finite() && position.y > 2.0);
                 let away = (position - mob.home).with_y(0.0).length();
                 assert!(away < 60.0, "a {:?} strayed {away} blocks", mob.kind);
                 let is_wet = world.is_underwater(mob.middle());
-                if mob.kind == Kind::Fish {
+                if mob.kind.swims() {
                     assert!(is_wet, "a fish left the water at {position}");
                 }
             }
         }
-        for kind in Kind::ANIMALS {
+        for kind in [Kind::Beast, Kind::Critter, Kind::Swimmer, Kind::Flier] {
             let count = mobs.mobs.iter().filter(|mob| mob.kind == kind).count();
             println!("{kind:?} count: {count}");
             assert!(count > 0, "no {kind:?} anywhere");
@@ -1329,11 +1600,61 @@ mod tests {
     }
 
     #[test]
+    fn herds_raise_young_and_the_fittest_stay() {
+        let mut world = World::new(crate::SEED);
+        let place = inland(&world, 1)[0];
+        load(&mut world, place);
+        let mut mobs = Mobs::new(crate::SEED, Herds::default());
+        let start = place + Vec3::new(0.5, 1.0, 0.5);
+        let (temperature, humidity) = world.climate(start);
+        let zone = Zone::new(temperature, humidity);
+        let genes = mobs.life(&world).find(Kind::Beast, zone).unwrap().genes;
+        // Some that don't belong here at all, far enough away from the player.
+        let mut odd = genes;
+        for gene in [Gene::Fur, Gene::Ears, Gene::Size, Gene::Light] {
+            odd.0[gene as usize] = 255 - odd.0[gene as usize];
+        }
+        for i in 0..6 {
+            mobs.add_with(Kind::Beast, if i % 2 == 0 { genes } else { odd }, start + Vec3::X * i as f32 * 0.4, 0.0, true);
+        }
+        let suits = |mobs: &Mobs| {
+            let all = mobs.mobs.iter().filter(|mob| mob.kind == Kind::Beast);
+            let (sum, count) = all.fold((0.0, 0.0), |(sum, count), mob| (sum + mobs.life.suits(Kind::Beast, mob.genes, zone), count + 1.0));
+            sum / count
+        };
+        let before = suits(&mobs);
+        let player = start + Vec3::new(60.0, 0.0, 0.0);
+        for _ in 0..150 {
+            // Only the births, without anyone walking off.
+            for mob in &mut mobs.mobs {
+                mob.set_grown(1.0);
+            }
+            mobs.breed(&world, &[player], BIRTH_INTERVAL + 1.0);
+        }
+        println!("{} born, {} lost, suited {before} before and {} after", mobs.births, mobs.losses, suits(&mobs));
+        assert!(mobs.births > 100 && mobs.losses > 90 && mobs.mobs.len() <= MOST_IN_HERD);
+        assert!(suits(&mobs) > before);
+        let text = mobs.describe(start + Vec3::new(0.0, 0.5, 4.0), Vec3::NEG_Z, 6.0);
+        println!("{text:?}");
+        assert!(text.is_some_and(|text| text.contains("GRAZER")));
+    }
+
+    #[test]
     fn monsters_come_at_night_hunt_and_vanish_in_the_sun() {
         let mut world = World::new(crate::SEED);
-        let place = inland(&world, 3)[2] + Vec3::new(0.5, 1.0, 0.5);
-        load(&mut world, place);
-        let place = place.with_y(world.roof(place.x.floor() as i32, place.z.floor() as i32).unwrap() as f32);
+        // Out in the open, and not on a tree or down in a ravine.
+        let place = inland(&world, 12)
+            .into_iter()
+            .map(|place| place + Vec3::new(0.5, 1.0, 0.5))
+            .find(|place| {
+                load(&mut world, *place);
+                let (x, z) = (place.x.floor() as i32, place.z.floor() as i32);
+                (0..81).all(|i| {
+                    let (x, z) = (x + i % 9 - 4, z + i / 9 - 4);
+                    world.roof(x, z) == Some(world.surface(x, z) + 1)
+                })
+            })
+            .expect("there's open ground somewhere");
         let mut mobs = Mobs::new(crate::SEED, Herds::default());
         let count = |mobs: &Mobs| mobs.mobs.iter().filter(|mob| mob.kind.is_monster()).count();
         let run = |mobs: &mut Mobs, seconds: u32| {

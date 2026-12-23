@@ -28,6 +28,8 @@ use crate::{
     items::{Item, Plate},
     life::Survivor,
     mesh::MeshData,
+    cosmos::Address,
+    evolution::Genes,
     mobs::{Herds, Kind, Mobs, Sighting},
     mods,
     net::{Event, HOST, Link, PeerId, spaced_code},
@@ -43,7 +45,7 @@ use crate::{
 };
 
 /// Has to go up whenever the messages change, or the land that comes from a seed.
-const VERSION: u32 = 12;
+const VERSION: u32 = 14;
 /// Players in one world, including the host.
 const MOST_PLAYERS: usize = 8;
 /// Longest name of a player, in letters.
@@ -130,8 +132,9 @@ pub enum News {
     Loot(Item, u16),
     /// A stone that a monster threw, with its speed.
     Throw(Vec3, Vec3),
-    /// The planet is this many million years old now, and nothing on it is as it was.
-    Land(f64),
+    /// This is the planet that everyone is on now, this many million years from the present, and
+    /// nothing is as it was.
+    Land(Address, f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -611,8 +614,9 @@ impl HostMessage {
                         put_text(&mut bytes, text);
                         return bytes;
                     }
-                    News::Land(age) => {
+                    News::Land(address, age) => {
                         bytes.push(9);
+                        address.put(&mut bytes);
                         bytes.extend(age.to_le_bytes());
                         return bytes;
                     }
@@ -699,7 +703,7 @@ impl HostMessage {
                     News::Knock(point, *KNOCKS.get(number as usize)?, volume)
                 }
                 [4] => News::Tell(reader.text()?.to_string()),
-                [9] => News::Land(save::age_from(&mut reader)?),
+                [9] => News::Land(Address::read(&mut reader)?, save::age_from(&mut reader)?),
                 [8] => News::Say(tidy_name(reader.text()?), chat::tidy(reader.text()?)),
                 [5] => News::Hurt(reader.f32()?.clamp(0.0, 200.0), point_from(&mut reader)?),
                 [6] => News::Loot(Item::decode(&mut reader)?, u16::from_le_bytes(reader.take()?).min(99)),
@@ -754,6 +758,10 @@ impl Snapshot {
             }
             let turn = (animal.yaw / std::f32::consts::TAU).rem_euclid(1.0);
             bytes.push((turn * 256.0) as u8);
+            bytes.push((animal.grown * 127.0).round() as u8 | (animal.genes.is_some() as u8) << 7);
+            if let Some(genes) = animal.genes {
+                bytes.extend(genes.0);
+            }
         }
         put_u32(bytes, self.vehicles.len() as u32);
         for vehicle in &self.vehicles {
@@ -807,7 +815,11 @@ impl Snapshot {
             let mut part = || Some(i16::from_le_bytes(reader.take()?) as f32 / FINENESS);
             let offset = Vec3::new(part()?, part()?, part()?);
             let [turn] = reader.take()?;
+            let [grown] = reader.take()?;
+            let genes = if grown & 0x80 != 0 { Some(Genes::read(reader)?) } else { None };
             animals.push(Sighting {
+                genes,
+                grown: ((grown & 0x7F) as f32 / 127.0).max(0.1),
                 id,
                 kind: *Kind::ALL.get((kind & 0x3F) as usize)?,
                 position: near + offset,
@@ -1222,7 +1234,11 @@ impl Host {
             survivor: Survivor { is_on: self.is_survival, ..Survivor::default() },
             // They come with the first snapshot.
             vehicles: Vec::new(),
-            history: History { age: stage.world.planet().age(), eras: Vec::new() },
+            history: History {
+                address: stage.world.planet().nature().address,
+                age: stage.world.planet().age(),
+                eras: Vec::new(),
+            },
         };
         self.send(
             id,
@@ -1417,6 +1433,12 @@ impl Host {
             let near = peer.pose.position;
             let mut animals = stage.mobs.sightings(near);
             animals.truncate(MOST_ANIMALS);
+            for animal in &mut animals {
+                // Once in a while is enough for what never changes.
+                if self.snapshots.wrapping_add(animal.id) % 12 != 0 {
+                    animal.genes = None;
+                }
+            }
             let snapshot = Snapshot {
                 number: self.snapshots,
                 echo: seat.last_pose,
@@ -1617,8 +1639,8 @@ impl Guest {
             }
             HostMessage::News(heard) => {
                 // Changes that come after this one are about the new land.
-                if let News::Land(age) = heard {
-                    stage.world.turn_age(age, Default::default());
+                if let News::Land(address, age) = heard {
+                    stage.world.turn_to(address, age, Default::default());
                     *stage.eruptions = Eruptions::new(1, Chambers::new());
                     self.pending.clear();
                 }
@@ -1678,7 +1700,7 @@ mod tests {
 
     impl Side {
         fn new(save: Save, role: Role) -> Self {
-            let mut world = World::with_changes(save.seed, save.edition, save.changes).aged(save.history.age);
+            let mut world = World::with_changes(save.seed, save.edition, save.changes).on(save.history.address, save.history.age);
             world.set_role(role);
             let player = Player::new(save.position);
             Self {
@@ -2101,7 +2123,7 @@ mod tests {
             HostMessage::News(News::Hurt(14.0, Vec3::ONE)),
             HostMessage::News(News::Loot(Block::Clay.into(), 3)),
             HostMessage::News(News::Throw(Vec3::ONE, Vec3::X * 9.0)),
-            HostMessage::News(News::Land(240.1)),
+            HostMessage::News(News::Land(Address { galaxy: 4, star: 7, orbit: 2 }, 240.1)),
             HostMessage::Snapshot(Snapshot {
                 number: 5,
                 echo: 4,
@@ -2131,6 +2153,8 @@ mod tests {
                     yaw: std::f32::consts::PI,
                     is_grazing: true,
                     on_ground: false,
+                    grown: 1.0,
+                    genes: Some(Genes::PLAIN),
                 }],
                 vehicles: vehicles.sights(pos.as_vec3(), 0),
             }),

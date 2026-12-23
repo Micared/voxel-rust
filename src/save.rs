@@ -15,6 +15,8 @@ use glam::{IVec2, IVec3, Vec3};
 use crate::{
     board::Board,
     chunk::{Block, HEIGHT, SIZE},
+    cosmos::Address,
+    evolution::Genes,
     eruptions::{Chamber, Chambers},
     hotbar::SLOTS,
     life::Survivor,
@@ -31,8 +33,9 @@ const MAGIC: &[u8; 4] = b"VOXW";
 /// Goes up whenever the format changes. The first one didn't store the edition of the land,
 /// the second one had no animals, the third one had volcanoes that never ran dry, the
 /// fourth one had no blocks from mods, the fifth one had no survival, the sixth one had
-/// neither logic boards nor vehicles, and in the seventh one the planet never got any older.
-const VERSION: u32 = 8;
+/// neither logic boards nor vehicles, in the seventh one the planet never got any older, and in
+/// the eighth one there was only one planet, and animals had no genes.
+const VERSION: u32 = 9;
 const CHECKSUM_BYTES: usize = 8;
 
 /// Everything that makes up a saved game.
@@ -77,8 +80,14 @@ impl Save {
     }
 
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_as(VERSION)
+    }
+
+    /// The same in the format of an older version, back to the eighth, which leaves out what that
+    /// one didn't know about.
+    fn encode_as(&self, version: u32) -> Vec<u8> {
         let mut bytes = MAGIC.to_vec();
-        put_u32(&mut bytes, VERSION);
+        put_u32(&mut bytes, version);
         put_mod_blocks(&mut bytes, self.mod_blocks());
         put_u32(&mut bytes, self.edition);
         put_u32(&mut bytes, self.seed);
@@ -96,20 +105,7 @@ impl Save {
 
         put_land(&mut bytes, &self.changes);
 
-        put_u32(&mut bytes, self.herds.settled.len() as u32);
-        for chunk in &self.herds.settled {
-            bytes.extend(chunk.x.to_le_bytes());
-            bytes.extend(chunk.y.to_le_bytes());
-        }
-        put_u32(&mut bytes, self.herds.animals.len() as u32);
-        for animal in &self.herds.animals {
-            let kind = Kind::ALL.iter().position(|&kind| kind == animal.kind);
-            bytes.push(kind.expect("every animal has a number") as u8);
-            let places = [animal.position, animal.home].map(|place| place.to_array());
-            for number in places.into_iter().flatten().chain([animal.yaw]) {
-                bytes.extend(number.to_le_bytes());
-            }
-        }
+        put_herds(&mut bytes, &self.herds, version);
 
         put_u32(&mut bytes, self.chambers.len() as u32);
         for (middle, chamber) in &self.chambers {
@@ -123,6 +119,9 @@ impl Save {
 
         put_machines(&mut bytes, &self.changes, &self.vehicles);
 
+        if version >= 9 {
+            self.history.address.put(&mut bytes);
+        }
         bytes.extend(self.history.age.to_le_bytes());
         put_u32(&mut bytes, self.history.eras.len() as u32);
         for era in &self.history.eras {
@@ -132,6 +131,10 @@ impl Save {
             }
             put_land(&mut bytes, &era.changes);
             put_machines(&mut bytes, &era.changes, &era.vehicles);
+            if version >= 9 {
+                era.address.put(&mut bytes);
+                put_herds(&mut bytes, &era.herds, version);
+            }
         }
 
         let checksum = checksum(&bytes);
@@ -175,20 +178,7 @@ impl Save {
 
         let mut herds = Herds::default();
         if version >= 3 {
-            for _ in 0..reader.u32()? {
-                let (x, z) = (reader.take()?, reader.take()?);
-                let chunk = IVec2::new(i32::from_le_bytes(x), i32::from_le_bytes(z));
-                herds.settled.insert(chunk);
-            }
-            for _ in 0..reader.u32()? {
-                let [kind] = reader.take()?;
-                herds.animals.push(Animal {
-                    kind: *Kind::ALL.get(kind as usize)?,
-                    position: Vec3::new(reader.f32()?, reader.f32()?, reader.f32()?),
-                    home: Vec3::new(reader.f32()?, reader.f32()?, reader.f32()?),
-                    yaw: reader.f32()?,
-                });
-            }
+            herds = herds_from(&mut reader, version)?;
         }
 
         let mut chambers = Chambers::new();
@@ -211,13 +201,21 @@ impl Save {
 
         let mut history = History::default();
         if version >= 8 {
+            if version >= 9 {
+                history.address = Address::read(&mut reader)?;
+            }
             history.age = age_from(&mut reader)?;
             for _ in 0..reader.u32()? {
                 let age = age_from(&mut reader)?;
                 let position = Vec3::new(reader.f32()?, reader.f32()?, reader.f32()?);
                 let mut changes = land_from(&mut reader)?;
                 let vehicles = machines_from(&mut reader, &mut changes)?;
-                history.eras.push(Era { age, changes, position, vehicles });
+                let (mut address, mut herds) = (Address::default(), Herds::default());
+                if version >= 9 {
+                    address = Address::read(&mut reader)?;
+                    herds = herds_from(&mut reader, version)?;
+                }
+                history.eras.push(Era { address, age, herds, changes, position, vehicles });
             }
         }
 
@@ -305,6 +303,53 @@ fn land_from(reader: &mut Reader) -> Option<Changes> {
     Some(changes)
 }
 
+/// The animals of a planet, and the chunks that have had theirs.
+fn put_herds(bytes: &mut Vec<u8>, herds: &Herds, version: u32) {
+    put_u32(bytes, herds.settled.len() as u32);
+    for chunk in &herds.settled {
+        bytes.extend(chunk.x.to_le_bytes());
+        bytes.extend(chunk.y.to_le_bytes());
+    }
+    put_u32(bytes, herds.animals.len() as u32);
+    for animal in &herds.animals {
+        let kind = Kind::ALL.iter().position(|&kind| kind == animal.kind);
+        bytes.push(kind.expect("every animal has a number") as u8);
+        let places = [animal.position, animal.home].map(|place| place.to_array());
+        for number in places.into_iter().flatten().chain([animal.yaw]) {
+            bytes.extend(number.to_le_bytes());
+        }
+        if version >= 9 {
+            bytes.extend(animal.grown.to_le_bytes());
+            bytes.extend(animal.genes.0);
+        }
+    }
+}
+
+fn herds_from(reader: &mut Reader, version: u32) -> Option<Herds> {
+    let mut herds = Herds::default();
+    for _ in 0..reader.u32()? {
+        let (x, z) = (reader.take()?, reader.take()?);
+        herds.settled.insert(IVec2::new(i32::from_le_bytes(x), i32::from_le_bytes(z)));
+    }
+    for _ in 0..reader.u32()? {
+        let [kind] = reader.take()?;
+        let mut animal = Animal {
+            kind: *Kind::ALL.get(kind as usize)?,
+            position: Vec3::new(reader.f32()?, reader.f32()?, reader.f32()?),
+            home: Vec3::new(reader.f32()?, reader.f32()?, reader.f32()?),
+            yaw: reader.f32()?,
+            genes: Genes::PLAIN,
+            grown: 1.0,
+        };
+        if version >= 9 {
+            animal.grown = reader.f32()?.clamp(0.1, 1.0);
+            animal.genes = Genes::read(reader)?;
+        }
+        herds.animals.push(animal);
+    }
+    Some(herds)
+}
+
 /// What's on the logic boards, and the vehicles.
 fn put_machines(bytes: &mut Vec<u8>, changes: &Changes, vehicles: &[Parked]) {
     put_u32(bytes, changes.boards.len() as u32);
@@ -356,7 +401,7 @@ fn unpack(number: u32) -> Option<IVec3> {
 
 /// Every kind of block and its number in saved worlds. These numbers can never change, so
 /// new blocks go at the end.
-pub const BLOCKS: [Block; 46] = [
+pub const BLOCKS: [Block; 47] = [
     Block::Air,
     Block::Grass,
     Block::ForestGrass,
@@ -403,6 +448,7 @@ pub const BLOCKS: [Block; 46] = [
     Block::BuggyKit,
     Block::BoatKit,
     Block::PlaneKit,
+    Block::RocketKit,
 ];
 /// Number for running water, which is followed by its amount.
 const FLOW: u8 = 255;
@@ -727,13 +773,15 @@ mod tests {
         board.wire(Source::Side(3), Target::Chip(0, 1)).unwrap();
         changes.boards.insert(IVec3::new(-70, 60, 9), board);
         let era = Era {
+            address: Address::default(),
             age: 0.05,
+            herds: Herds::default(),
             changes: changes.clone(),
             position: Vec3::new(3.5, 70.0, 1.0),
             vehicles: vec![Parked { kind: vehicles::Kind::Boat, position: Vec3::ONE, yaw: 0.5, fuel: 1.0 }],
         };
         Save {
-            history: History { age: 240.5, eras: vec![era] },
+            history: History { address: Address::default(), age: 240.5, eras: vec![era] },
             vehicles: vehicles::Kind::ALL
                 .map(|kind| Parked { kind, position: Vec3::new(9.5, 64.0, -3.0), yaw: 1.5, fuel: 0.3 })
                 .to_vec(),
@@ -753,6 +801,8 @@ mod tests {
                         position: Vec3::new(-4.5, 70.0, 9.25),
                         home: Vec3::new(-1.5, 69.0, 3.5),
                         yaw: -1.25,
+                        genes: Genes::PLAIN,
+                        grown: 1.0,
                     })
                     .to_vec(),
                 settled: [IVec2::new(-9, 4), IVec2::ZERO].into(),
@@ -764,7 +814,13 @@ mod tests {
 
     #[test]
     fn saves_survive_a_round_trip_and_damage_is_noticed() {
-        let save = example();
+        let mut save = example();
+        // Another planet, with young animals on it, and more of them left behind at home.
+        save.history.address = Address { galaxy: 2, star: 11, orbit: 1 };
+        save.herds.animals[9].genes.0[3] = 201;
+        save.herds.animals[9].grown = 0.625;
+        save.history.eras[0].herds = save.herds.clone();
+        save.history.eras[0].address = Address { galaxy: 1, star: 3, orbit: 0 };
         let bytes = save.encode();
         assert_eq!(Save::decode(&bytes), Some(save));
         for i in 0..bytes.len() {
@@ -815,30 +871,32 @@ mod tests {
             ..example()
         };
         let seal = |bytes: &[u8]| [bytes, &checksum(bytes).to_le_bytes()].concat();
-        let mut bytes = Save { history: History::default(), ..example() }.encode();
+        // The eighth one had everything but planets and genes.
+        assert_eq!(Save::decode(&example().encode_as(8)), Some(example()));
+        let mut bytes = Save { history: History::default(), ..example() }.encode_as(8);
         bytes.truncate(bytes.len() - CHECKSUM_BYTES - 12);
         bytes[4] = 7;
         assert_eq!(Save::decode(&seal(&bytes)), Some(Save { history: History::default(), ..example() }));
-        let mut bytes = Save { survivor: survivor(), ..full.clone() }.encode();
+        let mut bytes = Save { survivor: survivor(), ..full.clone() }.encode_as(8);
         bytes.truncate(bytes.len() - CHECKSUM_BYTES - NEWEST);
         bytes[4] = 6;
         assert_eq!(Save::decode(&seal(&bytes)), Some(Save { survivor: survivor(), ..full.clone() }));
         // The fifth version ended before everything about survival.
         let mut survival = Vec::new();
         Survivor::default().put(&mut survival);
-        let mut bytes = full.encode();
+        let mut bytes = full.encode_as(8);
         bytes.truncate(bytes.len() - CHECKSUM_BYTES - NEWEST - survival.len());
         bytes[4] = 5;
         assert_eq!(Save::decode(&seal(&bytes)), Some(full.clone()));
         // The third version ended before the count of volcanoes, and the second one before
         // the two counts of the herds as well.
-        let mut bytes = full.encode();
+        let mut bytes = full.encode_as(8);
         bytes.truncate(bytes.len() - CHECKSUM_BYTES - NEWEST - survival.len() - 4);
         // None of them had the count of blocks from mods.
         assert_eq!(bytes.remove(8), 0);
         bytes[4] = 3;
         assert_eq!(Save::decode(&seal(&bytes)), Some(full));
-        let mut bytes = save.encode();
+        let mut bytes = save.encode_as(8);
         bytes.truncate(bytes.len() - CHECKSUM_BYTES - NEWEST - survival.len() - 12);
         bytes.remove(8);
         bytes[4] = 2;

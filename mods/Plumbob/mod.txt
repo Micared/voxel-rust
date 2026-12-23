@@ -1,0 +1,9 @@
+# Plumbob, the weight that hangs upwards. Press J to call it, and J again to send it away.
+# You're light while it's there. Press U to fall up, and U again to come back down.
+
+[spirit Plumbob]
+power = gravity
+body = #5a2f45
+trim = #b8863b
+glow = #ffb27a
+lasts = 90

@@ -5,7 +5,9 @@ use glam::{Vec2, Vec3};
 use crate::{
     App, air, chat,
     chunk::{Block, HEIGHT},
+    cosmos::{self, Address},
     disasters,
+    evolution::Zone,
     geology::SEA_LEVEL,
     inventory,
     items::{Item, Piece, Plate, Thing, Tier, ToolKind},
@@ -26,7 +28,7 @@ const FURTHEST: f32 = 1_000_000.0;
 const MOST_CHOICES: usize = 6;
 
 /// Every command: its name, what goes after that, and what it's for.
-const COMMANDS: [(&str, &str, &str); 15] = [
+const COMMANDS: [(&str, &str, &str); 17] = [
     ("help", "[COMMAND]", "LISTS THE COMMANDS"),
     ("where", "", "TELLS WHERE YOU ARE"),
     ("tp", "X Z, X Y Z, START OR A FRIEND", "TAKES YOU SOMEWHERE"),
@@ -41,6 +43,8 @@ const COMMANDS: [(&str, &str, &str); 15] = [
     ("seed", "", "TELLS THE NUMBER THIS LAND COMES FROM"),
     ("speedcap", "OFF, ON OR A NUMBER", "SETS HOW FAR A SPIRIT CAN SPEED UP TIME"),
     ("planet", "[BACK, ON, OFF OR MILLIONS OF YEARS]", "MAKES THE PLANET OLDER, OR TAKES YOU BACK"),
+    ("travel", "HOME, NEAR OR A PLANET", "TAKES YOU TO ANOTHER PLANET - P SHOWS THEM ALL"),
+    ("life", "", "TELLS WHAT HAS EVOLVED AROUND HERE"),
     ("clear", "", "EMPTIES THE CHAT"),
 ];
 
@@ -108,6 +112,9 @@ enum Command {
     Evolve(bool),
     Age(f64),
     PlanetBack,
+    /// The name of a planet, or what else was typed.
+    Travel(String),
+    Life,
     Players,
     Seed,
     Clear,
@@ -258,6 +265,8 @@ fn parse(text: &str) -> Result<Command, String> {
                 _ => return Err("TRY BACK, ON, OFF, OR A NUMBER LIKE 250 FOR 250 MILLION YEARS".to_string()),
             },
         },
+        "travel" => Command::Travel(rest.to_string()),
+        "life" => Command::Life,
         "players" => Command::Players,
         "seed" => Command::Seed,
         _ => Command::Clear,
@@ -281,6 +290,7 @@ fn choices(name: &str, players: &[String]) -> Vec<String> {
         "mode" => words(&["survival", "creative"]),
         "speedcap" => words(&["off", "on"]),
         "planet" => words(&["back", "on", "off"]),
+        "travel" => words(&["home", "near"]),
         _ => Vec::new(),
     }
 }
@@ -386,6 +396,7 @@ impl App {
                 | Command::Players
                 | Command::Seed
                 | Command::Planet
+                | Command::Life
                 | Command::Clear
                 | Command::Go(Place::Someone(_))
         );
@@ -479,13 +490,20 @@ impl App {
             Command::PlanetBack => {
                 let now = self.world.planet().age();
                 // Without anything left behind, it goes back to the beginning.
-                let age = self.passage.eras.last().map_or(0.0, |era| era.age);
+                let here = self.world.planet().nature().address;
+                let last = self.passage.eras.iter().rev().find(|era| era.address == here);
+                let age = last.map_or(0.0, |era| era.age);
                 if age == now {
                     return Err(self.world.planet().describe());
                 }
                 self.turn_planet(age, false);
                 format!("BACK AGAIN - {}", self.world.planet().describe())
             }
+            Command::Travel(name) => {
+                let address = self.find_planet(&name)?;
+                self.travel(address)?
+            }
+            Command::Life => return Ok(self.describe_life()),
             Command::Players => {
                 let names: Vec<String> = [self.my_name()].into_iter().chain(self.friends()).collect();
                 format!("HERE: {}", names.join(", "))
@@ -497,6 +515,49 @@ impl App {
             }
         };
         Ok(vec![reply])
+    }
+
+    /// The planet that someone means.
+    fn find_planet(&self, name: &str) -> Result<Address, String> {
+        let here = self.world.planet().nature().address;
+        match squash(name).as_str() {
+            "home" => return Ok(Address::default()),
+            "near" => {
+                // The nearest one with life that nobody has seen yet.
+                let is_new = |address: Address| {
+                    address != here && !address.is_home() && self.passage.eras.iter().all(|era| era.address != address)
+                };
+                let near = cosmos::living(self.seed, here).into_iter().find(|planet| is_new(planet.address));
+                return near.map(|planet| planet.address).ok_or("YOU'VE SEEN EVERY LIVING PLANET HERE".to_string());
+            }
+            _ => {}
+        }
+        let stars = (0..cosmos::STARS).map(|star| cosmos::star(self.seed, here.galaxy, star));
+        let planets: Vec<(String, Address)> =
+            stars.flat_map(|star| star.planets).map(|planet| (planet.name(), planet.address)).collect();
+        pick(&planets, name)
+    }
+
+    /// What has evolved in the climate around the player, and from what.
+    fn describe_life(&mut self) -> Vec<String> {
+        let (temperature, humidity) = self.world.climate(self.player.position());
+        let zone = Zone::new(temperature, humidity);
+        let (births, losses) = (self.mobs.births, self.mobs.losses);
+        let life = self.mobs.life(&self.world);
+        if life.species.is_empty() {
+            return vec!["NOTHING LIVES ON THIS PLANET".to_string()];
+        }
+        let kinds = [Kind::Beast, Kind::Critter, Kind::Flier, Kind::Stalker, Kind::Spitter];
+        let species = kinds.into_iter().filter_map(|kind| life.find(kind, zone));
+        let mut lines = vec![format!("LIFE IN THE {} - {births} BORN AND {losses} DIED SINCE YOU CAME", zone.name())];
+        lines.extend(species.map(|species| {
+            let origin = match &species.parent {
+                Some(parent) => format!("FROM THE {parent}, {:.0} MILLION YEARS AGO", species.age),
+                None => "THE FIRST OF ITS KIND".to_string(),
+            };
+            format!("{} {} - {} - {origin}", species.genes.looks(species.kind), species.name, species.kind.role())
+        }));
+        lines
     }
 
     fn go(&mut self, place: Place) -> Result<String, String> {
@@ -524,7 +585,7 @@ impl App {
                     Some(y) => y.from(here.y).clamp(1.0, HEIGHT as f32 + 100.0),
                     None => {
                         let (x, z) = (x.floor() as i32, z.floor() as i32);
-                        let ground = self.world.surface(x, z).max(SEA_LEVEL) + 1;
+                        let ground = self.world.top(x, z).max(SEA_LEVEL) + 1;
                         self.world.roof(x, z).unwrap_or(ground) as f32
                     }
                 };
@@ -572,7 +633,7 @@ impl App {
             let spots = [0.1, 1.1, 2.1].map(|up| spot + Vec3::Y * up);
             let is_good = |spot: &Vec3| {
                 let block = self.world.block(spot.floor().as_ivec3());
-                block.is_some_and(|block| block.is_water() == (kind == Kind::Fish))
+                block.is_some_and(|block| block.is_water() == kind.swims())
             };
             let yaw = i as f32 * 1.7;
             let good: Vec<Vec3> = spots.into_iter().filter(is_good).collect();
@@ -582,7 +643,7 @@ impl App {
         }
         let name = format!("{kind:?}").to_ascii_uppercase();
         match spawned {
-            0 if kind == Kind::Fish => Err("FISH NEED WATER IN FRONT OF YOU".to_string()),
+            0 if kind.swims() => Err("THEY NEED WATER IN FRONT OF YOU".to_string()),
             0 => Err("THERE'S NO ROOM IN FRONT OF YOU".to_string()),
             _ => Ok(format!("{spawned} {name}")),
         }
@@ -629,6 +690,8 @@ mod tests {
             ("speedcap off", Command::SpeedCap(Cap::Off)),
             ("planet", Command::Planet),
             ("planet back", Command::PlanetBack),
+            ("travel near", Command::Travel("near".to_string())),
+            ("life", Command::Life),
             ("planet 1,250.5", Command::Age(1250.5)),
             ("speedcap 100,000", Command::SpeedCap(Cap::At(100_000.0))),
         ] {
@@ -701,6 +764,13 @@ mod tests {
         println!("{}", app.chat.last());
         assert_eq!(app.chat.last(), "3 COW");
         assert!(app.mobs.find(Kind::Cow, start).is_some());
+
+        app.enter_line("/spawn beast 2");
+        println!("{}", app.chat.last());
+        assert_eq!(app.chat.last(), "2 BEAST");
+        app.enter_line("/life");
+        println!("{}", app.chat.last());
+        assert!(app.chat.last().contains(" - "));
 
         app.enter_line("/disaster meteor");
         assert!(app.disasters.sight().is_some());

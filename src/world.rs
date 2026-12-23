@@ -12,6 +12,7 @@ use crate::{
     board::Board,
     chunk::{Block, Chunk, HEIGHT, SIZE},
     circuits::{self, Circuits, Part},
+    cosmos::Address,
     climate::Climate,
     geology::{SEA_LEVEL, Vent},
     heat::{self, Heat},
@@ -492,10 +493,15 @@ impl World {
         }
     }
 
-    /// The same world on a planet that's this many million years older.
-    pub fn aged(mut self, age: f64) -> Self {
-        self.terrain = self.terrain.aged(age);
+    /// The same world on some planet, this many million years from now.
+    pub fn on(mut self, address: Address, age: f64) -> Self {
+        self.terrain = self.terrain.on(address, age);
         self
+    }
+
+    /// The seed that everything on this planet comes from.
+    pub fn land_seed(&self) -> u32 {
+        self.terrain.land_seed()
     }
 
     pub fn planet(&self) -> Planet {
@@ -504,8 +510,15 @@ impl World {
 
     /// Changes the age of the planet, along with everything that anyone did to the land. What's
     /// loaded gets replaced bit by bit, starting with what's closest.
+    #[cfg(test)]
     pub fn turn_age(&mut self, age: f64, changes: Changes) {
-        self.terrain = self.terrain.aged(age);
+        self.turn_to(self.planet().nature().address, age, changes);
+    }
+
+    /// The same for any planet.
+    pub fn turn_to(&mut self, address: Address, age: f64, changes: Changes) {
+        self.terrain = self.terrain.on(address, age);
+        self.climates.clear();
         self.turns += 1;
         self.old_land = self.chunks.keys().copied().collect();
         self.old_meshes = self.meshed.union(&self.meshing).copied().collect();
@@ -553,7 +566,9 @@ impl World {
     /// it isn't loaded.
     pub fn landing(&self, spot: IVec3) -> Option<f32> {
         self.block(spot.with_y(0))?;
-        let ground = self.surface(spot.x, spot.z).max(self.planet().sea().1) + 1;
+        let water = if self.planet().wetness() > 0.0 { self.terrain.top(spot.x, spot.z) } else { 0 };
+        let water = if water > SEA_LEVEL { water } else { 0 };
+        let ground = self.surface(spot.x, spot.z).max(self.planet().sea().1).max(water) + 1;
         let is_free = |y: i32| self.space(spot.with_y(y)).is_some_and(|(_, cells)| cells == 0);
         (ground..HEIGHT + 1).find(|&y| is_free(y) && is_free(y + 1)).map(|y| y as f32 + 0.05)
     }
@@ -604,6 +619,12 @@ impl World {
     /// Height of the natural ground at world position `x`, `z`.
     pub fn surface(&self, x: i32, z: i32) -> i32 {
         self.terrain.surface(x, z)
+    }
+
+    /// Height of the topmost block of natural ground or water. Only roughly, for land that hasn't
+    /// been worked out yet.
+    pub fn top(&self, x: i32, z: i32) -> i32 {
+        self.terrain.quick_top(x, z)
     }
 
     /// Volcanoes with lava in them, within some distance of a point.

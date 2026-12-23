@@ -13,7 +13,9 @@ fn light_shafts(direction: vec3<f32>, distance: f32, uv: vec2<f32>) -> vec3<f32>
     let forward = dot(direction, frame.light_direction);
     let g = 0.72;
     let phase = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * forward, 1.5) * 0.08 + 0.05;
-    return frame.light_color * lit * phase * mix(0.0022, 0.012, frame.underwater);
+    // Without air there's nothing for the light to catch on.
+    let murk = max(air_left(), frame.underwater);
+    return frame.light_color * lit * phase * murk * mix(0.0022, 0.012, frame.underwater);
 }
 
 // Squeezes bright light into what a screen can show, like film does (ACES curve).

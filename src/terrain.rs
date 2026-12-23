@@ -6,11 +6,14 @@ use crate::{
     caves::{CaveMap, Caves, Cavity, LAVA_LEVEL, Roof},
     chunk::{Block, Chunk, SIZE},
     climate::{Biome, Climate, Weather, sunny_side},
-    geology::{Column, Geology, SEA_LEVEL, Vent},
+    cosmos::Address,
+    evolution::{Flora, Plant},
+    geology::{Column, Geology, Landmarks, SEA_LEVEL, Vent},
     mods,
     noise::Noise,
     planet::Planet,
     trees::{Species, Tree},
+    watershed::{Basins, Watershed},
 };
 
 /// The land is split into squares this wide, each with room for one tree.
@@ -23,8 +26,9 @@ const BARE_SLOPE: f32 = 1.1;
 const SNOW_TEMPERATURE: f32 = -3.0;
 
 /// The newest rules for making land. Worlds stick to the ones they were made with, because
-/// what's saved are changes to that land. The first edition can never change again.
-pub const EDITION: u32 = 2;
+/// what's saved are changes to that land. The first two editions can never change again. In the
+/// third, water shapes the land, and in the fourth, plants evolve.
+pub const EDITION: u32 = 4;
 
 /// The surface at one spot.
 #[derive(Clone, Copy)]
@@ -46,11 +50,16 @@ struct Cover {
 /// Decides what the world looks like before anyone changes it.
 #[derive(Clone, Copy)]
 pub struct Terrain {
+    /// The seed and the edition of the world, and then the edition of the planet's land. Every
+    /// planet but the first one has the newest.
     seed: u32,
+    own_edition: u32,
     planet: Planet,
     edition: u32,
+    flora: Option<Flora>,
     geology: Geology,
     weather: Weather,
+    watershed: Watershed,
     caves: Caves,
     /// Small-scale noise that roughens the edges between surfaces.
     detail: Noise,
@@ -68,7 +77,7 @@ struct Survey {
 
 impl Survey {
     /// Trees rooted next door are looked up as well, along with their slopes.
-    const MARGIN: i32 = Tree::MAX_RADIUS + SLOPE_SPAN;
+    const MARGIN: i32 = Tree::MAX_RADIUS + SLOPE_SPAN + 1;
     const WIDTH: i32 = SIZE + 2 * Self::MARGIN;
 
     fn new(terrain: &Terrain, chunk_pos: IVec2) -> Self {
@@ -77,12 +86,24 @@ impl Survey {
         let landmarks = terrain
             .geology
             .landmarks(corner, corner + Self::WIDTH - 1);
-        let columns = (0..Self::WIDTH * Self::WIDTH)
+        let mut basins = Basins::default();
+        let mut columns: Vec<Column> = (0..Self::WIDTH * Self::WIDTH)
             .map(|i| {
                 let spot = corner + IVec2::new(i % Self::WIDTH, i / Self::WIDTH);
-                terrain.geology.column_among(&landmarks, spot)
+                terrain.lay(&landmarks, &mut basins, spot)
             })
             .collect();
+        if terrain.edition > 2 {
+            // The outermost ones miss a neighbour, but nobody looks at those.
+            let levels: Vec<i32> = columns.iter().map(|column| level(column)).collect();
+            for z in 1..Self::WIDTH - 1 {
+                for x in 1..Self::WIDTH - 1 {
+                    let i = z * Self::WIDTH + x;
+                    let around = [i - 1, i + 1, i - Self::WIDTH, i + Self::WIDTH].map(|i| levels[i as usize]);
+                    hold_back(&mut columns[i as usize], around);
+                }
+            }
+        }
         let climates = std::array::from_fn(|i| {
             let offset = IVec2::new(i as i32 % 4 - 1, i as i32 / 4 - 1);
             terrain
@@ -122,27 +143,56 @@ impl Survey {
     }
 }
 
+/// Level of the river or lake in a column, or 0.
+fn level(column: &Column) -> i32 {
+    if column.is_flooded() { column.water } else { 0 }
+}
+
+/// Raises dry ground that would let the water next to it run out.
+fn hold_back(column: &mut Column, around: [i32; 4]) {
+    if !column.is_flooded() && column.height >= SEA_LEVEL {
+        column.height = around.into_iter().fold(column.height, i32::max);
+    }
+}
+
 impl Terrain {
     pub fn new(seed: u32, edition: u32) -> Self {
         Self::of(seed, edition, Planet::default())
     }
 
     /// The same land when the planet is this many million years older.
+    #[cfg(test)]
     pub fn aged(&self, age: f64) -> Self {
-        Self::of(self.seed, self.edition, Planet::new(age))
+        Self::of(self.seed, self.own_edition, self.planet.at_age(age))
     }
 
-    fn of(seed: u32, edition: u32, planet: Planet) -> Self {
+    /// The land of some planet in the same world.
+    pub fn on(&self, address: Address, age: f64) -> Self {
+        Self::of(self.seed, self.own_edition, Planet::of(self.seed, address, age))
+    }
+
+    /// The seed that everything on this planet comes from.
+    pub fn land_seed(&self) -> u32 {
+        let nature = self.planet.nature();
+        if nature.address.is_home() { self.seed } else { nature.seed }
+    }
+
+    fn of(seed: u32, own_edition: u32, planet: Planet) -> Self {
+        let nature = planet.nature();
+        let (base, edition) = if nature.address.is_home() { (seed, own_edition) } else { (nature.seed, EDITION) };
         // Every new world after the end of this one is a different one.
-        let world = seed.wrapping_add(planet.round().wrapping_mul(0x9E37_79B1));
+        let world = base.wrapping_add(planet.round().wrapping_mul(0x9E37_79B1));
         // No tree lives for ten thousand years.
         let forests = (planet.age() * 100.0) as u64 as u32;
         Self {
             seed,
+            own_edition,
             planet,
             edition,
+            flora: (edition > 3).then(|| Flora::new(base, planet)),
             geology: Geology::new(world, edition, planet),
             weather: Weather::new(world, edition, planet),
+            watershed: Watershed::new(world, planet),
             caves: Caves::new(world, planet.since()),
             detail: Noise::new(world.wrapping_add(30)).turned(planet.since() / 100.0),
             trees: Noise::new(world.wrapping_add(31).wrapping_add(forests.wrapping_mul(0x85EB_CA77))),
@@ -169,12 +219,147 @@ impl Terrain {
             .map(|(x, z)| survey.column(x, z).height)
             .fold(i32::MAX, i32::min);
         let height = survey.column(x, z).height;
-        self.caves.roof(x, z, height, lowest, lowest <= SEA_LEVEL)
+        let is_by_water = self.edition > 2
+            && (-2..=2).any(|dz| (-2..=2).any(|dx| survey.column(x + dx, z + dz).is_flooded()));
+        self.caves.roof(x, z, height, lowest, lowest <= SEA_LEVEL || is_by_water)
+    }
+
+    /// The land at one spot, once water has shaped it.
+    fn lay(&self, landmarks: &Landmarks, basins: &mut Basins, spot: IVec2) -> Column {
+        let column = self.geology.column_among(landmarks, spot);
+        if self.edition < 3 {
+            return column;
+        }
+        let mut column = self.watershed.shape(&self.geology, &self.weather, basins, spot, column);
+        if self.planet.nature().is_cratered() && !column.is_barren() {
+            let dent = self.craters(spot.as_vec2());
+            column.height = (column.height as f32 + dent).round().clamp(8.0, 165.0) as i32;
+        }
+        column
+    }
+
+    /// How far impacts have pushed the ground down, or up around their rims.
+    fn craters(&self, p: Vec2) -> f32 {
+        let mut total = 0.0;
+        for (size, layer) in [(170.0, 0), (74.0, 1000), (32.0, 2000)] {
+            let cell = (p / size).floor().as_ivec2();
+            for i in 0..9 {
+                let cell = cell + IVec2::new(i % 3, i / 3) - 1;
+                let [x, y, wide, chance] = self.trees.hash(cell + layer).to_le_bytes().map(|byte| byte as f32 / 255.0);
+                if chance > 0.62 {
+                    continue;
+                }
+                let middle = (cell.as_vec2() + 0.2 + 0.6 * Vec2::new(x, y)) * size;
+                let radius = size * (0.18 + 0.27 * wide);
+                let away = middle.distance(p) / radius;
+                let (depth, rim) = (radius * 0.3, radius * 0.085);
+                total += match away {
+                    away if away < 1.0 => rim * away.powi(4) - depth * (1.0 - away * away),
+                    away if away < 1.45 => rim * (1.0 - (away - 1.0) / 0.45).powi(2),
+                    _ => 0.0,
+                };
+            }
+        }
+        total
+    }
+
+    /// The same, but without help from a survey.
+    fn column(&self, x: i32, z: i32) -> Column {
+        if self.edition < 3 {
+            return self.geology.column(x, z);
+        }
+        let spot = IVec2::new(x, z);
+        let landmarks = self.geology.landmarks(spot - 1, spot + 1);
+        let mut basins = Basins::default();
+        let mut column = self.lay(&landmarks, &mut basins, spot);
+        if column.damp > 0.0 && !column.is_flooded() {
+            let sides = [IVec2::NEG_X, IVec2::X, IVec2::NEG_Y, IVec2::Y];
+            hold_back(&mut column, sides.map(|side| level(&self.lay(&landmarks, &mut basins, spot + side))));
+        }
+        column
     }
 
     /// Height of the topmost solid block at world position `x`, `z`, ignoring caves.
     pub fn surface(&self, x: i32, z: i32) -> i32 {
-        self.geology.column(x, z).height
+        self.column(x, z).height
+    }
+
+    /// Height of the topmost block of ground or water.
+    pub fn top(&self, x: i32, z: i32) -> i32 {
+        let column = self.column(x, z);
+        column.height.max(column.water).max(SEA_LEVEL)
+    }
+
+    /// The same, but only roughly where finding out would take a while.
+    pub fn quick_top(&self, x: i32, z: i32) -> i32 {
+        let p = IVec2::new(x, z).as_vec2();
+        if self.edition < 3 || self.watershed.is_ready(p) {
+            return self.top(x, z);
+        }
+        (self.geology.rough_height(p) as i32).max(SEA_LEVEL)
+    }
+
+    /// Places that water has made, for looking at them: what each is, and where.
+    #[cfg(test)]
+    pub fn sights(&self) -> Vec<(&'static str, IVec3)> {
+        use rayon::prelude::*;
+        let start = self.start();
+        let columns: Vec<(IVec2, Column, f32)> = (0..480 * 480)
+            .into_par_iter()
+            .map(|i| {
+                let spot = start + (IVec2::new(i % 480, i / 480) - 240) * 16;
+                let landmarks = self.geology.landmarks(spot, spot);
+                let mut basins = Basins::default();
+                let column = self.lay(&landmarks, &mut basins, spot);
+                // How far water drops here.
+                let mut drop = 0.0;
+                if column.is_flooded() && !column.is_lake {
+                    for i in 0..81 {
+                        let near = self.lay(&landmarks, &mut basins, spot + IVec2::new(i % 9, i / 9) * 2 - 8);
+                        if near.is_flooded() {
+                            drop = f32::max(drop, (column.water - near.water).abs() as f32);
+                        }
+                    }
+                }
+                (spot, column, drop)
+            })
+            .collect();
+        let around = |i: usize, test: &dyn Fn(&Column) -> bool| {
+            (0..121).filter(|j| columns.get(i + j % 11 + j / 11 * 480).is_some_and(|(_, column, _)| test(column))).count()
+        };
+        let mut sights = Vec::new();
+        let mut add = |name, score: &dyn Fn(usize) -> f32| {
+            let best = (0..columns.len() - 480 * 11).max_by(|&a, &b| score(a).total_cmp(&score(b))).unwrap();
+            if score(best) > 0.0 {
+                let (spot, column, _) = &columns[best];
+                sights.push((name, IVec3::new(spot.x, column.height.max(column.water), spot.y)));
+            }
+        };
+        let is_river = |i: usize| (columns[i].1.is_flooded() && !columns[i].1.is_lake) as i32 as f32;
+        add("river", &|i| if is_river(i) == 0.0 { 0.0 } else { around(i, &|c| c.is_flooded() && !c.is_lake) as f32 });
+        add("high river", &|i| is_river(i) * columns[i].1.water as f32);
+        add("waterfall", &|i| columns[i].2);
+        add("lake", &|i| if columns[i].1.is_lake { around(i, &|c| c.is_lake) as f32 } else { 0.0 });
+        add("mountains", &|i| if is_river(i) == 0.0 { 0.0 } else { around(i, &|c| c.height > 115) as f32 });
+        add("range", &|i| if columns[i].1.is_mountain() { around(i, &|c| c.height > 100) as f32 } else { 0.0 });
+        add("start", &|i| 1e6 - (columns[i].0 - start).as_vec2().length());
+        add("salt", &|i| if columns[i].1.is_salty { around(i, &|c| c.is_salty) as f32 } else { 0.0 });
+        add("oasis", &|i| {
+            if is_river(i) == 0.0 { return 0.0; }
+            let climate = self.climate(columns[i].0.as_vec2());
+            if climate.temperature(70.0) > 18.0 { (42.0 - climate.rainfall).max(0.0) } else { 0.0 }
+        });
+        add("islands", &|i| {
+            let is_island = |c: &Column| c.vent().is_some() && c.height > SEA_LEVEL;
+            let sea = around(i, &|c| c.height < SEA_LEVEL - 8);
+            if is_island(&columns[i].1) && sea > 60 { around(i, &is_island) as f32 } else { 0.0 }
+        });
+        add("desert", &|i| {
+            if columns[i].1.height < 66 { return 0.0; }
+            let climate = self.climate(columns[i].0.as_vec2());
+            if climate.temperature(70.0) > 18.0 { 60.0 - climate.rainfall } else { 0.0 }
+        });
+        sights
     }
 
     /// The nearest place to the start with some kind of block on the surface.
@@ -238,8 +423,14 @@ impl Terrain {
                     .map(|spot| spot * STEP)
             })
             .find(|spot| {
-                let column = self.geology.column(spot.x, spot.y);
-                (SEA_LEVEL + 4..SEA_LEVEL + 40).contains(&column.height) && !column.is_barren()
+                // Working out where rivers run takes a while, so it only does that for land.
+                if self.edition > 2 && self.geology.rough_height(spot.as_vec2()) < SEA_LEVEL as f32 + 2.0 {
+                    return false;
+                }
+                let column = self.column(spot.x, spot.y);
+                (SEA_LEVEL + 4..SEA_LEVEL + 40).contains(&column.height)
+                    && !column.is_barren()
+                    && !column.is_flooded()
             })
             .unwrap_or(IVec2::ZERO)
     }
@@ -249,6 +440,20 @@ impl Terrain {
     pub fn is_good_start(&self) -> bool {
         use rayon::prelude::*;
         const LEAST_WOOD: usize = 60;
+        if self.edition > 2 {
+            // Most places can be ruled out before any water has to run.
+            let rough = |spot: &IVec2| self.geology.rough_height(spot.as_vec2());
+            let spots = (0..81).map(|i| (IVec2::new(i % 9, i / 9) - 4) * 40);
+            let land: Vec<IVec2> = spots.filter(|spot| rough(spot) > SEA_LEVEL as f32 + 2.0).collect();
+            let Some(first) = land.iter().min_by_key(|spot| spot.length_squared()) else {
+                return false;
+            };
+            let climate = self.climate(first.as_vec2());
+            let temperature = climate.temperature(rough(first));
+            if land.len() < 40 || !(3.0..28.0).contains(&temperature) || climate.rainfall < 45.0 {
+                return false;
+            }
+        }
         let start = self.start();
         let is_land = |i: &i32| {
             let spot = start + IVec2::new(i % 9 - 4, i / 9 - 4) * 16;
@@ -285,10 +490,18 @@ impl Terrain {
         }
         // Without plants there's no soil, only what's left of the rock. It rusts once there has
         // been oxygen in the air.
-        let is_rusty = self.planet.since() > 0.0;
+        let nature = self.planet.nature();
+        let is_home = nature.address.is_home();
+        let is_rusty = if is_home { self.planet.since() > 0.0 } else { !nature.is_airless() && nature.seed % 3 != 0 };
+        let is_dusty = !is_home && nature.is_airless();
+        let is_dry = !is_home && self.planet.wetness() == 0.0;
         if let Some(cover) = &mut ground.cover {
             for block in [&mut cover.top, &mut cover.soil] {
                 *block = match *block {
+                    // Without water there's no snow, and without air nothing but dust and rubble.
+                    Block::Snow if is_dry => Block::Gravel,
+                    Block::Snow => Block::Snow,
+                    _ if is_dusty => Block::Gravel,
                     Block::Grass | Block::DryGrass if is_rusty => Block::RedSoil,
                     Block::Grass | Block::ForestGrass | Block::Peat | Block::Dirt => Block::Gravel,
                     Block::DryGrass | Block::Limestone => Block::Sand,
@@ -311,7 +524,8 @@ impl Terrain {
             // heights on either side of a mountain.
             temperature -= rise.y.clamp(-1.0, 1.0) * sunny_side(z as f32) * 3.0;
         }
-        let rainfall = climate.rainfall * (1.0 + roughness * 0.4);
+        // Roots reach the water of rivers and lakes, so there are woods along them, and oases.
+        let rainfall = climate.rainfall * (1.0 + roughness * 0.4) + column.damp * 62.0 * self.planet.wetness();
         let biome = Biome::new(temperature, rainfall);
 
         let slope = rise.length() + roughness * 0.6;
@@ -373,7 +587,32 @@ impl Terrain {
         if ground.column.is_barren() {
             return None;
         }
-        if height <= SEA_LEVEL + 1 {
+        let column = &ground.column;
+        if column.is_flooded() {
+            let deep = column.water - height;
+            return if column.is_lake {
+                // Still water lets even the finest mud sink.
+                match deep {
+                    3.. => cover(Block::Clay, Block::Clay),
+                    _ if t < 4.0 => cover(Block::Gravel, Block::Gravel),
+                    _ => cover(Block::Sand, Block::Clay),
+                }
+            } else if column.coarse + roughness * 0.6 > 0.4 {
+                // Only pebbles stay put where it's fast.
+                cover(Block::Gravel, Block::Gravel)
+            } else {
+                cover(Block::Sand, if roughness > 0.1 { Block::Clay } else { Block::Sand })
+            };
+        }
+        if column.is_salty && slope < 0.7 {
+            return cover(Block::Salt, Block::Clay);
+        }
+        if self.edition > 2 && slope > 0.92 && slope <= BARE_SLOPE && height > SEA_LEVEL + 1 && t >= SNOW_TEMPERATURE {
+            // Rubble gathers below cliffs.
+            return cover(Block::Gravel, Block::Gravel);
+        }
+        let is_river_bank = column.damp > 0.25 && height > SEA_LEVEL;
+        if height <= SEA_LEVEL + 1 && !is_river_bank {
             let deep = SEA_LEVEL - height;
             return if t > 21.0 && (3..12).contains(&deep) && roughness > 0.08 {
                 // Corals build limestone in warm, sunlit water.
@@ -459,6 +698,15 @@ impl Terrain {
                         continue;
                     }
                     let block = match ground.cover {
+                        // Gold is heavy, so it stays behind among the pebbles.
+                        Some(Cover { top: Block::Gravel, .. })
+                            if y == height
+                                && ground.column.has_gold
+                                && ground.column.is_flooded()
+                                && self.detail.hash(IVec2::new(pos.x, pos.z)) % 1000 < 14 =>
+                        {
+                            Block::GoldOre
+                        }
                         Some(cover) if y == height => cover.top,
                         Some(cover) if y >= height - cover.depth => cover.soil,
                         _ => {
@@ -472,6 +720,13 @@ impl Terrain {
                     let is_frozen = has_water && y == sea_level && ground.temperature < SNOW_TEMPERATURE;
                     let block = if is_frozen { Block::Ice } else { sea };
                     chunk.set(IVec3::new(x, y, z), block);
+                }
+                if has_water {
+                    let water = ground.column.water;
+                    for y in height.max(sea_level) + 1..=water {
+                        let is_frozen = y == water && ground.temperature < SNOW_TEMPERATURE;
+                        chunk.set(IVec3::new(x, y, z), if is_frozen { Block::Ice } else { Block::Water });
+                    }
                 }
                 for y in height + 1..=ground.column.lava {
                     chunk.set(IVec3::new(x, y, z), Block::Lava);
@@ -504,16 +759,20 @@ impl Terrain {
                 if !self.planet.suits_plants(ground.temperature) {
                     continue;
                 }
-                if let Some(species) = species(&ground, chance * 100 / 256) {
-                    let base = IVec3::new(spot.x, ground.column.height + 1, spot.y);
+                let base = IVec3::new(spot.x, ground.column.height + 1, spot.y);
+                let roll = chance * 100 / 256;
+                let tree = match &self.flora {
+                    Some(flora) => plant(&ground, roll, flora).map(|plant| Tree::evolved(plant, base, variation)),
+                    None => species(&ground, roll).map(|species| Tree::new(species, base, variation)),
+                };
+                if let Some(tree) = tree {
                     // Nothing grows in mid-air over a cave entrance.
                     let root = base - IVec3::Y;
                     let rock = self.geology.rock(&ground.column, root.y);
                     if caves.is_open(root, self.cave_roof(survey, spot.x, spot.y), rock) {
                         continue;
                     }
-                    Tree::new(species, base, variation)
-                        .build(|pos, block| chunk.grow(pos - origin, block));
+                    tree.build(|pos, block| chunk.grow(pos - origin, block));
                 }
             }
         }
@@ -563,24 +822,36 @@ fn decorate_caves(chunk: &mut Chunk, x: i32, z: i32, height: i32, drip: i32) {
     }
 }
 
+/// What grows somewhere if plants have evolved.
+fn plant(ground: &Ground, roll: i32, flora: &Flora) -> Option<Plant> {
+    let plant = flora.plant(ground.biome);
+    if ground.biome == Biome::Tundra {
+        // Only low shrubs, here and there.
+        let is_good = ground.cover.is_some_and(|cover| cover.top == Block::Grass) && ground.column.height > SEA_LEVEL;
+        return (is_good && !ground.column.is_flooded() && roll < 9).then_some(plant);
+    }
+    species(ground, (roll as f32 / plant.density) as i32).map(|_| plant)
+}
+
 /// What grows somewhere, if anything. `roll` is a random number below 100.
 fn species(ground: &Ground, roll: i32) -> Option<Species> {
     let cover = ground.cover?;
     if matches!(cover.top, Block::Salt | Block::Gravel | Block::Peat) {
         return None;
     }
-    if ground.column.height <= SEA_LEVEL || (cover.top == Block::Sand) != (ground.biome == Biome::Desert) {
+    if ground.column.is_flooded() || ground.column.height <= SEA_LEVEL || (cover.top == Block::Sand) != (ground.biome == Biome::Desert) {
         return None;
     }
     let (species, percent) = match ground.biome {
         Biome::Tundra => return None,
         Biome::Taiga => (Species::Pine, 60),
-        Biome::Grassland => (Species::Oak, 3),
+        // Along the water there are more of them.
+        Biome::Grassland => (Species::Oak, 3 + (24.0 * ground.column.damp) as i32),
         Biome::Forest => (Species::Oak, 70),
         // Cacti can't survive hard frosts.
         Biome::Desert if ground.temperature > 12.0 => (Species::Cactus, 6),
         Biome::Desert => return None,
-        Biome::Savanna => (Species::Oak, 5),
+        Biome::Savanna => (Species::Oak, 5 + (38.0 * ground.column.damp) as i32),
         Biome::Rainforest => (Species::Kapok, 88),
     };
     (roll < percent).then_some(species)
@@ -605,13 +876,16 @@ mod tests {
         Biome::Rainforest,
     ];
 
-    /// Saved worlds only store what changed, so the land under them must never move.
-    #[test]
-    fn old_worlds_keep_their_land() {
+    /// A number that changes if any block of some sample chunks does.
+    fn digest(edition: u32, age: f64) -> u64 {
         let digests: Vec<u64> = (0..120)
             .into_par_iter()
             .map(|i| {
-                let terrain = Terrain::new(if i % 2 == 0 { crate::SEED } else { 987_654 }, 1);
+                let seed = if i % 2 == 0 { crate::SEED } else { 987_654 };
+                let mut terrain = Terrain::new(seed, edition);
+                if age > 0.0 {
+                    terrain = terrain.aged(age);
+                }
                 let spot = IVec2::new(i * 37 % 101 - 50, i * 53 % 151 - 60);
                 let chunk = terrain.generate(spot);
                 (0..HEIGHT * SIZE)
@@ -622,10 +896,24 @@ mod tests {
                     })
             })
             .collect();
-        let digest = digests.into_iter().fold(0u64, |all, one| all.rotate_left(5) ^ one);
-        assert_eq!(digest, 15_565_686_551_385_188_275, "the land has changed");
+        digests.into_iter().fold(0u64, |all, one| all.rotate_left(5) ^ one)
     }
 
+    /// Saved worlds only store what changed, so the land under them must never move.
+    #[test]
+    fn old_worlds_keep_their_land() {
+        let found = [(1, 0.0), (2, 0.0), (2, 0.1), (2, 240.0), (3, 0.0), (3, 240.0)].map(|(edition, age)| digest(edition, age));
+        println!("digests: {found:?}");
+        let before = [
+            15_565_686_551_385_188_275,
+            10_805_975_062_950_063_622,
+            2_138_412_497_545_171_201,
+            4_003_945_883_879_474_333,
+            11_335_843_933_068_991_467,
+            13_460_282_506_872_534_986,
+        ];
+        assert_eq!(found, before, "the land has changed");
+    }
     #[test]
     fn every_new_rock_and_soil_forms_and_craters_hold_their_lava() {
         const KINDS: [Block; 12] = [
@@ -677,6 +965,54 @@ mod tests {
         let craters = results.iter().filter(|(_, lava)| *lava > 0).count();
         println!("{craters} chunks with crater lava");
         assert!(craters > 0);
+    }
+
+    #[test]
+    fn rivers_and_lakes_never_leak() {
+        let terrain = Terrain::new(crate::SEED, EDITION);
+        // High water, lakes, and gold in river beds, over a wide area.
+        let found: Vec<[usize; 3]> = (0..60 * 60)
+            .into_par_iter()
+            .map(|i| {
+                let place = IVec2::new(i % 60 - 30, i / 60 - 30) * 3;
+                let chunk = terrain.generate(place);
+                let survey = Survey::new(&terrain, place);
+                let [mut high, mut lakes, mut gold] = [0; 3];
+                for i in 0..SIZE * SIZE {
+                    let (x, z) = (i % SIZE, i / SIZE);
+                    let column = survey.column(survey.origin.x + x, survey.origin.y + z);
+                    if i % 97 == 0 {
+                        let alone = terrain.surface(survey.origin.x + x, survey.origin.y + z);
+                        assert_eq!(alone, column.height, "surveys disagree");
+                    }
+                    if !column.is_flooded() {
+                        continue;
+                    }
+                    high += (column.water > SEA_LEVEL) as usize;
+                    lakes += column.is_lake as usize;
+                    gold += (chunk.get(IVec3::new(x, column.height, z)) == Block::GoldOre) as usize;
+                    for y in column.height + 1..=column.water {
+                        let pos = IVec3::new(x, y, z);
+                        assert!(matches!(chunk.get(pos), Block::Water | Block::Ice), "a river has a hole");
+                        assert_ne!(chunk.get(pos - IVec3::Y), Block::Air, "it runs into a cave");
+                        for side in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
+                            let next = pos + side;
+                            if !(0..SIZE).contains(&next.x) || !(0..SIZE).contains(&next.z) || chunk.get(next) != Block::Air {
+                                continue;
+                            }
+                            // Only over the edge of a waterfall, and there's water below that.
+                            let fall = (0..y).rev().map(|y| chunk.get(next.with_y(y))).find(|&block| block != Block::Air);
+                            assert!(matches!(fall, Some(Block::Water | Block::Ice)), "it leaks at {place} {next}");
+                        }
+                    }
+                }
+                [high, lakes, gold]
+            })
+            .collect();
+        let total = |i: usize| found.iter().map(|found| found[i]).sum::<usize>();
+        let chunks = found.iter().filter(|found| found[0] > 0).count();
+        println!("{} columns of high water in {chunks} of 3600 chunks, {} in lakes, {} gold", total(0), total(1), total(2));
+        assert!(chunks > 100 && total(1) > 0);
     }
 
     #[test]
@@ -896,7 +1232,7 @@ mod tests {
     #[test]
     fn good_places_to_start_are_easy_to_find() {
         let clock = std::time::Instant::now();
-        let good = (0..300u32).filter(|i| Terrain::new(i * 7919 + 3, EDITION).is_good_start()).count();
+        let good = (0..300u32).into_par_iter().filter(|i| Terrain::new(*i * 7919 + 3, EDITION).is_good_start()).count();
         println!("{good} of 300 seeds have a good start, {:?} each", clock.elapsed() / 300);
         assert!(good >= 12);
     }
@@ -924,6 +1260,8 @@ mod tests {
                         let shade = 0.55 + (height - SEA_LEVEL) as f32 / 160.0;
                         let (color, shade) = if ground.column.is_barren() {
                             ([255, 40, 0], 1.0)
+                        } else if ground.column.is_flooded() {
+                            (if ground.column.is_lake { [90, 190, 255] } else { [60, 150, 255] }, 1.0)
                         } else if height <= SEA_LEVEL {
                             ([40, 100, 190], 1.0 - (SEA_LEVEL - height) as f32 / 70.0)
                         } else {

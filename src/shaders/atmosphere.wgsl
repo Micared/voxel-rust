@@ -136,6 +136,12 @@ fn clear_sky(direction: vec3<f32>) -> vec3<f32> {
     color += haze_color * haze * 0.6;
     // A red giant hardly has any blue light for the air to scatter.
     color *= mix(vec3<f32>(1.0), vec3<f32>(1.35, 0.4, 0.16), frame.star);
+    // On other planets the air has a colour of its own.
+    let own = dot(color, vec3<f32>(0.3, 0.5, 0.2)) * frame.air.rgb * 1.2;
+    color = mix(color, own, 0.8 * frame.leaves.w) * mix(vec3<f32>(1.0), frame.sunlight.rgb, 0.6);
+    // Without air, the sky is black even by day.
+    let left = mix(air_left(), frame.air.w, smoothstep(0.03, -0.16, direction.y));
+    color *= mix(0.0012, 1.0, left);
     // A closed layer of cloud hides all of that, and is brightest overhead.
     let overcast = frame.ambient * (0.95 + 0.25 * up);
     color = mix(color, overcast, frame.cloudiness * 0.95);
@@ -153,7 +159,7 @@ fn clear_sky(direction: vec3<f32>) -> vec3<f32> {
 }
 
 fn add_clouds(direction: vec3<f32>, sky: vec3<f32>) -> vec3<f32> {
-    if direction.y < 0.02 || frame.camera_position.y > CLOUD_HEIGHT - 5.0 {
+    if direction.y < 0.02 || frame.camera_position.y > CLOUD_HEIGHT - 5.0 || frame.heavens.w > 0.5 {
         return sky;
     }
     let distance = (CLOUD_HEIGHT - frame.camera_position.y) / direction.y;
@@ -237,7 +243,7 @@ fn cloud_density(p: vec3<f32>) -> f32 {
 // how much of the sky still shows through.
 fn deep_clouds(direction: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
     let eye = frame.camera_position;
-    if abs(direction.y) < 0.02 {
+    if abs(direction.y) < 0.02 || frame.heavens.w > 0.5 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     let base = cloud_base();
@@ -298,10 +304,11 @@ fn add_fog(color: vec3<f32>, position: vec3<f32>, daylight: f32) -> vec3<f32> {
     let offset = position - frame.camera_position;
     let distance = length(offset.xz);
     let end = frame.view_distance;
-    let haze = 1.0 - exp(-length(offset) * (0.0009 + 0.0065 * frame.precipitation + 0.006 * frame.menace));
+    let haze = air_left() * (1.0 - exp(-length(offset) * (0.0009 + 0.0065 * frame.precipitation + 0.006 * frame.menace)));
     let far = 1.0 - exp(-pow(distance / (end * 0.72), 3.0));
     let edge = smoothstep(end * 0.8, end * 0.97, distance);
-    let direction = normalize(vec3<f32>(offset.x, max(offset.y, 0.0) + 0.001, offset.z));
+    let above = smoothstep(290.0, 410.0, frame.camera_position.y);
+    let direction = normalize(vec3<f32>(offset.x, mix(max(offset.y, 0.0) + 0.001, offset.y, above), offset.z));
     let glow = max(daylight, smoothstep(80.0, 180.0, distance));
     let sky = clear_sky(direction);
     let hazy = mix(color, sky, max(haze, far) * glow);

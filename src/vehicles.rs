@@ -1,4 +1,4 @@
-//! Things to ride in: a buggy, a sailing boat and a plane. Whoever drives one works out where it
+//! Things to ride in: a buggy, a sailing boat, a plane and a rocket. Whoever drives one works out where it
 //! goes on their own computer, so that it responds at once. The host looks after all others.
 
 use std::f32::consts::{PI, TAU};
@@ -46,25 +46,31 @@ const LIFT_SPEED: f32 = 13.0;
 const STALL_SPEED: f32 = 9.5;
 const THRUST: f32 = 11.0;
 const DRAG: f32 = 0.0122;
+/// The rocket: its push, the fastest it climbs and comes down, and how high up space begins.
+const LIFTOFF: f32 = 32.0;
+const CLIMB_SPEED: f32 = 48.0;
+const DESCENT_SPEED: f32 = 8.5;
+pub const SPACE: f32 = 420.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Buggy,
     Boat,
     Plane,
+    Rocket,
 }
 
 impl Kind {
     /// In the order of their numbers in saved worlds, so new ones go at the end.
-    pub const ALL: [Kind; 3] = [Kind::Buggy, Kind::Boat, Kind::Plane];
+    pub const ALL: [Kind; 4] = [Kind::Buggy, Kind::Boat, Kind::Plane, Kind::Rocket];
 
     pub fn name(self) -> &'static str {
-        ["BUGGY", "BOAT", "PLANE"][self as usize]
+        ["BUGGY", "BOAT", "PLANE", "ROCKET"][self as usize]
     }
 
     /// What it's carried around as.
     pub fn kit(self) -> Block {
-        [Block::BuggyKit, Block::BoatKit, Block::PlaneKit][self as usize]
+        [Block::BuggyKit, Block::BoatKit, Block::PlaneKit, Block::RocketKit][self as usize]
     }
 
     pub fn of_kit(block: Block) -> Option<Self> {
@@ -80,6 +86,7 @@ impl Kind {
             Kind::Buggy => "W S AND A D TO DRIVE - SPACE IS THE HANDBRAKE - X TO GET OUT",
             Kind::Boat => "W S TO ROW - A D TO STEER - WIND FROM BEHIND HELPS - X TO GET OUT",
             Kind::Plane => "HOLD W FOR SPEED - THEN LOOK UP TO FLY - X TO GET OUT",
+            Kind::Rocket => "HOLD W TO CLIMB TO THE STARS - SPACE TO DRIFT WHERE YOU LOOK - X TO GET OUT",
         }
     }
 
@@ -89,6 +96,7 @@ impl Kind {
             Kind::Buggy => (0.8, 1.3),
             Kind::Boat => (0.7, 0.8),
             Kind::Plane => (0.7, 1.4),
+            Kind::Rocket => (0.6, 3.3),
         }
     }
 
@@ -98,6 +106,7 @@ impl Kind {
             Kind::Buggy => [Vec3::new(-0.3, 0.62, 0.2), Vec3::new(0.3, 0.62, 0.2)],
             Kind::Boat => [Vec3::new(0.0, 0.55, 0.7), Vec3::new(0.0, 0.55, -0.55)],
             Kind::Plane => [Vec3::new(0.0, 0.62, -0.15), Vec3::new(0.0, 0.62, 0.75)],
+            Kind::Rocket => [Vec3::new(0.0, 1.3, -0.1), Vec3::new(0.0, 1.0, 0.15)],
         }
     }
 }
@@ -113,6 +122,8 @@ pub struct Drive {
     pub look_pitch: f32,
     /// Whether the engine uses up fuel.
     pub burns: bool,
+    /// Whether a rocket stays where it is, while its driver looks at the star map.
+    pub hovers: bool,
 }
 
 /// What's worth keeping about a vehicle.
@@ -219,6 +230,7 @@ pub struct Vehicle {
     clock: f32,
     daylight: f32,
     light_timer: f32,
+    gravity: f32,
 }
 
 impl Vehicle {
@@ -248,6 +260,7 @@ impl Vehicle {
             clock: id as f32,
             daylight: 1.0,
             light_timer: 0.0,
+            gravity: 1.0,
         }
     }
 
@@ -301,6 +314,7 @@ impl Vehicle {
         match self.kind {
             Kind::Buggy => self.drive_buggy(space, drive, has_driver, dt),
             Kind::Boat => self.sail(space, drive, has_driver, wind, dt),
+            Kind::Rocket => self.lift_off(drive, has_driver, has_power, dt),
             Kind::Plane => {
                 self.fly(drive, has_driver, has_power, wind, dt);
                 let middle = (self.body.position + Vec3::Y * 0.5).floor().as_ivec3();
@@ -312,11 +326,12 @@ impl Vehicle {
                 }
             }
         }
-        if drive.burns {
+        if drive.burns && !drive.hovers {
             let use_of_fuel = match self.kind {
                 Kind::Buggy => drive.ahead.abs() / 480.0,
                 Kind::Boat => 0.0,
                 Kind::Plane => self.throttle / 420.0,
+                Kind::Rocket => self.throttle / 60.0,
             };
             self.fuel = (self.fuel - use_of_fuel * dt).max(0.0);
         }
@@ -324,7 +339,7 @@ impl Vehicle {
         let before = self.body.velocity;
         self.body.travel(space, before * dt, true);
         let lost = before - self.body.velocity;
-        if self.kind != Kind::Boat {
+        if !matches!(self.kind, Kind::Boat | Kind::Rocket) {
             self.settle(space, dt);
         }
         // Walls stop it dead, and hard landings go through the seat.
@@ -346,7 +361,7 @@ impl Vehicle {
             ground if ground.is_loose() => (10.0, 1.0),
             _ => (13.0, 0.6),
         };
-        self.body.velocity.y -= GRAVITY * dt;
+        self.body.velocity.y -= GRAVITY * self.gravity * dt;
         if is_wet {
             self.body.velocity *= (-2.5 * dt).exp();
         }
@@ -426,6 +441,26 @@ impl Vehicle {
         self.spin += drive.ahead * 3.6 * dt;
     }
 
+    /// Straight up on a pillar of fire, and down again on a small one.
+    fn lift_off(&mut self, drive: Drive, has_driver: bool, has_power: bool, dt: f32) {
+        if drive.hovers {
+            (self.throttle, self.body.velocity) = (0.3, Vec3::ZERO);
+            self.clock += dt;
+            return;
+        }
+        let goal = if has_driver && has_power && drive.ahead > 0.0 { 1.0 } else { 0.0 };
+        self.throttle = towards(self.throttle, goal, 1.4 * dt);
+        let climb = self.body.velocity.y + (LIFTOFF * self.throttle - GRAVITY * 0.5) * dt;
+        // It always keeps just enough for a soft landing.
+        self.body.velocity.y = climb.clamp(-DESCENT_SPEED, CLIMB_SPEED);
+        let drifts = drive.handbrake && has_driver && !self.body.on_ground;
+        let drift = if drifts { heading(drive.look_yaw, 0.0) * 11.0 } else { Vec3::ZERO };
+        let change = (drift - self.body.velocity.with_y(0.0)) * (1.0 - (-2.0 * dt).exp());
+        self.body.velocity += change;
+        self.yaw = (self.yaw + drive.turn * dt) % TAU;
+        self.clock += dt;
+    }
+
     fn fly(&mut self, drive: Drive, has_driver: bool, has_power: bool, wind: Vec2, dt: f32) {
         self.throttle = if has_driver && has_power {
             (self.throttle + drive.ahead * 0.8 * dt).clamp(0.0, 1.0)
@@ -440,7 +475,7 @@ impl Vehicle {
         let velocity = &mut self.body.velocity;
         *velocity += nose * THRUST * self.throttle * dt;
         *velocity -= *velocity * velocity.length() * DRAG * dt;
-        *velocity -= Vec3::Y * GRAVITY * 0.6 * (1.0 - lift) * dt;
+        *velocity -= Vec3::Y * GRAVITY * 0.6 * self.gravity * (1.0 - lift) * dt;
         // Climbing costs speed, and diving gives it back.
         *velocity -= nose * 9.0 * nose.y * lift * dt;
         // The air makes it go where the nose points.
@@ -522,7 +557,12 @@ impl Vehicle {
             Kind::Boat => (along * 0.6).min(3.6),
             Kind::Plane if self.riders[0].is_some() => 20.0 + along,
             Kind::Plane => along * 0.4,
+            Kind::Rocket => 0.0,
         };
+        if self.kind == Kind::Rocket {
+            self.clock += dt;
+            self.throttle = if self.body.velocity.y > 2.0 { 1.0 } else { 0.0 };
+        }
     }
 
     fn sight(&self, seats: [u8; 2]) -> Sight {
@@ -691,6 +731,32 @@ impl Vehicle {
                     light,
                 );
             }
+            Kind::Rocket => {
+                // Two boxes across each other look nearly round.
+                let turned = body * Mat4::from_rotation_y(PI / 4.0);
+                for place in [body, turned] {
+                    add(place, [-0.5, 0.62, -0.5], [0.5, 2.5, 0.5], Texture::Hull);
+                    add(place, [-0.4, 2.5, -0.4], [0.4, 2.9, 0.4], Texture::RedPaint);
+                    add(place, [-0.26, 2.9, -0.26], [0.26, 3.22, 0.26], Texture::RedPaint);
+                    add(place, [-0.3, 0.36, -0.3], [0.3, 0.62, 0.3], Texture::Casing);
+                }
+                add(body, [-0.05, 3.22, -0.05], [0.05, 3.6, 0.05], Texture::SteelMetal);
+                for side in 0..4 {
+                    let place = body * Mat4::from_rotation_y(PI / 2.0 * side as f32);
+                    add(place, [-0.05, 0.2, 0.5], [0.05, 1.05, 0.86], Texture::RedPaint);
+                    add(place, [-0.05, 0.0, 0.8], [0.05, 0.62, 1.12], Texture::RedPaint);
+                    // Round windows, more or less.
+                    add(place, [-0.21, 1.72, 0.6], [0.21, 2.14, 0.72], Texture::SteelMetal);
+                    add(place, [-0.15, 1.78, 0.62], [0.15, 2.08, 0.735], Texture::Ice);
+                }
+                if self.throttle > 0.03 {
+                    let flicker = 0.85 + 0.15 * (self.clock * 47.0).sin();
+                    for (wide, long, heat) in [(0.26, 1.7, 0.75), (0.15, 1.05, 1.0)] {
+                        let (a, b) = (Vec3::new(-wide, 0.4 - long * self.throttle * flicker, -wide), Vec3::new(wide, 0.4, wide));
+                        mesh.add_shape(body, a, b, [Texture::YellowPaint as u16; 6], light, heat);
+                    }
+                }
+            }
         }
     }
 }
@@ -741,6 +807,8 @@ pub struct Vehicles {
     /// How whoever plays here is known, and whether the host decides about everything.
     me: PeerId,
     is_guest: bool,
+    /// How strong gravity is here, compared to usual.
+    pub gravity: f32,
 }
 
 impl Vehicles {
@@ -750,6 +818,7 @@ impl Vehicles {
             next_id: 1,
             me: HOST,
             is_guest: false,
+            gravity: 1.0,
         };
         for parked in parked {
             vehicles.add(parked);
@@ -780,6 +849,11 @@ impl Vehicles {
         self.next_id += 1;
         self.list.push(Vehicle::new(self.next_id, parked));
         Some(self.next_id)
+    }
+
+    /// Puts one down that came along from somewhere else.
+    pub fn leave_at(&mut self, parked: Parked) {
+        self.add(parked);
     }
 
     /// Unfolds a new one on top of a block, or on the water there, with a full tank.
@@ -898,6 +972,7 @@ impl Vehicles {
             return crash;
         }
         for vehicle in &mut self.list {
+            vehicle.gravity = self.gravity;
             let driver = vehicle.riders[0];
             if driver == Some(self.me) {
                 crash = vehicle.simulate(space, Some(drive), wind, pull(vehicle.body.position), dt);
@@ -995,6 +1070,29 @@ mod tests {
     use crate::shape::WHOLE;
 
     const DT: f32 = 1.0 / 60.0;
+
+    #[test]
+    fn a_rocket_climbs_to_space_and_lands_softly() {
+        let mut rocket = Vehicle::new(1, Parked { kind: Kind::Rocket, position: Vec3::new(0.5, 1.02, 0.5), yaw: 0.0, fuel: 1.0 });
+        let climb = Drive { ahead: 1.0, burns: true, ..Drive::default() };
+        let mut seconds = 0.0;
+        while rocket.position().y < SPACE {
+            assert_eq!(rocket.simulate(&land, Some(climb), Vec2::ZERO, Vec3::ZERO, DT), 0.0);
+            seconds += DT;
+            assert!(seconds < 30.0, "it only got to {}", rocket.position());
+        }
+        println!("it takes {seconds} seconds to space, with {} fuel left", rocket.fuel);
+        assert!(rocket.fuel > 0.6);
+        let up = rocket.position();
+        for _ in 0..120 {
+            rocket.simulate(&land, Some(Drive { hovers: true, ..climb }), Vec2::ZERO, Vec3::ZERO, DT);
+        }
+        assert_eq!(rocket.position(), up);
+        for _ in 0..60 * 70 {
+            assert_eq!(rocket.simulate(&land, None, Vec2::ZERO, Vec3::ZERO, DT), 0.0, "that hurt");
+        }
+        assert!(rocket.position().y < 1.1, "{}", rocket.position());
+    }
 
     /// Flat ground up to 0. Beyond x = 40 it goes up a block at a time, and at x = 70 there's a
     /// wall. Everything south of z = 100 is sea.

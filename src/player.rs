@@ -35,6 +35,9 @@ const SINK_SPEED: f32 = 1.8;
 /// Speed for climbing out of water onto a shore.
 const CLIMB_SPEED: f32 = 7.0;
 
+/// How quickly someone turns over when gravity flips.
+const TURN_RATE: f32 = 7.0;
+
 /// How long one swing of the arm takes, in seconds.
 const SWING_TIME: f32 = 0.28;
 
@@ -63,6 +66,10 @@ pub struct Player {
     /// Whether a foot has just come down, and the speed of a fall that has just ended.
     has_stepped: bool,
     landing: Option<f32>,
+    /// How strongly gravity pulls, compared to usual, whichever way that is.
+    weight: f32,
+    /// How far the body has turned over, from 0 to 1.
+    turned: f32,
 }
 
 impl Player {
@@ -78,6 +85,8 @@ impl Player {
             swings: 0,
             has_stepped: false,
             landing: None,
+            weight: 1.0,
+            turned: 0.0,
         }
     }
 
@@ -89,6 +98,16 @@ impl Player {
     /// How fast a fall was that ended since the last time this was asked.
     pub fn take_landing(&mut self) -> Option<f32> {
         self.landing.take()
+    }
+
+    /// Changes how gravity pulls. A weight below zero pushes back.
+    pub fn bend_gravity(&mut self, weight: f32, is_upended: bool) {
+        (self.weight, self.body.is_upended) = (weight, is_upended);
+    }
+
+    /// How far the head is tipped over, in radians.
+    pub fn roll(&self) -> f32 {
+        self.turned * PI
     }
 
     pub fn velocity(&self) -> Vec3 {
@@ -121,7 +140,8 @@ impl Player {
     }
 
     pub fn eye(&self) -> Vec3 {
-        self.body.position + Vec3::Y * (EYE_HEIGHT - self.body.lag)
+        let (upright, upended) = (EYE_HEIGHT - self.body.lag, HEIGHT - EYE_HEIGHT + self.body.lag);
+        self.body.position + Vec3::Y * (upright + (upended - upright) * self.turned)
     }
 
     /// Starts swinging the arm, unless it's already swinging.
@@ -157,7 +177,7 @@ impl Player {
         self.seat = Some(yaw);
         self.swing = (self.swing - dt).max(0.0);
         self.body.position = position;
-        (self.body.velocity, self.body.lag) = (Vec3::ZERO, 0.0);
+        (self.body.velocity, self.body.lag, self.turned) = (Vec3::ZERO, 0.0, 0.0);
         (self.body.on_ground, self.effort, self.landing) = (false, 0.0, None);
     }
 
@@ -194,6 +214,13 @@ impl Player {
         }
         self.swing = (self.swing - dt).max(0.0);
         self.body.lag *= (-14.0 * dt).exp();
+        // Which way is down, and how far the body has got with turning that way.
+        let is_upended = self.body.is_upended && !self.is_flying;
+        let (down, goal) = if is_upended { (1.0, 1.0) } else { (-1.0, 0.0) };
+        self.turned += (goal - self.turned) * (1.0 - (-TURN_RATE * dt).exp());
+        if (goal - self.turned).abs() < 0.002 {
+            self.turned = goal;
+        }
         let block = |pos| space(pos).map(|(block, _)| block);
         // Wait for the ground to load instead of falling through it.
         if !self.body.is_loaded(space) {
@@ -206,8 +233,10 @@ impl Player {
             return;
         }
 
-        let right = camera.right();
-        let ahead = Vec3::new(right.z, 0.0, -right.x);
+        let (sin, cos) = camera.yaw().sin_cos();
+        let ahead = Vec3::new(sin, 0.0, -cos);
+        let side = if camera.is_upside_down() { -1.0 } else { 1.0 };
+        let right = Vec3::new(cos, 0.0, sin) * side;
         let blend = |rate: f32| 1.0 - (-rate * dt).exp();
         let waist = self.body.position + Vec3::Y * 0.7;
         let waist_block = waist.floor().as_ivec3();
@@ -225,7 +254,8 @@ impl Player {
                 Some((block, _)) => block.is_water(),
                 None => false,
             };
-        let below = (self.body.position - Vec3::Y * 0.1).floor().as_ivec3();
+        let sole = if is_upended { HEIGHT + 0.1 } else { -0.1 };
+        let below = (self.body.position + Vec3::Y * sole).floor().as_ivec3();
         let on_ice = self.body.on_ground && block(below) == Some(Block::Ice);
 
         if self.is_flying {
@@ -260,13 +290,15 @@ impl Player {
                 self.body.velocity.y += (target - self.body.velocity.y) * blend(6.0);
             } else {
                 if self.body.on_ground && input.up > 0.0 {
-                    self.body.velocity.y = JUMP_SPEED;
+                    // Where gravity is strong, it takes more to get up a single block.
+                    self.body.velocity.y = -down * JUMP_SPEED * self.weight.max(1.0).sqrt();
                 }
-                self.body.velocity.y = (self.body.velocity.y - GRAVITY * dt).max(-MAX_FALL_SPEED);
+                self.body.velocity.y = (self.body.velocity.y + down * self.weight * GRAVITY * dt)
+                    .clamp(-MAX_FALL_SPEED, MAX_FALL_SPEED);
             }
         }
 
-        let (was_on_ground, falling) = (self.body.on_ground, -self.body.velocity.y);
+        let (was_on_ground, falling) = (self.body.on_ground, down * self.body.velocity.y);
         let distance = self.body.velocity * dt;
         let bumped = self.body.travel(space, distance, !self.is_flying);
         if in_water && bumped && input.up > 0.0 && !self.is_flying {
@@ -307,7 +339,11 @@ impl Player {
     /// The same, added to other models.
     pub fn add_to(&self, mesh: &mut MeshData, camera: &Camera, daylight: f32) {
         let facing = self.seat.unwrap_or(camera.yaw());
-        let body = Mat4::from_translation(self.body.position) * Mat4::from_rotation_y(-facing);
+        let middle = Vec3::Y * (HEIGHT / 2.0);
+        let body = Mat4::from_translation(self.body.position + middle)
+            * Mat4::from_rotation_y(-facing)
+            * Mat4::from_rotation_z(-self.roll())
+            * Mat4::from_translation(-middle);
         // In a seat only the head turns, as far as a neck can.
         let turn = ((camera.yaw() - facing + PI).rem_euclid(TAU) - PI).clamp(-1.3, 1.3);
         // Something that hangs from a joint and swings forwards by `angle`.
@@ -328,7 +364,7 @@ impl Player {
         let head_joint = body
             * Mat4::from_translation(Vec3::Y * 1.36)
             * Mat4::from_rotation_y(-turn)
-            * Mat4::from_rotation_x(camera.pitch() * 0.8);
+            * Mat4::from_rotation_x(camera.pitch() * 0.8 * (1.0 - 2.0 * self.turned));
         mesh.add_box(
             head_joint,
             Vec3::new(-0.22, 0.0, -0.22),
@@ -412,7 +448,8 @@ impl Player {
     pub fn add_hand(&self, mesh: &mut MeshData, camera: &Camera, daylight: f32) {
         let view = Mat4::from_translation(camera.position)
             * Mat4::from_rotation_y(-camera.yaw())
-            * Mat4::from_rotation_x(camera.pitch());
+            * Mat4::from_rotation_x(camera.pitch())
+            * Mat4::from_rotation_z(-camera.roll());
         let chop = (self.swing / SWING_TIME * PI).sin();
         let bob = Vec3::new(self.stride.cos() * 0.4, self.stride.sin().abs(), 0.0) * self.effort * 0.014;
         let place = Vec3::new(0.27 - 0.1 * chop, -0.25 + 0.04 * chop, -0.42 - 0.07 * chop) - bob;
@@ -507,6 +544,39 @@ mod tests {
         assert!((player.body.position.y - 1.0).abs() < 0.01, "stopped at {}", player.body.position);
         assert!((player.body.position.x - (6.0 - HALF_WIDTH)).abs() < 0.01);
         assert!((player.eye().y - player.body.position.y - EYE_HEIGHT).abs() < 0.01);
+    }
+
+    #[test]
+    fn falls_up_and_walks_on_the_ceiling() {
+        // A room four blocks high, with a wall at x = 6.
+        let room = |pos: IVec3| {
+            let is_solid = pos.y < 0 || pos.y >= 4 || pos.x >= 6;
+            Some(if is_solid { (Block::Stone, WHOLE) } else { (Block::Air, 0) })
+        };
+        let go = |player: &mut Player, input: Input, frames: u32| {
+            for _ in 0..frames {
+                let camera = facing_x().rolled(player.roll());
+                player.update(&room, &camera, input, DT);
+                assert!(!player.body.is_blocked(&room));
+            }
+        };
+        let mut player = Player::new(Vec3::new(0.5, 0.01, 0.5));
+        player.bend_gravity(0.6, true);
+        go(&mut player, Input::default(), 120);
+        assert!(player.is_on_ground() && (player.position().y + HEIGHT - 4.0).abs() < 0.01);
+        assert!(player.take_landing().is_some() && player.roll() == PI);
+        assert!((4.0 - player.eye().y - EYE_HEIGHT).abs() < 0.01);
+        go(&mut player, Input { ahead: 1.0, ..Default::default() }, 180);
+        assert!((player.position().x - (6.0 - HALF_WIDTH)).abs() < 0.01, "stopped at {}", player.position());
+        // Right is the other way when hanging upside down.
+        let before = player.position().z;
+        go(&mut player, Input { right: 1.0, ..Default::default() }, 30);
+        assert!(player.position().z < before - 0.5);
+        go(&mut player, Input { up: 1.0, ..Default::default() }, 8);
+        assert!(player.position().y < 4.0 - HEIGHT - 0.5, "jumps away from the ceiling");
+        player.bend_gravity(1.0, false);
+        go(&mut player, Input::default(), 120);
+        assert!(player.is_on_ground() && player.position().y < 0.01 && player.roll() == 0.0);
     }
 
     #[test]

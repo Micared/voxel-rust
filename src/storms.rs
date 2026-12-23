@@ -198,6 +198,8 @@ pub struct Conditions {
     pub day_blur: f32,
     /// How far the sun has swollen into a red giant.
     pub star: f32,
+    /// What the sky and the plants look like on this planet.
+    pub scenery: crate::cosmos::Scenery,
     pub cloudiness: f32,
     pub precipitation: f32,
     /// How much of what falls is snow.
@@ -471,6 +473,9 @@ impl Storms {
     pub fn update(&mut self, world: &World, viewer: Vec3, time_of_day: f32, dt: f32) {
         self.conditions.day_blur = self.day_blur();
         self.conditions.star = world.planet().star();
+        self.conditions.scenery = world.planet().nature().scenery();
+        // Without air there's no weather, no matter what anyone wishes for.
+        let has_air = if world.planet().nature().is_airless() { 0.0 } else { 1.0 };
         // The air can't follow days this short, and stays as warm as it is on average.
         let time_of_day = if self.day_blur() > 0.5 { AVERAGE_TIME } else { time_of_day };
         self.clock += dt as f64;
@@ -502,13 +507,17 @@ impl Storms {
         self.update_tendency(viewer, time_of_day, dt);
         self.update_storm_view(viewer, dt);
         self.scan(world, viewer, time_of_day);
+        if has_air == 0.0 {
+            (self.conditions.wind, self.conditions.storm_strength, self.conditions.menace) = (Vec2::ZERO, 0.0, 0.0);
+            self.conditions.pressure = 0.0;
+        }
 
         let now = &mut self.conditions;
         let approach = |value: &mut f32, target: f32, rate: f32| {
             *value += (target - *value).clamp(-rate * dt, rate * dt);
         };
         // Without seas there's nothing for clouds to be made of.
-        let wet = if is_natural { world.planet().wetness() } else { 1.0 };
+        let wet = has_air * if is_natural { world.planet().wetness() } else { 1.0 };
         approach(&mut now.cloudiness, outlook.clouds * wet, 0.12);
         // Rain waits for the clouds to gather.
         let ready = smoothstep(0.35, 0.8, now.cloudiness);
@@ -537,12 +546,12 @@ impl Storms {
         let whiteout = snowfall * smoothstep(9.0, 18.0, wind);
         let mist = moisture::fog(now.vapour, temperature, self.steady_wind.length());
         let fog = (mist * (1.0 - 0.7 * now.precipitation)).max(whiteout * 0.9);
-        approach(&mut now.fog, fog, 0.05);
-        let ground = world.surface(viewer.x.floor() as i32, viewer.z.floor() as i32) as f32;
+        approach(&mut now.fog, fog * has_air, 0.05);
+        let ground = world.top(viewer.x.floor() as i32, viewer.z.floor() as i32) as f32;
         let base = ground.max(crate::geology::SEA_LEVEL as f32) + 3.0;
         now.fog_base += (base - now.fog_base) * (1.0 - (-0.5 * dt).exp());
         let dust = outlook.dustiness * smoothstep(9.0, 16.0, wind) * (1.0 - now.wetness);
-        approach(&mut now.dust, dust, 0.12);
+        approach(&mut now.dust, dust * has_air, 0.12);
         let heat = smoothstep(31.0, 42.0, temperature) * (1.0 - now.cloudiness);
         let is_day = smoothstep(0.24, 0.34, time_of_day) * (1.0 - smoothstep(0.7, 0.8, time_of_day));
         now.shimmer = heat * is_day;
@@ -814,7 +823,7 @@ impl Storms {
         for _ in 0..SCANS_PER_FRAME {
             let cell = IVec2::new(self.scan_step % SCAN_SIDE, self.scan_step / SCAN_SIDE);
             let at = (middle + (cell - SCAN_SIDE / 2).as_vec2()) * SCAN_CELL;
-            let ground = world.surface(at.x as i32, at.y as i32).max(SEA_LEVEL);
+            let ground = (world.rough_height(at) as i32).max(SEA_LEVEL);
             let point = Vec3::new(at.x, ground as f32, at.y);
             let place = self.look_around(world, point);
             let outlook = self.outlook(point, &place, time_of_day);

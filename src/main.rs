@@ -14,9 +14,12 @@ mod circuits;
 mod climate;
 mod commands;
 mod controls;
+mod cosmos;
+mod creatures;
 mod cyclones;
 mod disasters;
 mod eruptions;
+mod evolution;
 mod geology;
 mod heat;
 mod hotbar;
@@ -48,6 +51,7 @@ mod shots;
 mod sky;
 mod sound;
 mod spirits;
+mod starmap;
 mod storms;
 mod studio;
 mod terrain;
@@ -56,6 +60,7 @@ mod trees;
 mod vehicles;
 mod visibility;
 mod water;
+mod watershed;
 mod workshop;
 mod world;
 
@@ -88,7 +93,7 @@ use hud::{FrameCounter, Hud};
 use items::{Item, Need, Thing};
 use life::{Life, Survivor};
 use menu::{Choice, Menu};
-use mobs::{Herds, Kind, Mobs};
+use mobs::{Herds, Kind, Mobs, Spell};
 use net::Link;
 use pack::{Outcome, Screen};
 use party::{Action, Guest, Host, News, Peer, Stage, Waiting};
@@ -100,7 +105,8 @@ use save::{Save, Store};
 use scene::Moment;
 use shots::{Hit, Shots};
 use sound::{Ambience, Effect, Sound};
-use spirits::{Cap, MOST_HASTE, Spirit};
+use spirits::{Cap, MOST_HASTE, Power, Spirit};
+use starmap::StarMap;
 use storms::{Forecast, Storms};
 use terrain::{EDITION, Terrain};
 use water::LAKE_LEVEL;
@@ -121,6 +127,15 @@ const DAY_LENGTH: f32 = 1200.0;
 const FAST_FORWARD: f32 = 80.0;
 /// Time of day at the start, where 0.25 is sunrise and 0.5 is noon.
 const START_TIME: f32 = 0.34;
+/// How much is left of the player's weight near a spirit of gravity, and while falling up.
+const LIGHT: f32 = 0.35;
+const UPWARDS: f32 = 0.5;
+/// How far up into the open sky one can fall, in blocks.
+const SKY_FLOOR: f32 = 26.0;
+/// How far spirits reach, how high creatures float, and how slow the stillest ones are.
+const SPELL_REACH: f32 = 18.0;
+const FLOATS_AT: f32 = 2.5;
+const STILLEST: f32 = 0.03;
 /// The sunrise that a spirit burns out in.
 const DAWN: f32 = 0.26;
 /// How far the camera stays from the player when looking from outside, in blocks.
@@ -301,6 +316,9 @@ struct App {
     /// The spirit that's here, and which one to call next, of those from mods.
     spirit: Option<Spirit>,
     spirit_choice: usize,
+    /// Whether this player falls up, and whether the next landing is a soft one.
+    is_upended: bool,
+    is_cushioned: bool,
     /// How far spirits may speed up time, until the game closes.
     speed_cap: Cap,
     passage: Passage,
@@ -313,6 +331,9 @@ struct App {
     view_on_foot: View,
     /// The screen for wiring up a logic board, while it's open, and the last design that was copied.
     workshop: Option<Workshop>,
+    /// The screen for choosing a planet, while it's open, and whether a rocket is up in space.
+    starmap: Option<StarMap>,
+    was_up: bool,
     /// The controls don't know about this while a screen is open.
     is_shift_down: bool,
     design: Option<Board>,
@@ -367,7 +388,8 @@ impl App {
 
     /// The start of a session in a world.
     fn playing(store: Store, save: Save) -> Self {
-        let world = World::with_changes(save.seed, save.edition, save.changes).aged(save.history.age);
+        let world = World::with_changes(save.seed, save.edition, save.changes).on(save.history.address, save.history.age);
+        let land_seed = world.land_seed();
         let mut player = Player::new(save.position);
         player.is_flying = save.is_flying;
         let eye = player.eye();
@@ -399,14 +421,18 @@ impl App {
             disasters: Disasters::new(save.seed ^ save.time_of_day.to_bits()),
             spirit: None,
             spirit_choice: 0,
+            is_upended: false,
+            is_cushioned: false,
             speed_cap: Cap::On,
             passage: Passage::new(save.history.eras),
-            mobs: Mobs::new(save.seed, save.herds),
+            mobs: Mobs::new(land_seed, save.herds),
             vehicles: Vehicles::new(save.vehicles),
             ride: None,
             last_place: Vec3::ZERO,
             view_on_foot: View::Eyes,
             workshop: None,
+            starmap: None,
+            was_up: false,
             is_shift_down: false,
             design: None,
             reader: Reader::new(),
@@ -510,6 +536,7 @@ impl App {
         if self.menu.is_some() {
             return;
         }
+        let before = self.world.planet().nature().address;
         let mut stage = Stage {
             world: &mut self.world,
             mobs: &mut self.mobs,
@@ -562,7 +589,13 @@ impl App {
                     self.shots.throw(from, velocity, Kind::Slinger.strength());
                 }
                 News::Say(name, text) => self.chat.hear(&name, &text),
-                News::Land(_) => self.feel_new_land(),
+                News::Land(address, _) => {
+                    self.feel_new_land();
+                    if address != before {
+                        // Everyone lands in the same place.
+                        self.passage.hold = Some(self.world.start() + Vec3::new(1.5, 0.1, 0.5));
+                    }
+                }
                 News::Tell(text) => {                    let has_code = self.host.as_ref().is_some_and(|host| {
                         host.invitation().is_some_and(|invitation| text.starts_with(&invitation))
                     });
@@ -600,9 +633,9 @@ impl App {
             return;
         }
         if let Some(spirit) = &mut self.spirit {
-            let name = spirit.name();
+            let farewell = spirit.farewell();
             spirit.send_away();
-            self.tell(&format!("{name} LETS TIME GO"));
+            self.tell(&farewell);
             return;
         }
         let known = mods::spirits();
@@ -619,7 +652,7 @@ impl App {
             return;
         }
         let spirit = Spirit::new(design, self.camera.position + self.camera.forward() * 2.0);
-        let message = format!("{} IS HERE - TIME IS SPEEDING UP", spirit.name());
+        let message = spirit.greeting();
         self.shout(News::Tell(message.clone()));
         self.message = (message, MESSAGE_TIME);
         self.play(Effect::Glass, 0.35, 0.5);
@@ -690,7 +723,66 @@ impl App {
         spirit.update(eye + way.normalize() * (far - 0.5).max(0.5), dt);
         if spirit.is_gone() {
             self.spirit = None;
+        } else if spirit.is_spent() {
+            let farewell = spirit.farewell();
+            spirit.send_away();
+            self.tell(&farewell);
         }
+    }
+
+    /// Falls the other way, with a spirit of gravity around.
+    fn flip_gravity(&mut self) {
+        if self.spirit.as_ref().and_then(Spirit::gift) != Some(Power::Gravity) {
+            self.tell("THAT TAKES A SPIRIT OF GRAVITY");
+        } else if self.ride.is_some() || self.player.is_flying {
+            self.tell("NOT WHILE YOU RIDE OR FLY");
+        } else {
+            self.is_upended = !self.is_upended;
+            self.play(Effect::Glass, 0.25, if self.is_upended { 0.7 } else { 0.45 });
+            self.tell(if self.is_upended { "UP IS DOWN" } else { "DOWN IS DOWN AGAIN" });
+        }
+    }
+
+    /// Lets the spirit that's here work on the player and on the creatures around.
+    fn feel_spirit(&mut self, dt: f32) {
+        let gift = self.spirit.as_ref().and_then(Spirit::gift);
+        let strength = self.spirit.as_ref().map_or(0.0, Spirit::power);
+        let is_light = gift == Some(Power::Gravity) && !self.is_dead() && self.ride.is_none();
+        self.is_upended &= is_light && !self.player.is_flying;
+        self.is_cushioned |= is_light;
+        let feet = self.player.position();
+        let spot = feet.floor().as_ivec3();
+        let ground = self.world.top(spot.x, spot.z) as f32;
+        let mut weight = self.world.planet().nature().gravity * if is_light { LIGHT } else { 1.0 };
+        if self.is_upended {
+            // Out in the open, one hangs in the air instead of falling on forever.
+            let top = ground + SKY_FLOOR;
+            weight = UPWARDS * ((top - feet.y) / 6.0).clamp(-1.0, 1.0);
+            if feet.y > top - 8.0 {
+                let climb = self.player.velocity().y;
+                self.player.push(Vec3::Y * -climb * 2.5, dt);
+            }
+        }
+        self.player.bend_gravity(weight, self.is_upended);
+        // Creatures float above the ground, and not up where the player hangs.
+        let middle = feet.with_y(feet.y.min(ground));
+        let (lift, pace) = match gift {
+            Some(Power::Gravity) if self.is_upended => (Some(FLOATS_AT), 1.0),
+            Some(Power::Stillness) => (None, 1.0 - (1.0 - STILLEST) * strength),
+            _ => return self.mobs.set_spell(None),
+        };
+        self.mobs.set_spell(Some(Spell { middle, reach: SPELL_REACH, lift, pace }));
+    }
+
+    /// The speed of a landing that hurts, unless a spirit of gravity softened it.
+    fn cushion(&mut self, landing: Option<f32>) -> Option<f32> {
+        let felt = landing.filter(|_| !self.is_cushioned);
+        // Standing on a ceiling isn't the end of it.
+        let is_held = self.is_upended || self.spirit.as_ref().and_then(Spirit::gift) == Some(Power::Gravity);
+        if !is_held && (self.player.is_on_ground() || self.was_wet || self.player.is_flying) {
+            self.is_cushioned = false;
+        }
+        felt
     }
 
     fn update_disasters(&mut self, feet: Vec3, ears: &Camera, dt: f32) {
@@ -867,12 +959,14 @@ impl App {
             look_yaw: self.camera.yaw(),
             look_pitch: self.camera.pitch(),
             burns: self.survivor.is_on,
+            hovers: self.starmap.is_some(),
         };
+        self.vehicles.gravity = self.world.planet().nature().gravity;
         let wind = self.storms.conditions().wind;
         let (world, disasters) = (&self.world, &self.disasters);
         let pull = |position: Vec3| {
             let spot = position.floor().as_ivec3();
-            disasters.push(position, world.surface(spot.x, spot.z).max(SEA_LEVEL) as f32)
+            disasters.push(position, world.top(spot.x, spot.z) as f32)
         };
         let (space, daylight) = (|pos| world.space(pos), |point| world.daylight(point));
         let crash = self.vehicles.update(&space, &daylight, drive, wind, pull, dt);
@@ -946,7 +1040,9 @@ impl App {
         let feet = self.player.position();
         let is_running = self.player.velocity().with_y(0.0).length() > 5.5;
         let is_underwater = self.world.is_underwater(self.camera.position);
-        let drowning = self.survivor.life.update(is_running, is_underwater, dt);
+        // On a planet without air, only a helmet helps.
+        let is_airless = self.world.planet().nature().is_airless() && self.player.gear.armor[0].is_none();
+        let drowning = self.survivor.life.update(is_running, is_underwater || is_airless, dt);
         self.hurt(drowning, "YOU RAN OUT OF AIR");
         if self.world.is_in_lava(feet + Vec3::Y * 0.1) || self.world.is_in_lava(feet + Vec3::Y * 0.9) {
             self.hurt(LAVA_DAMAGE * dt, "THE LAVA GOT YOU");
@@ -1415,7 +1511,11 @@ impl App {
             chambers: self.eruptions.chambers(),
             survivor: self.survivor.clone(),
             vehicles: self.vehicles.parked(),
-            history: History { age: self.world.planet().age(), eras: self.passage.eras.clone() },
+            history: History {
+                address: self.world.planet().nature().address,
+                age: self.world.planet().age(),
+                eras: self.passage.eras.clone(),
+            },
         }
     }
 
@@ -1438,10 +1538,10 @@ impl App {
                 Kind::Cow => (Effect::Moo, 0.5, 14.0),
                 Kind::Sheep => (Effect::Baa, 0.4, 13.0),
                 Kind::Hen => (Effect::Cluck, 0.32, 8.0),
-                Kind::Bee | Kind::Fish => (Effect::Buzz, 0.14, 3.0),
                 Kind::Gloam => (Effect::Gloam, 0.4, 13.0),
                 Kind::Slinger => (Effect::Slinger, 0.45, 12.0),
                 Kind::Crawler => (Effect::Crawler, 0.35, 10.0),
+                _ => (Effect::Buzz, 0.14, 3.0),
             };
             self.play_at(effect, volume, reach, at, ears);
         }
@@ -1453,10 +1553,13 @@ impl App {
             self.play(Effect::Splash, (fall / 14.0).clamp(0.15, 0.7), 1.0);
         }
         self.was_wet = is_wet;
-        let ground = self.world.footing(feet);
+        // The soles are up at the ceiling when gravity is flipped.
+        let sole = if self.is_upended { feet + Vec3::Y * 2.0 } else { feet };
+        let ground = self.world.footing(sole);
         let landing = self.player.take_landing();
         let has_stepped = self.player.take_step();
-        self.hurt(landing.map_or(0.0, life::fall_damage), "YOU HIT THE GROUND TOO HARD");
+        let felt = self.cushion(landing);
+        self.hurt(felt.map_or(0.0, life::fall_damage), "YOU HIT THE GROUND TOO HARD");
         if let Some(ground) = ground {
             if let Some(speed) = landing {
                 self.play(Effect::step(ground), (speed / 20.0).clamp(0.25, 0.8), 0.8);
@@ -1555,7 +1658,9 @@ impl App {
     fn describe_air(&self, camera: &Camera) -> String {
         let (weather, height) = (self.storms.conditions(), camera.position.y);
         let pressure = if self.world.is_underwater(camera.position) {
-            air::under_water(weather.pressure, SEA_LEVEL as f32 + LAKE_LEVEL - height)
+            let spot = camera.position.floor().as_ivec3();
+            let level = self.world.top(spot.x, spot.z).max(SEA_LEVEL) as f32 + LAKE_LEVEL;
+            air::under_water(weather.pressure, (level - height).max(0.0))
         } else {
             air::at_height(weather.pressure, height)
         };
@@ -1618,7 +1723,7 @@ impl App {
     fn toggle_inventory(&mut self) {
         self.is_inventory_open = !self.is_inventory_open;
         if !self.is_inventory_open {
-            self.workshop = None;
+            (self.workshop, self.starmap) = (None, None);
             self.put_back();
             self.capture_mouse();
             return;
@@ -1638,14 +1743,43 @@ impl App {
         }
     }
 
+    /// Opens or closes the map of the stars.
+    fn toggle_star_map(&mut self) {
+        let was_open = self.starmap.is_some();
+        self.toggle_inventory();
+        if !was_open {
+            // This isn't about the things in the pack.
+            self.put_back();
+            self.starmap = Some(StarMap::open(self.seed, self.world.planet().nature().address));
+        }
+    }
+
     /// The block in the inventory that the mouse points at.
     fn pointed_block(&self) -> Option<Block> {
-        let is_shown = self.is_inventory_open && self.screen.is_none() && self.workshop.is_none();
+        let is_shown = self.is_inventory_open && self.screen.is_none() && self.workshop.is_none() && self.starmap.is_none();
         let renderer = self.renderer.as_ref().filter(|_| is_shown)?;
         inventory::block_at(&Hud::new(renderer.size()), self.mouse, self.inventory_row)
     }
 
     fn click_inventory(&mut self, is_right: bool) {
+        if let (Some(map), Some(renderer)) = (&mut self.starmap, &self.renderer) {
+            if is_right {
+                return;
+            }
+            let target = map.press(&Hud::new(renderer.size()), self.mouse);
+            self.play(Effect::Click, 0.25, 1.1);
+            if let Some(address) = target {
+                match self.travel(address) {
+                    Ok(_) if self.is_inventory_open => {
+                        self.toggle_inventory();
+                        self.play(Effect::Glass, 0.3, 0.5);
+                    }
+                    Ok(_) => {}
+                    Err(problem) => self.tell(&problem),
+                }
+            }
+            return;
+        }
         if let (Some(shop), Some(renderer)) = (&mut self.workshop, &self.renderer) {
             if let Some(board) = self.world.board_at(shop.pos) {
                 let hud = Hud::new(renderer.size());
@@ -1793,6 +1927,8 @@ impl App {
                 self.message = (message, MESSAGE_TIME);
             }
             KeyCode::KeyJ if !self.is_inventory_open => self.call_spirit(),
+            KeyCode::KeyU if !self.is_inventory_open => self.flip_gravity(),
+            KeyCode::KeyP if !self.is_inventory_open || self.starmap.is_some() => self.toggle_star_map(),
             KeyCode::KeyV => self.view = self.view.next(),
             KeyCode::F3 => self.shows_frame_rate = !self.shows_frame_rate,
             KeyCode::KeyR if self.guest.is_some() => {
@@ -1839,7 +1975,7 @@ impl App {
         let most = if self.ride.is_some() { RIDE_VIEW_FROM } else { VIEW_FROM };
         let distance = self.world.clear_distance(eye, away, most).max(0.1);
         let position = eye + away * distance;
-        Camera::looking_at(position, eye)
+        Camera::looking_at(position, eye).rolled(self.camera.roll())
     }
 
     fn update_title(&self) {
@@ -1894,11 +2030,17 @@ impl App {
         }
         let feet = self.player.position();
         let spot = feet.floor().as_ivec3();
-        let ground = self.world.surface(spot.x, spot.z).max(SEA_LEVEL) as f32;
+        let ground = self.world.top(spot.x, spot.z) as f32;
         self.player.push(self.disasters.push(feet, ground), dt);
         let input = if self.is_dead() { Default::default() } else { self.controls.input() };
         self.player.gear = self.gear();
+        self.feel_spirit(dt);
         let is_riding = self.update_vehicles(input, dt);
+        let is_up = self.is_in_space() && feet.y > vehicles::SPACE;
+        if is_up && !self.was_up && self.guest.is_none() && !self.is_inventory_open {
+            self.toggle_star_map();
+        }
+        self.was_up = is_up;
         if !is_riding {
             let world = &self.world;
             // Someone in a hurry takes more steps, not longer ones.
@@ -1908,6 +2050,7 @@ impl App {
             }
         }
         self.camera.position = self.player.eye();
+        self.camera = self.camera.clone().rolled(self.player.roll());
         if self.use_vehicle() {
             // That's all for this click.
         } else if self.survivor.is_on {
@@ -2031,6 +2174,7 @@ impl App {
         if is_livable && (self.guest.is_none() || self.menu.is_some()) {
             let others = self.host.iter().flat_map(Host::peers).map(Peer::position);
             let players: Vec<Vec3> = [feet].into_iter().chain(others).collect();
+            self.mobs.set_tempo(self.storms.day_speed());
             self.mobs.set_danger(self.survivor.is_on && self.menu.is_none(), self.is_dark());
             self.mobs.update(&self.world, &players, rests, dt);
             for (i, damage, from) in self.mobs.take_blows() {
@@ -2074,6 +2218,9 @@ impl App {
             .world
             .inspect(self.camera.position, self.camera.forward());
         let reading = self.world.reading(self.camera.position, self.camera.forward());
+        let seen = self.world.clear_distance(self.camera.position, self.camera.forward(), 26.0);
+        let creature = self.mobs.describe(self.camera.position, self.camera.forward(), seen);
+        let travel_problem = self.travel_problem();
         let is_in_lava = self.world.is_in_lava(camera.position);
         let air = self.describe_air(&camera);
         let [sky, damp] = self.describe_weather(&camera);
@@ -2145,7 +2292,9 @@ impl App {
             for (i, line) in [&sky, &damp, &air, &cause].into_iter().enumerate() {
                 hud.text(Vec2::new(5.0, 15.0 + 10.0 * i as f32) * scale, scale, line);
             }
-            if let Some((block, temperature)) = looking_at {
+            if let Some(text) = &creature {
+                hud.text(Vec2::new(5.0, 55.0) * scale, scale, text);
+            } else if let Some((block, temperature)) = looking_at {
                 let text = match &reading {
                     Some(reading) => format!("{} - {reading}", hotbar::name(block)),
                     None => format!("{} {temperature:.0} C", hotbar::name(block)),
@@ -2161,6 +2310,8 @@ impl App {
             screen.draw(&self.survivor.pack, self.hotbar.selected(), &mut hud, self.mouse);
         } else if let (Some(shop), Some(Some(board))) = (&self.workshop, &wired) {
             shop.draw(board, &mut hud, self.mouse);
+        } else if let Some(map) = &self.starmap {
+            map.draw(&mut hud, self.mouse, travel_problem);
         } else if self.is_inventory_open {
             inventory::draw(&mut hud, self.mouse, self.inventory_row);
         }
@@ -2173,7 +2324,7 @@ impl App {
             menu.draw(&mut hud, self.mouse);
         } else {
             let survivor = Some(&self.survivor).filter(|survivor| survivor.is_on);
-            if self.screen.is_none() && self.workshop.is_none() {
+            if self.screen.is_none() && self.workshop.is_none() && self.starmap.is_none() {
                 self.hotbar.draw_with(&mut hud, note, survivor);
             }
             if self.message.1 > 0.0 {
@@ -2480,6 +2631,42 @@ mod tests {
         assert!(app.speed_cap == Cap::On);
     }
 
+    #[test]
+    fn gravity_flips_and_lets_one_down_gently() {
+        let (mut app, _) = survivor_in_the_air();
+        // Nobody has looked yet whether there's any water.
+        app.was_wet = false;
+        app.key_pressed(KeyCode::KeyU);
+        assert!(!app.is_upended, "there's no spirit yet");
+        let design = spirits::Design { power: Power::Gravity, ..spirits::sample() };
+        app.spirit = Some(Spirit::new(design, app.player.position()));
+        let run = |app: &mut App, frames: u32| {
+            for _ in 0..frames {
+                app.update_spirit(DT);
+                app.feel_spirit(DT);
+                let world = &app.world;
+                app.player.update(&|pos| world.space(pos), &app.camera, Default::default(), DT);
+                app.camera = app.camera.clone().rolled(app.player.roll());
+                app.camera.position = app.player.eye();
+                let landing = app.player.take_landing();
+                assert!(app.cushion(landing).is_none(), "that landing hurt");
+            }
+        };
+        run(&mut app, 30);
+        app.player.place(app.player.position() - Vec3::Y * 20.0);
+        let start = app.player.position().y;
+        app.key_pressed(KeyCode::KeyU);
+        assert!(app.is_upended);
+        run(&mut app, 600);
+        let highest = app.player.position().y;
+        println!("fell up from {start} to {highest}");
+        assert!(app.camera.is_upside_down() && highest != start);
+        // The spirit leaves by itself, and then it's down again.
+        run(&mut app, 1800);
+        assert!(app.spirit.is_none() && !app.is_upended && app.camera.roll() == 0.0);
+        assert!(app.player.position().y < highest && app.player.is_on_ground());
+    }
+
     /// Someone in survival on a small stone platform high up, looking at a block ahead.
     fn survivor_in_the_air() -> (App, IVec3) {
         let mut save = new_save(SEED);
@@ -2488,11 +2675,12 @@ mod tests {
         let feet = app.player.position() + Vec3::Y * 40.0;
         let below = feet.floor().as_ivec3() - IVec3::Y;
         let started = Instant::now();
-        // What's in front may be in the next chunk.
-        while app.world.block(below - IVec3::Z * 3).is_none()
+        // What's around may be in the next chunk.
+        let around = [IVec3::new(-8, 0, -8), IVec3::new(8, 0, -8), IVec3::new(-8, 0, 8), IVec3::new(8, 0, 8)];
+        while around.iter().any(|offset| app.world.block(below + *offset).is_none())
             || !app.world.place_at(below, Block::Stone, |_| false)
         {
-            assert!(started.elapsed() < Duration::from_secs(30), "the land never loaded");
+            assert!(started.elapsed() < Duration::from_secs(120), "the land never loaded");
             app.world.update(feet, DT);
             std::thread::sleep(Duration::from_millis(1));
         }

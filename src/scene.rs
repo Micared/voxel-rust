@@ -131,6 +131,10 @@ struct FrameUniform {
     tornado_look: Vec4,
     surge: Vec4,
     surge_look: Vec4,
+    sunlight: Vec4,
+    air: Vec4,
+    leaves: Vec4,
+    heavens: Vec4,
 }
 
 /// Matches `Cascade` in shadow.wgsl.
@@ -570,6 +574,10 @@ impl Scene {
             tornado_look: weather.tornado_look,
             surge: weather.surge,
             surge_look: weather.surge_look,
+            sunlight: weather.scenery.sunlight,
+            air: weather.scenery.air,
+            leaves: weather.scenery.leaves,
+            heavens: weather.scenery.heavens,
         };
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame));
 
@@ -1513,6 +1521,46 @@ mod tests {
         }
     }
 
+    /// Takes pictures of land that water has shaped.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_water_pictures() {
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        let terrain = crate::terrain::Terrain::new(crate::SEED, crate::terrain::EDITION);
+        let clock = Instant::now();
+        let sights = terrain.sights();
+        println!("found the sights in {:?}", clock.elapsed());
+        for (name, place) in sights {
+            println!("{name}: {place}");
+            let place = place.as_vec3();
+            let clock = Instant::now();
+            let mut last_change = Instant::now();
+            while last_change.elapsed() < Duration::from_millis(900) {
+                for update in world.update(place, 0.0) {
+                    last_change = Instant::now();
+                    match update {
+                        MeshUpdate::Upload(pos, mesh) => scene.upload_chunk(&device, pos, &mesh),
+                        MeshUpdate::Remove(pos) => scene.remove_chunk(pos),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            println!("loaded in {:?}", clock.elapsed());
+            let away = match name { "waterfall" => 26.0, "range" => 190.0, _ => 80.0 };
+            for (side, offset) in [("a", Vec3::new(-0.7, 0.5, 0.7)), ("b", Vec3::new(0.8, 0.75, -0.6))] {
+                let from = place + offset * away;
+                let from = from.with_y(from.y.max(world.surface(from.x as i32, from.z as i32) as f32 + 12.0));
+                let camera = Camera::looking_at(from, place);
+                let moment = Moment { camera: &camera, time: 20.0, time_of_day: 0.42, underwater: false, weather: Conditions::default() };
+                for _ in 0..5 {
+                    take_picture(&device, &queue, &mut scene, &moment, &folder.join(format!("water {name} {side}.bmp")));
+                }
+            }
+        }
+    }
+
     /// Takes portraits of every animal, and pictures of an eruption from start to finish.
     #[test]
     #[ignore = "writes files and needs a graphics card"]
@@ -2022,6 +2070,122 @@ mod tests {
         take_picture(&device, &queue, &mut scene, &moment, &folder.join("signal board.bmp"));
     }
 
+    /// Takes portraits of what has evolved, and pictures of other planets.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_galaxy_pictures() {
+        use crate::{
+            cosmos::{self, Address, Class},
+            evolution::{Life, Zone},
+            mesh::MeshData,
+            mobs::{Herds, Kind, Mobs},
+            planet::Planet,
+            starmap::StarMap,
+            vehicles::{self, Parked, Vehicles},
+        };
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        let stage = world.start() + Vec3::Y * 30.0;
+        let living = cosmos::living(crate::SEED, Address::default());
+        let shoot = |scene: &mut Scene, from: Vec3, to: Vec3, name: &str, time_of_day: f32, weather: Conditions| {
+            let moment = Moment { camera: &Camera::looking_at(from, to), time: 20.0, time_of_day, underwater: false, weather };
+            // Distant shadows only get redrawn every few frames.
+            for _ in 0..5 {
+                take_picture(&device, &queue, scene, &moment, &folder.join(name).with_extension("bmp"));
+            }
+        };
+
+        // Everything from one planet, in rows by climate.
+        for (name, planet) in [
+            ("life home", Planet::new(0.0)),
+            ("life home later", Planet::new(300.0)),
+            ("life other", Planet::of(crate::SEED, living[2].address, 0.0)),
+        ] {
+            let seed = if planet.nature().address.is_home() { crate::SEED } else { planet.nature().seed };
+            let life = Life::new(seed, planet);
+            let mut mobs = Mobs::new(crate::SEED, Herds::default());
+            let kinds = [Kind::Beast, Kind::Critter, Kind::Flier, Kind::Stalker, Kind::Spitter];
+            for (row, zone) in Zone::ALL.into_iter().enumerate() {
+                for (column, kind) in kinds.into_iter().enumerate() {
+                    let genes = life.find(kind, zone).unwrap().genes;
+                    let spot = stage + Vec3::new(column as f32 * 2.7, -(row as f32) * 0.9, row as f32 * -3.2);
+                    mobs.add_with(kind, genes, spot, 2.3, false);
+                }
+            }
+            for (i, (kind, zone)) in [(Kind::Swimmer, Zone::Cold), (Kind::Swimmer, Zone::Hot), (Kind::Lurker, Zone::Mild)].into_iter().enumerate() {
+                let genes = life.find(kind, zone).unwrap().genes;
+                mobs.add_with(kind, genes, stage + Vec3::new(13.6, -0.9 * i as f32, -3.2 * i as f32), 2.3, false);
+            }
+            scene.set_animals(&device, &mobs.mesh(stage));
+            let middle = stage + Vec3::new(6.6, -0.8, -4.2);
+            shoot(&mut scene, middle + Vec3::new(0.0, 6.2, 11.0), middle, name, 0.42, Conditions::default());
+            let close = stage + Vec3::new(1.4, 0.8, -1.6);
+            shoot(&mut scene, close + Vec3::new(3.4, 1.6, 4.0), close, &format!("{name} close"), 0.42, Conditions::default());
+        }
+        scene.set_animals(&device, &MeshData::default());
+
+        // The star map, and a rocket on its way there.
+        let mut hud = crate::hud::Hud::new(SIZE);
+        StarMap::open(crate::SEED, Address::default()).draw(&mut hud, Vec2::ZERO, None);
+        scene.set_hud(&device, &hud.vertices);
+        shoot(&mut scene, stage, stage + Vec3::X, "star map", 0.42, Conditions::default());
+        scene.set_hud(&device, &[]);
+        let ground = world.start();
+        let mut vehicles = Vehicles::new(vec![Parked { kind: vehicles::Kind::Rocket, position: ground, yaw: 0.4, fuel: 1.0 }]);
+        let mut mesh = MeshData::default();
+        vehicles.add_to(&mut mesh, ground);
+        scene.set_animals(&device, &mesh);
+        shoot(&mut scene, ground + Vec3::new(4.5, 3.0, -5.0), ground + Vec3::Y * 1.7, "rocket", 0.42, Conditions::default());
+        vehicles = Vehicles::new(vec![Parked { kind: vehicles::Kind::Rocket, position: ground.with_y(415.0), yaw: 0.4, fuel: 1.0 }]);
+        let mut mesh = MeshData::default();
+        vehicles.add_to(&mut mesh, ground.with_y(415.0));
+        scene.set_animals(&device, &mesh);
+        shoot(&mut scene, ground + Vec3::new(5.0, 356.0, -6.0), ground + Vec3::Y * 352.0, "rocket space", 0.42, Conditions::default());
+        scene.set_animals(&device, &MeshData::default());
+
+        // One planet of every class, and a few more with life.
+        let mut planets: Vec<(String, Address)> = Vec::new();
+        for class in [Class::Barren, Class::Molten, Class::Frozen, Class::Desert, Class::Ocean] {
+            let all = (0..cosmos::STARS).flat_map(|star| cosmos::star(crate::SEED, 0, star).planets);
+            let found = all.into_iter().find(|planet| planet.class == class);
+            planets.extend(found.map(|planet| (format!("{class:?}"), planet.address)));
+        }
+        planets.extend([1, 2, 3, 5, 8].map(|i| (format!("Living {i}"), living[i].address)));
+        for (name, address) in planets {
+            world.turn_to(address, 0.0, Default::default());
+            scene.remove_all_chunks();
+            let start = world.start();
+            let clock = Instant::now();
+            let mut last_change = None;
+            while last_change.is_none_or(|last: Instant| last.elapsed() < Duration::from_millis(900)) {
+                for update in world.update(start, 1.0 / 60.0) {
+                    last_change = Some(Instant::now());
+                    match update {
+                        MeshUpdate::Upload(pos, mesh) => scene.upload_chunk(&device, pos, &mesh),
+                        MeshUpdate::Remove(pos) => scene.remove_chunk(pos),
+                    }
+                }
+                assert!(clock.elapsed() < Duration::from_secs(60), "the land never settled");
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            println!("{name}: {} - {:?} - {start}", world.planet().describe(), world.planet().nature().facts());
+            let weather = Conditions { scenery: world.planet().nature().scenery(), ..Conditions::default() };
+            let mut mobs = Mobs::new(world.land_seed(), Herds::default());
+            if world.planet().has_life() {
+                for _ in 0..60 * 8 {
+                    mobs.update(&world, &[start], false, 1.0 / 60.0);
+                }
+            }
+            scene.set_animals(&device, &mobs.mesh(start));
+            let eye = start + Vec3::Y * 22.0;
+            shoot(&mut scene, eye, eye + Vec3::new(1.0, -0.33, 0.62), &format!("planet {name}"), 0.36, weather);
+            if name.ends_with('1') || name == "Barren" {
+                shoot(&mut scene, eye, eye + Vec3::new(0.6, 1.0, 0.8), &format!("planet {name} night"), 0.93, weather);
+            }
+        }
+    }
+
     /// Takes pictures of the spirit from the mod that comes with the game.
     #[test]
     #[ignore = "writes files and needs a graphics card"]
@@ -2032,6 +2196,14 @@ mod tests {
         let place = folder.join("mods").join("Eventide");
         std::fs::create_dir_all(&place).unwrap();
         std::fs::write(place.join("mod.txt"), include_str!("../mods/Eventide/mod.txt")).unwrap();
+        for (name, text) in [
+            ("Plumbob", include_str!("../mods/Plumbob/mod.txt")),
+            ("Stillwater", include_str!("../mods/Stillwater/mod.txt")),
+        ] {
+            let place = folder.join("mods").join(name);
+            std::fs::create_dir_all(&place).unwrap();
+            std::fs::write(place.join("mod.txt"), text).unwrap();
+        }
         mods::load_from(&folder.join("mods"));
         let design = mods::spirits().first().expect("run this test by itself").clone();
         let (device, queue, mut scene, world) = load_world(SIZE);
@@ -2051,6 +2223,34 @@ mod tests {
             let camera = Camera::looking_at(spot + away, spot);
             let weather = Conditions::default();
             let moment = Moment { camera: &camera, time: 20.0, time_of_day, underwater: false, weather };
+            take_picture(&device, &queue, &mut scene, &moment, &folder.join(name).with_extension("bmp"));
+        }
+        // The other spirits, by day and by night.
+        for design in &mods::spirits()[1..] {
+            let mut spirit = Spirit::new(design.clone(), spot);
+            for (time_of_day, away) in [(0.42, Vec3::new(-0.6, 0.3, 2.6)), (0.95, Vec3::new(1.2, 0.2, 2.4))] {
+                for _ in 0..300 {
+                    spirit.update(spot, 1.0 / 60.0);
+                }
+                let mut mesh = MeshData::default();
+                spirit.add_to(&mut mesh, 0.0, 1.0);
+                scene.set_animals(&device, &mesh);
+                let camera = Camera::looking_at(spot + away, spot);
+                let moment = Moment { camera: &camera, time: 20.0, time_of_day, underwater: false, weather: Conditions::default() };
+                let name = format!("{} {}", spirit.name(), if time_of_day < 0.5 { "day" } else { "night" });
+                take_picture(&device, &queue, &mut scene, &moment, &folder.join(name).with_extension("bmp"));
+            }
+        }
+        // The same view upright and upside down.
+        for (roll, name) in [(0.0, "upright"), (std::f32::consts::PI, "upended")] {
+            let eye = spot + Vec3::Y * 4.0;
+            let camera = Camera::looking_at(eye, eye + Vec3::new(1.0, -0.2, 0.6)).rolled(roll);
+            let mut mesh = MeshData::default();
+            let mut player = crate::player::Player::new(eye);
+            player.gear.held = Some(crate::items::Item::Thing(crate::items::Thing::Stick));
+            player.add_hand(&mut mesh, &camera, 1.0);
+            scene.set_animals(&device, &mesh);
+            let moment = Moment { camera: &camera, time: 20.0, time_of_day: 0.42, underwater: false, weather: Conditions::default() };
             take_picture(&device, &queue, &mut scene, &moment, &folder.join(name).with_extension("bmp"));
         }
         // Days that go by faster and faster, until the sun is a band across the sky.
@@ -2078,8 +2278,9 @@ mod tests {
             .max_by_key(|spot| {
                 // Land below, and some of it ahead.
                 let ahead = [0.0, 60.0, 130.0, 200.0].map(|far| *spot + Vec3::new(0.85, 0.0, 0.53) * far);
+                // Roughly will do, because finding out where rivers run takes a while.
                 lands.iter().map(|land| {
-                    ahead.iter().filter(|p| (66..125).contains(&land.surface(p.x as i32, p.z as i32))).count()
+                    ahead.iter().filter(|p| (66.0..125.0).contains(&land.rough_height(Vec2::new(p.x, p.z)))).count()
                 }).sum::<usize>()
             })
             .unwrap();

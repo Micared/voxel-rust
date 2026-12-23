@@ -67,6 +67,8 @@ pub struct Body {
     pub height: f32,
     /// How high a ledge can be to get up without jumping, in cells.
     pub ledge: i32,
+    /// Whether it falls up and stands on ceilings.
+    pub is_upended: bool,
 }
 
 impl Body {
@@ -79,6 +81,7 @@ impl Body {
             half_width,
             height,
             ledge: LEDGE_CELLS,
+            is_upended: false,
         }
     }
 
@@ -134,7 +137,7 @@ impl Body {
                 self.velocity[axis] = 0.0;
                 if axis != 1 {
                     bumped = true;
-                } else if step.y < 0.0 {
+                } else if (step.y < 0.0) != self.is_upended {
                     self.on_ground = true;
                 }
             }
@@ -147,7 +150,7 @@ impl Body {
         let start = self.position.y;
         for height in 1..=self.ledge {
             let rise = height as f32 / CELLS as f32;
-            self.position.y = start + rise;
+            self.position.y = if self.is_upended { start - rise } else { start + rise };
             if !self.is_blocked(space) {
                 self.lag += rise;
                 return true;

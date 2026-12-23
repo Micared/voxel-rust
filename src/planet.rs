@@ -10,13 +10,14 @@ use glam::{IVec3, Vec3};
 use crate::{
     App, DAY_LENGTH, MESSAGE_TIME,
     chunk::Block,
+    cosmos::{self, Address, Class, Nature},
     eruptions::{Chambers, Eruptions},
     geology::SEA_LEVEL,
     mobs::{Herds, Mobs},
     party::News,
     shots::Shots,
-    spirits::Spirit,
-    vehicles::{Parked, Vehicles},
+    spirits::{Power, Spirit},
+    vehicles::{self, Parked, Vehicles},
     world::Changes,
 };
 
@@ -60,6 +61,7 @@ const SHIELDED: f32 = 4.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Planet {
     age: f64,
+    nature: Nature,
 }
 
 /// The long stretches of a planet's life.
@@ -97,8 +99,24 @@ fn smooth(low: f64, high: f64, value: f64) -> f64 {
 
 impl Planet {
     /// The planet a number of million years after its world began.
+    #[cfg(test)]
     pub fn new(age: f64) -> Self {
-        Self { age: age.clamp(0.0, OLDEST) }
+        Self::default().at_age(age)
+    }
+
+    /// Any planet of a world, by the seed of that world.
+    pub fn of(seed: u32, address: Address, age: f64) -> Self {
+        let nature = if address.is_home() { None } else { cosmos::nature(seed, address) };
+        Self { age: 0.0, nature: nature.unwrap_or_default() }.at_age(age)
+    }
+
+    /// The same planet at another age.
+    pub fn at_age(self, age: f64) -> Self {
+        Self { age: age.clamp(0.0, OLDEST), ..self }
+    }
+
+    pub fn nature(self) -> Nature {
+        self.nature
     }
 
     pub fn age(self) -> f64 {
@@ -159,32 +177,40 @@ impl Planet {
         } else {
             35.0 * (since / BIRTH).powi(2)
         };
-        (trend + HOTHOUSE_WARMTH * self.hothouse() - ICE_CHILL * self.ice()) as f32
+        let change = (trend + HOTHOUSE_WARMTH * self.hothouse() - ICE_CHILL * self.ice()) as f32;
+        change + self.nature.warmth
+    }
+
+    /// Roughly the same for any time, compared to the present, and without ice ages.
+    pub fn warming_at(self, since: f64) -> f32 {
+        let trend = if since > 0.0 { (28.0 * (since / 1000.0).powi(2)).min(300.0) } else { 0.0 };
+        (trend + HOTHOUSE_WARMTH * (since / HOTHOUSE_CYCLE * TAU).sin()) as f32 + self.nature.warmth
     }
 
     /// How far the land has come up out of the sea, in blocks. Really the sea goes down, as ice
     /// piles up on land, and comes up again as it melts and the water gets warmer.
     pub fn rise(self) -> f32 {
-        (ICE_DROP * self.ice() - 2.5 * self.hothouse()) as f32
+        let flood = 26.0 * (self.nature.water - 1.0).max(0.0);
+        (ICE_DROP * self.ice() - 2.5 * self.hothouse()) as f32 - flood
     }
 
     /// How full the seas are, from 0 to 1.
     pub fn wetness(self) -> f32 {
         let filled = if self.round() == 0 { 1.0 } else { smooth(CRUST, SEAS, self.years()) };
-        (filled * (1.0 - smooth(BOILS, DRY, self.since()))) as f32
+        (filled * (1.0 - smooth(BOILS, DRY, self.since()))) as f32 * self.nature.water.min(1.0)
     }
 
     pub fn is_molten(self) -> bool {
-        matches!(self.chapter(), Chapter::Molten | Chapter::Melting)
+        self.nature.class == Class::Molten || matches!(self.chapter(), Chapter::Molten | Chapter::Melting)
     }
 
     pub fn has_life(self) -> bool {
-        matches!(self.chapter(), Chapter::Alive | Chapter::Boiling)
+        self.nature.has_life && matches!(self.chapter(), Chapter::Alive | Chapter::Boiling)
     }
 
     /// Whether plants can grow somewhere, by its temperature.
     pub fn suits_plants(self, temperature: f32) -> bool {
-        self.age == 0.0 || self.has_life() && temperature < HOTTEST
+        self.age == 0.0 && self.nature.address.is_home() || self.has_life() && temperature < HOTTEST
     }
 
     /// What fills the low ground, up to which height.
@@ -215,6 +241,7 @@ impl Planet {
             Chapter::Molten => "MOLTEN ROCK",
             Chapter::Rains => "ENDLESS RAIN",
             Chapter::Bare => "BARE ROCK AND SEA",
+            Chapter::Alive if !self.nature.address.is_home() => self.nature.class.name(),
             Chapter::Alive if self.ice() > 0.5 => "AN ICE AGE",
             Chapter::Alive if self.since() > 550.0 => "A DRYING WORLD",
             Chapter::Alive if self.hothouse() > 0.5 => "A HOTHOUSE",
@@ -233,6 +260,13 @@ impl Planet {
             age if age >= 1.0 => format!("{age:.0} MILLION YEARS"),
             age => format!("{:.0} THOUSAND YEARS", age * 1000.0),
         };
+        if !self.nature.address.is_home() {
+            let name = self.nature.name();
+            return match self.age {
+                0.0 => format!("{name} - {}", self.mood()),
+                age => format!("{name}, {} FROM NOW - {}", span(age), self.mood()),
+            };
+        }
         match self.round() {
             0 if self.age == 0.0 => "THE PLANET IS AS IT ALWAYS WAS".to_string(),
             0 => format!("{} FROM NOW - {}", span(self.age), self.mood()),
@@ -241,10 +275,12 @@ impl Planet {
     }
 }
 
-/// What someone built, and the age of the planet that it belongs to.
+/// What someone built, and the planet and the age that it belongs to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Era {
+    pub address: Address,
     pub age: f64,
+    pub herds: Herds,
     pub changes: Changes,
     /// Where they stood when they left.
     pub position: Vec3,
@@ -254,6 +290,8 @@ pub struct Era {
 /// How old the planet is, and everything that was left behind at other times.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct History {
+    /// The planet that the player is on.
+    pub address: Address,
     pub age: f64,
     pub eras: Vec<Era>,
 }
@@ -270,7 +308,7 @@ pub struct Passage {
     /// Whether the ground below the player is still from before.
     was_old: bool,
     /// Where to stay until the land there is ready.
-    hold: Option<Vec3>,
+    pub hold: Option<Vec3>,
     shield: f32,
 }
 
@@ -314,7 +352,8 @@ impl App {
             age = (age / ICE_CYCLE).round() * ICE_CYCLE;
         }
         // What was built at some other time stays there.
-        while self.passage.eras.iter().any(|era| era.age == age) {
+        let here = planet.nature().address;
+        while self.passage.eras.iter().any(|era| era.age == age && era.address == here) {
             age += ICE_CYCLE;
         }
         self.turn_planet(age.min(OLDEST), true);
@@ -329,33 +368,101 @@ impl App {
     /// Changes the age of the planet. Whatever has been built is put away, and comes back along
     /// with its time. `is_step` is for ages that only pass by.
     pub fn turn_planet(&mut self, age: f64, is_step: bool) {
-        let now = self.world.planet().age();
+        self.move_to(self.world.planet().nature().address, age, is_step);
+    }
+
+    /// Goes to a planet at some age.
+    fn move_to(&mut self, address: Address, age: f64, is_step: bool) {
+        let (now, left) = (self.world.planet().age(), self.world.planet().nature().address);
+        let is_trip = address != left;
         if self.ride.is_some() {
             self.get_out();
-            (self.ride, self.view) = (None, self.view_on_foot);
+            (self.ride, self.view, self.player.seat) = (None, self.view_on_foot, None);
         }
         self.disasters.stop(&mut self.world);
         let changes = self.world.changes();
         let vehicles = self.vehicles.parked();
         let has_changed = changes.edits.values().any(|edits| !edits.is_empty())
             || changes.carvings.values().any(|carvings| !carvings.is_empty());
-        if !self.passage.is_passing && (has_changed || !vehicles.is_empty()) {
-            self.passage.eras.push(Era { age: now, changes, position: self.player.position(), vehicles });
+        if !self.passage.is_passing && (has_changed || !vehicles.is_empty() || is_trip) {
+            let (herds, position) = (self.mobs.herds(), self.player.position());
+            self.passage.eras.push(Era { address: left, age: now, herds, changes, position, vehicles });
         }
         self.passage.is_passing = is_step;
-        let home = self.passage.eras.iter().position(|era| era.age == age && !is_step);
+        let home = self.passage.eras.iter().position(|era| (era.address, era.age) == (address, age) && !is_step);
         let home = home.map(|i| self.passage.eras.remove(i));
         self.passage.hold = home.as_ref().map(|era| era.position);
-        let (changes, vehicles) = home.map_or_else(Default::default, |era| (era.changes, era.vehicles));
+        let (changes, vehicles, herds) =
+            home.map_or_else(Default::default, |era| (era.changes, era.vehicles, era.herds));
 
-        self.world.turn_age(age, changes);
+        self.world.turn_to(address, age, changes);
+        if is_trip && self.passage.hold.is_none() {
+            self.passage.hold = Some(self.world.start() + Vec3::new(0.5, 0.1, 0.5));
+        }
         self.vehicles = Vehicles::new(vehicles);
-        self.mobs = Mobs::new(self.seed, Herds::default());
-        self.eruptions = Eruptions::new(self.seed ^ age.to_bits() as u32, Chambers::new());
+        self.mobs = Mobs::new(self.world.land_seed(), herds);
+        self.eruptions = Eruptions::new(self.world.land_seed() ^ age.to_bits() as u32, Chambers::new());
         self.shots = Shots::default();
         self.digging = None;
         self.feel_new_land();
-        self.shout(News::Land(age));
+        self.shout(News::Land(address, age));
+    }
+
+    /// Whether the player is in a rocket, high enough to leave.
+    pub fn is_in_space(&self) -> bool {
+        let vehicle = self.ride.and_then(|(id, _)| self.vehicles.get(id));
+        vehicle.is_some_and(|vehicle| {
+            vehicle.kind == vehicles::Kind::Rocket && vehicle.position().y > vehicles::SPACE - 70.0
+        })
+    }
+
+    /// Why nobody can travel to another planet right now, if so.
+    pub fn travel_problem(&self) -> Option<&'static str> {
+        match () {
+            _ if self.guest.is_some() => Some("ONLY THE HOST CAN CHOOSE WHERE TO GO"),
+            _ if self.is_dead() => Some("CLICK TO COME BACK TO LIFE FIRST"),
+            _ if self.survivor.is_on && !self.is_in_space() => Some("FLY A ROCKET ABOVE THE CLOUDS TO TRAVEL"),
+            _ => None,
+        }
+    }
+
+    /// Goes to another planet, along with everyone here and the rocket, if there is one.
+    pub fn travel(&mut self, address: Address) -> Result<String, String> {
+        if let Some(problem) = self.travel_problem() {
+            return Err(problem.to_string());
+        }
+        let nature = Planet::of(self.seed, address, 0.0).nature();
+        if address == self.world.planet().nature().address {
+            return Err("YOU'RE THERE ALREADY".to_string());
+        }
+        if nature.address != address || nature.class == Class::Giant {
+            return Err("THERE'S NOTHING TO LAND ON".to_string());
+        }
+        let rocket = self.ride.filter(|_| self.is_in_space()).map(|(id, _)| id);
+        let fuel = rocket.and_then(|id| self.vehicles.get(id)).map(|vehicle| vehicle.fuel);
+        if let Some(id) = rocket {
+            // It comes along, so it doesn't stay behind up in the air.
+            self.vehicles.keep_riders(|_| false);
+            self.vehicles.pack_up(id);
+            let spot = self.player.position().floor().as_ivec3();
+            let ground = self.world.surface(spot.x, spot.z).max(SEA_LEVEL) + 1;
+            self.player.place(self.player.position().with_y(ground as f32 + 0.1));
+        }
+        // Back to how it was left, or as it is today.
+        let age = self.passage.eras.iter().rev().find(|era| era.address == address).map_or(0.0, |era| era.age);
+        self.move_to(address, age, false);
+        if let (Some(fuel), Some(landing)) = (fuel, self.passage.hold) {
+            let spot = (landing + Vec3::X * 4.0).floor().as_ivec3();
+            let ground = self.world.surface(spot.x, spot.z).max(self.world.planet().sea().1) + 1;
+            let position = Vec3::new(spot.x as f32 + 0.5, ground as f32 + 1.0, spot.z as f32 + 0.5);
+            self.vehicles.leave_at(Parked { kind: vehicles::Kind::Rocket, position, yaw: 0.0, fuel });
+        }
+        let planet = self.world.planet();
+        let air = if nature.is_airless() { " - NO AIR HERE" } else { "" };
+        let news = format!("WELCOME TO {}{air}", if address.is_home() { "YOUR HOME PLANET".to_string() } else { planet.describe() });
+        self.shout(News::Tell(news.clone()));
+        self.message = (news.clone(), MESSAGE_TIME * 1.5);
+        Ok(news)
     }
 
     /// Gets ready for the ground to change below the player.
@@ -389,7 +496,7 @@ impl App {
     pub fn describe_passage(&self) -> Option<String> {
         let spirit = self.spirit.as_ref().filter(|spirit| !spirit.is_leaving())?;
         let planet = self.world.planet();
-        if planet.age() == 0.0 {
+        if planet.age() == 0.0 && planet.nature().address.is_home() || spirit.gift() != Some(Power::Time) {
             return Some(Spirit::describe(spirit));
         }
         Some(format!("{} - {}", spirit.pace(), planet.describe()))
@@ -586,6 +693,99 @@ mod tests {
         assert!(app.player.position().distance(start) < 0.5 && app.passage.eras.is_empty());
         app.enter_line("/planet back");
         assert!(app.chat.last().contains("ALWAYS"), "{}", app.chat.last());
+    }
+
+    #[test]
+    fn a_trip_to_other_planets_and_back() {
+        let mut save = new_save(SEED);
+        save.survivor.is_on = true;
+        let mut app = App::playing(Store::nowhere(), save);
+        wait(&mut app);
+        let start = app.player.position();
+        let brick = start.floor().as_ivec3() + IVec3::new(2, 6, 0);
+        assert!(app.world.place_at(brick, Block::Obsidian, |_| false));
+        // In survival it takes a rocket.
+        app.enter_line("/travel near");
+        assert!(app.chat.last().contains("ROCKET"), "{}", app.chat.last());
+        app.survivor.is_on = false;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let clock = Instant::now();
+            app.enter_line("/travel near");
+            println!("{} - {:?}", app.chat.last(), clock.elapsed());
+            let planet = app.world.planet();
+            assert!(planet.has_life() && !planet.nature().address.is_home() && !seen.contains(&planet.nature().address));
+            seen.push(planet.nature().address);
+            wait(&mut app);
+            let feet = app.player.position();
+            let is_free = |up: i32| app.world.space(feet.floor().as_ivec3() + IVec3::Y * up).is_some_and(|(_, cells)| cells == 0);
+            assert!(is_free(0) && is_free(1), "stuck at {feet}");
+            assert_ne!(app.world.block(brick), Some(Block::Obsidian));
+        }
+        // All of that is still there after saving, and so is home.
+        let bytes = app.to_save().encode();
+        let mut app = App::playing(Store::nowhere(), Save::decode(&bytes).unwrap());
+        assert_eq!(app.world.planet().nature().address, seen[2]);
+        wait(&mut app);
+        app.enter_line("/travel home");
+        wait(&mut app);
+        assert!(app.world.planet().nature().address.is_home());
+        assert_eq!(app.world.block(brick), Some(Block::Obsidian));
+        assert!(app.player.position().distance(start) < 0.5);
+        assert_eq!(app.passage.eras.len(), 3);
+
+        // With a rocket, it comes along.
+        app.survivor.is_on = true;
+        let up = Parked { kind: vehicles::Kind::Rocket, position: start.with_y(vehicles::SPACE), yaw: 0.0, fuel: 0.7 };
+        app.vehicles.leave_at(up);
+        let id = app.vehicles.aimed(start.with_y(vehicles::SPACE + 0.5) - Vec3::X * 4.0, Vec3::X, 9.0).unwrap();
+        assert!(app.vehicles.enter_myself(id));
+        app.ride = Some((id, 0));
+        assert!(app.is_in_space());
+        app.travel(seen[0]).unwrap();
+        let parked = app.vehicles.parked();
+        assert!(app.ride.is_none() && parked.len() == 1 && (parked[0].fuel - 0.7).abs() < 0.01);
+        assert!(parked[0].position.distance(app.passage.hold.unwrap()) < 40.0);
+    }
+
+    #[test]
+    fn every_class_of_planet_makes_land() {
+        let mut classes = std::collections::HashMap::new();
+        for galaxy in 0..cosmos::GALAXIES {
+            for star in 0..cosmos::STARS {
+                for nature in cosmos::star(SEED, galaxy, star).planets {
+                    classes.entry(nature.class.name()).or_insert(nature);
+                }
+            }
+        }
+        for nature in classes.into_values().filter(|nature| nature.class != Class::Giant) {
+            let clock = Instant::now();
+            let terrain = Terrain::new(SEED, 1).on(nature.address, 0.0);
+            let planet = terrain.planet();
+            let start = terrain.start();
+            let middle = start.div_euclid(IVec2::splat(SIZE));
+            let mut counts: HashMap<u8, usize> = HashMap::new();
+            for i in 0..36 {
+                let chunk = terrain.generate(middle + IVec2::new(i % 6 - 3, i / 6 - 3) * 4);
+                for i in 0..SIZE * SIZE * HEIGHT {
+                    let pos = IVec3::new(i % SIZE, i / (SIZE * SIZE), i / SIZE % SIZE);
+                    *counts.entry(encode_block(chunk.get(pos))[0]).or_default() += 1;
+                }
+            }
+            let count = |block| counts.get(&encode_block(block)[0]).copied().unwrap_or(0);
+            println!(
+                "{} - {:?} - {} water, {} ice and snow, {} lava, {} wood, {} gravel, start {start}, took {:?}",
+                planet.describe(), nature.facts(), count(Block::Water), count(Block::Ice) + count(Block::Snow),
+                count(Block::Lava), count(Block::Wood), count(Block::Gravel), clock.elapsed(),
+            );
+            match nature.class {
+                Class::Molten => assert!(count(Block::Lava) > 1000 && count(Block::Water) == 0),
+                Class::Barren => assert!(count(Block::Water) + count(Block::Wood) == 0 && count(Block::Gravel) > 1000),
+                Class::Frozen => assert!(count(Block::Ice) + count(Block::Snow) > 1000 && count(Block::Wood) == 0),
+                Class::Ocean => assert!(count(Block::Water) > 10_000),
+                _ => {}
+            }
+        }
     }
 
     #[test]

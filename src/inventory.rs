@@ -10,7 +10,7 @@ use crate::{
     mods,
 };
 
-const BLOCKS: [Block; 66] = [
+const BLOCKS: [Block; 67] = [
     Block::Grass,
     Block::ForestGrass,
     Block::DryGrass,
@@ -77,6 +77,7 @@ const BLOCKS: [Block; 66] = [
     Block::BuggyKit,
     Block::BoatKit,
     Block::PlaneKit,
+    Block::RocketKit,
 ];
 
 /// Sizes in units of a letter's pixels.

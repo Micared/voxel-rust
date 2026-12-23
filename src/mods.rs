@@ -17,7 +17,7 @@ use crate::{
     noise::Noise,
     save,
     sound::Effect,
-    spirits::{Design, MOST_DAYS, MOST_HASTE},
+    spirits::{Design, MOST_DAYS, MOST_HASTE, Power},
     textures::{GLINTS, Layer, RESOLUTION, SWAYS, Texture},
 };
 
@@ -40,7 +40,11 @@ const EXAMPLE: [(&str, &[u8]); 4] = [
     ("lantern.png", include_bytes!("../mods/_Gemstones/lantern.png")),
 ];
 
-const SPIRIT: &str = include_str!("../mods/Eventide/mod.txt");
+const SPIRITS: [(&str, &str); 3] = [
+    ("_Eventide", include_str!("../mods/Eventide/mod.txt")),
+    ("_Plumbob", include_str!("../mods/Plumbob/mod.txt")),
+    ("_Stillwater", include_str!("../mods/Stillwater/mod.txt")),
+];
 
 /// Colours in linear light, row by row from the top left.
 pub type Picture = Vec<Vec3>;
@@ -281,10 +285,12 @@ fn write_example(folder: &Path) -> std::io::Result<()> {
     for (name, bytes) in EXAMPLE {
         fs::write(example.join(name), bytes)?;
     }
-    // This one is switched off as well, until someone wants it.
-    let spirit = folder.join("_Eventide");
-    fs::create_dir_all(&spirit)?;
-    fs::write(spirit.join("mod.txt"), SPIRIT)?;
+    // These are switched off as well, until someone wants them.
+    for (name, text) in SPIRITS {
+        let spirit = folder.join(name);
+        fs::create_dir_all(&spirit)?;
+        fs::write(spirit.join("mod.txt"), text)?;
+    }
     Ok(())
 }
 
@@ -541,10 +547,21 @@ impl Loader {
     }
 
     fn add_spirit(&mut self, mod_name: &str, section: &Section) -> Result<(), String> {
-        section.check_keys(&["body", "trim", "glow", "days", "haste", "lasts"])?;
+        section.check_keys(&["power", "body", "trim", "glow", "days", "haste", "lasts"])?;
         let name = section.name.as_str();
         if name.is_empty() || name.len() > save::MAX_NAME || !name.chars().all(save::is_allowed) {
             return Err("a name can only have up to 24 letters, digits, spaces and dashes".into());
+        }
+        let power = match section.get("power") {
+            None | Some("time") => Power::Time,
+            Some("gravity") => Power::Gravity,
+            Some("stillness") => Power::Stillness,
+            Some(other) => {
+                return Err(format!("power should be time, gravity or stillness, not \"{other}\""));
+            }
+        };
+        if power != Power::Time && (section.get("days").is_some() || section.get("haste").is_some()) {
+            return Err("days and haste are only for spirits with the power of time".into());
         }
         let days = section.number("days", 1.0, MOST_DAYS)?.unwrap_or(MOST_DAYS);
         let haste = section.number("haste", 1.0, MOST_HASTE)?.unwrap_or(2.0);
@@ -559,7 +576,7 @@ impl Loader {
             layers.push(self.add_picture(paint(color, &format!("{mod_name}:{name}:{i}")), 0)?);
         }
         let (body, trim, glow) = (layers[0], layers[1], layers[2]);
-        self.pack.spirits.push(Design { name: name.to_string(), body, trim, glow, days, haste, lasts });
+        self.pack.spirits.push(Design { name: name.to_string(), power, body, trim, glow, days, haste, lasts });
         Ok(())
     }
 
@@ -785,6 +802,13 @@ mod tests {
         assert_eq!(loader.problems, Vec::<String>::new());
         assert_eq!(loader.pack.spirits[0].name, "Eventide");
         assert_eq!(loader.pack.pictures.len(), 3);
+        for (name, power) in [("Plumbob", Power::Gravity), ("Stillwater", Power::Stillness)] {
+            let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("mods").join(name);
+            let mut loader = Loader::default();
+            loader.add_mod(name, &folder);
+            assert_eq!(loader.problems, Vec::<String>::new());
+            assert!(loader.pack.spirits[0].name == name && loader.pack.spirits[0].power == power);
+        }
         // Faster days than that would flicker.
         let fast = parse("[spirit Fast]\nbody = #000000\ntrim = #000000\nglow = #000000\ndays = 5000").unwrap();
         assert!(loader.add_spirit("Fast", &fast[0]).is_err());

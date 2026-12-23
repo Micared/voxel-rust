@@ -1,5 +1,5 @@
-//! Spirits from mods. One floats along with whoever called it and makes time run faster and
-//! faster, until it burns out in a sunrise.
+//! Spirits from mods. One floats along with whoever called it and lends them its power: time that
+//! runs faster and faster until a sunrise, gravity that flips, or creatures that hold still.
 
 use std::f32::consts::{PI, TAU};
 
@@ -27,6 +27,17 @@ const APPEARS: f32 = 1.2;
 const FADES: f32 = 2.5;
 /// The weather speeds up less than the days, or it would only be a blur.
 const WEATHER_SHARE: f32 = 0.1;
+
+/// Seconds until a spirit without power over time is at its strongest.
+const GATHERS: f32 = 3.0;
+
+/// What a spirit can do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Power {
+    Time,
+    Gravity,
+    Stillness,
+}
 
 /// How far spirits may speed up time.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,6 +67,7 @@ fn amount(number: f64) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Design {
     pub name: String,
+    pub power: Power,
     pub body: Layer,
     pub trim: Layer,
     pub glow: Layer,
@@ -89,11 +101,41 @@ impl Spirit {
         self.design.name.to_ascii_uppercase()
     }
 
+    /// What it does right now, which is nothing once it's leaving.
+    pub fn gift(&self) -> Option<Power> {
+        (!self.is_leaving()).then_some(self.design.power)
+    }
+
+    /// Whether its time is up. Those with power over time wait for a sunrise instead.
+    pub fn is_spent(&self) -> bool {
+        self.design.power != Power::Time && !self.is_leaving() && self.age >= self.design.lasts
+    }
+
+    /// What to say when it comes, and when it goes.
+    pub fn greeting(&self) -> String {
+        let news = match self.design.power {
+            Power::Time => "TIME IS SPEEDING UP",
+            Power::Gravity => "PRESS U TO FALL UP",
+            Power::Stillness => "CREATURES GROW STILL",
+        };
+        format!("{} IS HERE - {news}", self.name())
+    }
+
+    pub fn farewell(&self) -> String {
+        let news = match self.design.power {
+            Power::Time => "LETS TIME GO",
+            Power::Gravity => "LETS GO - DOWN IS DOWN AGAIN",
+            Power::Stillness => "LETS EVERYONE MOVE AGAIN",
+        };
+        format!("{} {news}", self.name())
+    }
+
     /// How far it has come, from 0 to 1.
-    fn power(&self) -> f32 {
+    pub fn power(&self) -> f32 {
         match self.fading {
             Some((seconds, before)) => before * (1.0 - seconds / FADES).max(0.0),
-            None => (self.age / self.design.lasts).min(1.0),
+            None if self.design.power == Power::Time => (self.age / self.design.lasts).min(1.0),
+            None => (self.age / GATHERS).min(1.0),
         }
     }
 
@@ -123,6 +165,9 @@ impl Spirit {
 
     /// How many times faster the player gets things done.
     pub fn haste(&self) -> f32 {
+        if self.design.power != Power::Time {
+            return 1.0;
+        }
         let usual = MOST_DAYS.ln();
         let beyond = ((self.day_speed().ln() - usual) / (1e6f32.ln() - usual)).clamp(0.0, 1.0);
         1.0 + (self.design.haste.clamp(1.0, MOST_HASTE) - 1.0) * self.power().sqrt() + EXTRA_HASTE * beyond
@@ -131,7 +176,8 @@ impl Spirit {
     /// Whether it only waits for the next sunrise.
     pub fn is_ripe(&self) -> bool {
         // Without a limit, it goes on until it's sent away.
-        self.fading.is_none()
+        self.design.power == Power::Time
+            && self.fading.is_none()
             && self.cap != Cap::Off
             && self.age >= self.design.lasts
             && (self.climb - self.top()).abs() < 0.01
@@ -166,7 +212,7 @@ impl Spirit {
         self.age += dt;
         if let Some((seconds, _)) = &mut self.fading {
             *seconds += dt;
-        } else {
+        } else if self.design.power == Power::Time {
             let (usual, top) = (self.usual_top() / self.design.lasts, self.top());
             let rate = if self.cap == Cap::On { usual } else { usual.max(MOST_DAYS.ln() / 60.0) * RUSH };
             self.climb = if self.climb <= top {
@@ -185,6 +231,12 @@ impl Spirit {
     }
 
     pub fn describe(&self) -> String {
+        let left = (self.design.lasts - self.age).max(0.0).ceil();
+        match self.design.power {
+            Power::Time => {}
+            Power::Gravity => return format!("{} - U FLIPS GRAVITY - {left:.0} S LEFT", self.name()),
+            Power::Stillness => return format!("{} - CREATURES HOLD STILL - {left:.0} S LEFT", self.name()),
+        }
         let days = self.days_gone.floor();
         let gone = match days {
             1.0 => "1 DAY".to_string(),
@@ -194,7 +246,8 @@ impl Spirit {
         format!("{} - {} - {gone} GONE BY", self.name(), self.pace())
     }
 
-    /// Adds a lantern with the wings of a moth, inside rings that turn.
+    /// Adds its model. The spirit of time is a lantern with the wings of a moth, inside rings that
+    /// turn.
     pub fn add_to(&self, mesh: &mut MeshData, yaw: f32, daylight: f32) {
         let shown = match self.fading {
             Some((seconds, _)) => 1.0 - seconds / FADES,
@@ -215,6 +268,12 @@ impl Spirit {
         let mut add = |place: Mat4, a: Vec3, b: Vec3, layer: Layer, shine: f32| {
             mesh.add_shape(place, a, b, [layer.0; 6], light, shine);
         };
+
+        match self.design.power {
+            Power::Time => {}
+            Power::Gravity => return add_plumbob(&mut add, body, &self.design, self.age, power),
+            Power::Stillness => return add_shell(&mut add, body, &self.design, self.age, power),
+        }
 
         // The flame, in its cage.
         let flame = body * Mat4::from_rotation_y(self.spin * 0.7) * Mat4::from_rotation_z(PI / 4.0);
@@ -297,6 +356,108 @@ impl Spirit {
     }
 }
 
+/// A brass weight on a cord that hangs upwards from a reel, with pebbles that rise around it.
+fn add_plumbob(
+    add: &mut impl FnMut(Mat4, Vec3, Vec3, Layer, f32),
+    body: Mat4,
+    design: &Design,
+    age: f32,
+    power: f32,
+) {
+    let (wood, trim, glow) = (design.body, design.trim, design.glow);
+    let swing = 0.1 * (age * 1.3).sin();
+    let weight = body * Mat4::from_translation(Vec3::Y * -0.5) * Mat4::from_rotation_z(swing);
+    let spun = weight * Mat4::from_rotation_y(age * 0.5);
+    // Middle, half the width and half the height of each tier, up to the point.
+    let bright = 0.5 + 0.5 * power;
+    let tiers = [
+        (0.52, 0.09, 0.08, wood, 0.0),
+        (0.64, 0.2, 0.05, trim, 0.12),
+        (0.78, 0.3, 0.09, trim, 0.12),
+        (0.91, 0.27, 0.04, glow, bright),
+        (1.03, 0.25, 0.08, trim, 0.12),
+        (1.18, 0.18, 0.08, trim, 0.12),
+        (1.33, 0.11, 0.08, trim, 0.12),
+        (1.5, 0.045, 0.1, glow, bright),
+    ];
+    for (y, wide, high, layer, shine) in tiers {
+        for (turn, trimmed) in [(0.0, 1.0), (PI / 4.0, 0.94)] {
+            let half = Vec3::new(wide, high * trimmed, wide);
+            add(spun * Mat4::from_rotation_y(turn), Vec3::Y * y - half, Vec3::Y * y + half, layer, shine);
+        }
+    }
+    add(weight, Vec3::new(-0.012, 0.0, -0.012), Vec3::new(0.012, 0.46, 0.012), trim, 0.1);
+    // The reel, which lies on its side.
+    let reel = body * Mat4::from_translation(Vec3::Y * -0.58) * Mat4::from_rotation_x(age * 0.8);
+    for turn in [0.0, PI / 4.0] {
+        let reel = reel * Mat4::from_rotation_x(turn);
+        add(reel, Vec3::new(-0.16, -0.08, -0.08), Vec3::new(0.16, 0.08, 0.08), trim, 0.0);
+        for side in [-0.18, 0.18] {
+            let deep = 0.025 + turn * 0.004;
+            add(reel, Vec3::new(side - deep, -0.17, -0.17), Vec3::new(side + deep, 0.17, 0.17), wood, 0.0);
+        }
+    }
+    let stone = Layer::from(crate::textures::Texture::Stone);
+    for i in 0..14 {
+        let (layer, shine) = if i % 5 == 0 { (glow, 0.9) } else { (stone, 0.0) };
+        let i = i as f32;
+        let rise = (i / 14.0 + age * (0.05 + 0.08 * power)).fract();
+        let turn = i * 2.4 + age * 0.4;
+        let away = 0.75 + 0.14 * (i % 4.0);
+        let spot = Vec3::new(turn.cos() * away, rise * 2.6 - 1.2, turn.sin() * away);
+        // They grow and shrink, so that none of them pops up out of nothing.
+        let half = Vec3::splat((0.05 + 0.025 * (i % 3.0)) * (rise * PI).sin());
+        let tumble = Mat4::from_rotation_y(age + i) * Mat4::from_rotation_x(age * 0.7 + i * 1.9);
+        add(body * Mat4::from_translation(spot) * tumble, -half, half, layer, shine);
+    }
+}
+
+/// A coiled shell above ripples that hardly spread, with drops that hang in the air.
+fn add_shell(
+    add: &mut impl FnMut(Mat4, Vec3, Vec3, Layer, f32),
+    body: Mat4,
+    design: &Design,
+    age: f32,
+    power: f32,
+) {
+    const PIECES: u32 = 34;
+    let (shell, trim, glow) = (design.body, design.trim, design.glow);
+    // Things that shine give off warm light, which would spoil its cool colors.
+    let add = &mut |place: Mat4, a: Vec3, b: Vec3, layer: Layer, shine: f32| add(place, a, b, layer, shine * 0.06);
+    let sway = 0.5 + 0.12 * (age * 0.6).sin();
+    let coil = body * Mat4::from_translation(Vec3::Y * 0.2) * Mat4::from_rotation_y(sway);
+    for i in 0..PIECES {
+        let angle = 0.38 * i as f32;
+        let radius = 0.08 * (0.066 * i as f32).exp();
+        let piece = coil * Mat4::from_rotation_z(-angle) * Mat4::from_translation(Vec3::Y * radius);
+        // Wider towards the mouth, and in stripes.
+        let (long, high) = (radius * 0.24 + 0.012, radius * 0.38);
+        let deep = radius * 0.42 + 0.0015 * (i % 2) as f32;
+        let layer = if i % 4 == 3 { trim } else { shell };
+        add(piece, Vec3::new(-long, -high, -deep), Vec3::new(long, high, deep), layer, 0.08);
+        if i == PIECES - 1 {
+            let (high, deep) = (high * 0.7, deep * 0.7);
+            add(piece, Vec3::new(long, -high, -deep), Vec3::new(long + 0.03, high, deep), glow, 0.4 + 0.6 * power);
+        }
+    }
+    for i in 0..4 {
+        let spread = (i as f32 / 4.0 + age * 0.03).fract();
+        let ring = body * Mat4::from_translation(Vec3::Y * -0.85) * Mat4::from_rotation_x(PI / 2.0);
+        add_ring(add, ring, 0.25 + 0.95 * spread, if i % 2 == 0 { trim } else { glow }, glow);
+    }
+    for i in 0..9 {
+        let i = i as f32;
+        let turn = i * 2.4 + age * 0.05;
+        let away = 0.5 + 0.12 * (i % 5.0);
+        let spot = Vec3::new(turn.cos() * away, -0.65 + 0.17 * (i * 3.0 % 7.0), turn.sin() * away);
+        let drop = body * Mat4::from_translation(spot);
+        for (y, wide) in [(0.0, 0.032), (0.04, 0.02), (0.07, 0.009)] {
+            let half = Vec3::new(wide, 0.024, wide);
+            add(drop, Vec3::Y * y - half, Vec3::Y * y + half, glow, 0.6);
+        }
+    }
+}
+
 /// A hoop of straight pieces, with a spark on it.
 fn add_ring(
     add: &mut impl FnMut(Mat4, Vec3, Vec3, Layer, f32),
@@ -323,6 +484,7 @@ pub fn sample() -> Design {
     use crate::textures::Texture;
     Design {
         name: "Test".to_string(),
+        power: Power::Time,
         body: Texture::Wool.into(),
         trim: Texture::IronMetal.into(),
         glow: Texture::Headlight.into(),
@@ -357,6 +519,24 @@ mod tests {
             assert!(spirit.day_speed() <= before + 0.1 || spirit.day_speed() <= MOST_DAYS);
         }
         assert!(spirit.is_gone() && spirit.day_speed() < 1.01 && spirit.haste() < 1.01);
+    }
+
+    #[test]
+    fn other_spirits_leave_time_alone() {
+        for power in [Power::Gravity, Power::Stillness] {
+            let mut spirit = Spirit::new(Design { power, ..sample() }, Vec3::ZERO);
+            spirit.cap = Cap::Off;
+            while !spirit.is_spent() {
+                assert!(spirit.gift() == Some(power) && !spirit.is_ripe());
+                assert!((spirit.day_speed(), spirit.haste(), spirit.weather_speed()) == (1.0, 1.0, 1.0));
+                spirit.update(Vec3::ZERO, 0.1);
+            }
+            let mut mesh = MeshData::default();
+            spirit.add_to(&mut mesh, 0.3, 1.0);
+            assert!(!mesh.vertices.is_empty());
+            spirit.send_away();
+            assert!(spirit.gift().is_none() && !spirit.is_spent());
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::{
     chunk::{Block, Chunk, HEIGHT, SIZE, Shine},
     light::{self, Light, lets_light_through},
     shape::{self, CELLS, Remains},
-    textures::{Layer, Texture},
+    textures::{Layer, TINTED, Texture},
     visibility::{Links, SECTION_HEIGHT},
     water::LAKE_LEVEL,
 };
@@ -698,6 +698,25 @@ impl MeshData {
                 });
             }
             self.lit.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+        }
+    }
+
+    /// The same with a gray picture and any colour, as its hue, strength and lightness.
+    pub fn add_tinted(
+        &mut self,
+        transform: Mat4,
+        min: Vec3,
+        max: Vec3,
+        texture: Texture,
+        daylight: f32,
+        [hue, strength, light]: [f32; 3],
+    ) {
+        let first = self.vertices.len();
+        self.add_shape(transform, min, max, [texture as u16 | TINTED; 6], daylight, 0.0);
+        // Creatures don't need the room for light from lava and crystals.
+        let level = |value: f32| (value.clamp(0.0, 1.0) * 15.0).round() as u8;
+        for vertex in &mut self.vertices[first..] {
+            (vertex.glow, vertex.gleam) = (pack(hue.rem_euclid(1.0)), level(strength) << 4 | level(light));
         }
     }
 

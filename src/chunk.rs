@@ -80,6 +80,7 @@ pub enum Block {
     BuggyKit,
     BoatKit,
     PlaneKit,
+    RocketKit,
 }
 
 /// Light that a block gives off by itself.
@@ -176,7 +177,7 @@ impl Block {
 
     /// Whether it's a vehicle to unfold instead of something to build with.
     pub fn is_kit(self) -> bool {
-        matches!(self, Block::BuggyKit | Block::BoatKit | Block::PlaneKit)
+        matches!(self, Block::BuggyKit | Block::BoatKit | Block::PlaneKit | Block::RocketKit)
     }
 
     /// Whether it stops the player.
@@ -318,6 +319,7 @@ impl Block {
             Block::BuggyKit => Texture::BuggyKit,
             Block::BoatKit => Texture::BoatKit,
             Block::PlaneKit => Texture::PlaneKit,
+            Block::RocketKit => Texture::RocketKit,
             Block::Water | Block::Flow(_) => Texture::Water,
         };
         Some(texture.into())

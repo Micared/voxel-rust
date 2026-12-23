@@ -1,5 +1,5 @@
 use glam::{
-    Mat4, Vec3,
+    Mat4, Quat, Vec3,
     camera::rh::{proj::directx, view},
 };
 
@@ -15,6 +15,8 @@ pub struct Camera {
     pitch: f32,
     /// Vertical field of view, in radians.
     fov_y: f32,
+    /// How far the head is tipped over, in radians. Half a turn is upside down.
+    roll: f32,
 }
 
 impl Camera {
@@ -25,6 +27,7 @@ impl Camera {
             yaw: direction.x.atan2(-direction.z),
             pitch: direction.y.asin().clamp(-MAX_PITCH, MAX_PITCH),
             fov_y: 60f32.to_radians(),
+            roll: 0.0,
         }
     }
 
@@ -35,6 +38,19 @@ impl Camera {
             pitch: pitch.clamp(-MAX_PITCH, MAX_PITCH),
             ..Self::looking_at(position, position + Vec3::X)
         }
+    }
+
+    /// The same view with the head tipped over.
+    pub fn rolled(self, roll: f32) -> Self {
+        Self { roll, ..self }
+    }
+
+    pub fn roll(&self) -> f32 {
+        self.roll
+    }
+
+    pub fn is_upside_down(&self) -> bool {
+        self.roll.cos() < 0.0
     }
 
     pub fn fov_y(&self) -> f32 {
@@ -61,12 +77,16 @@ impl Camera {
     }
 
     pub fn right(&self) -> Vec3 {
-        Vec3::new(self.yaw.cos(), 0.0, self.yaw.sin())
+        self.tip() * Vec3::new(self.yaw.cos(), 0.0, self.yaw.sin())
+    }
+
+    fn tip(&self) -> Quat {
+        Quat::from_axis_angle(self.forward(), self.roll)
     }
 
     /// Matrix that takes world positions to the screen.
     pub fn view_projection(&self, aspect: f32) -> Mat4 {
-        let view = view::look_to_mat4(self.position, self.forward(), Vec3::Y);
+        let view = view::look_to_mat4(self.position, self.forward(), self.tip() * Vec3::Y);
         // wgpu uses DirectX-style clip space on every backend, including Vulkan.
         let projection = directx::perspective(self.fov_y, aspect, 0.1, 1000.0);
         projection * view

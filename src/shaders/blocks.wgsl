@@ -1,5 +1,22 @@
 // Set on the texture number of things that glint. Matches textures.rs.
 const GLINTS: u32 = 512u;
+// Set on gray pictures that get a colour of their own.
+const TINTED: u32 = 1024u;
+
+// Whether a picture shows something green that grows, by its number in textures.rs.
+fn is_plant(layer: u32) -> bool {
+    return layer < 4u || (layer >= 10u && layer <= 13u) || layer == 15u || layer == 16u;
+}
+
+// A colour from its hue, and its strength and lightness squeezed into one number.
+fn tint_of(hue: f32, packed: f32) -> vec3<f32> {
+    let level = round(packed * 255.0);
+    let strength = floor(level / 16.0) / 15.0;
+    let light = (level % 16.0) / 15.0;
+    let wave = clamp(abs(fract(hue + vec3<f32>(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    let color = light + strength * min(light, 1.0 - light) * (2.0 * wave - 1.0);
+    return pow(color, vec3<f32>(2.0));
+}
 
 struct BlockVertex {
     @builtin(position) clip: vec4<f32>,
@@ -55,6 +72,18 @@ fn lantern(position: vec3<f32>, normal: vec3<f32>, daylight: f32) -> vec3<f32> {
 fn fs_block(in: BlockVertex) -> @location(0) vec4<f32> {
     var albedo = textureSample(block_textures, block_sampler, in.uv, in.texture & 255u).rgb;
     let view = normalize(in.position - frame.camera_position);
+    var glow = in.glow;
+    var gleam = in.gleam;
+    if (in.texture & TINTED) != 0u {
+        albedo *= tint_of(glow, gleam) * 1.75;
+        glow = 0.0;
+        gleam = 0.0;
+    } else if frame.leaves.w > 0.0 && is_plant(in.texture & 255u) {
+        // The same leaves in the colour that suits this star. Soil on the sides stays as it is.
+        let green = select(smoothstep(0.0, 0.05, albedo.g - max(albedo.r * 0.95, albedo.b)), 1.0, abs(in.normal.y) > 0.5);
+        let shade = dot(albedo, vec3<f32>(0.3, 0.5, 0.2)) * 2.4;
+        albedo = mix(albedo, frame.leaves.rgb * shade, 0.85 * green * frame.leaves.w);
+    }
 
     // Rain and snow only reach what's under the open sky.
     let up = max(in.normal.y, 0.0);
@@ -83,9 +112,9 @@ fn fs_block(in: BlockVertex) -> @location(0) vec4<f32> {
     let from_sky = frame.ambient * (0.7 + 0.3 * in.normal.y);
     // A little sunlight comes back up off the ground.
     let bounced = frame.light_color * 0.07 * (0.6 - 0.4 * in.normal.y);
-    let from_lava = vec3<f32>(1.0, 0.3, 0.07) * 1.3 * in.glow * in.glow / exposure();
+    let from_lava = vec3<f32>(1.0, 0.3, 0.07) * 1.3 * glow * glow / exposure();
     let indirect = (from_sky + bounced) * in.daylight * in.daylight + from_lava
-        + vec3<f32>(0.42, 0.34, 1.0) * 1.5 * in.gleam * in.gleam / exposure()
+        + vec3<f32>(0.42, 0.34, 1.0) * 1.5 * gleam * gleam / exposure()
         + lantern(in.position, in.normal, in.daylight);
     let light = direct * (0.5 + 0.5 * in.openness) + indirect * in.openness;
     var color = albedo * light;

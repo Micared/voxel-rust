@@ -56,6 +56,18 @@ struct Frame {
     // How far its front has come, half its width, how far away the shore is, and how much it
     // still churns, from 0 to 1.
     surge_look: vec4<f32>,
+    // Colour of sunlight and how large the sun looks, and colour of the air and how thick it is.
+    sunlight: vec4<f32>,
+    air: vec4<f32>,
+    // Colour of plants, and 1 on planets other than home.
+    leaves: vec4<f32>,
+    // Which galaxy this is from 0 to 1, the number of moons, which star, and 1 without any clouds.
+    heavens: vec4<f32>,
+}
+
+// How much air there is to glow, which gets less far above the clouds.
+fn air_left() -> f32 {
+    return frame.air.w * (1.0 - 0.97 * smoothstep(290.0, 410.0, frame.camera_position.y));
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;

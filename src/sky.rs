@@ -76,13 +76,20 @@ impl Sky {
         // A red giant gives a dim, deep red light.
         let hue = Vec3::ONE.lerp(Vec3::new(1.1, 0.42, 0.2), weather.star);
         let flash = (self.ambient * 0.45 + Vec3::new(0.03, 0.035, 0.05)) * weather.lightning;
+        // Other stars shine in other colours, and it's the air that spreads their light around.
+        let scenery = weather.scenery;
+        let sunlight = scenery.sunlight.truncate();
+        let gray_sky = self.ambient.dot(Vec3::new(0.21, 0.72, 0.07));
+        let spread = 0.24 + 0.76 * scenery.air.w;
+        let own = self.ambient.lerp(scenery.air.truncate() * gray_sky, 0.6 * scenery.leaves.w) * sunlight * spread;
         Self {
             light_color: self.light_color
                 * hue
+                * sunlight
                 * (1.0 - 0.95 * weather.cloudiness)
                 * (1.0 - 0.7 * weather.fog)
                 * (1.0 - 0.6 * weather.dust),
-            ambient: self.ambient.lerp(gray * dimming, weather.cloudiness.max(weather.fog * 0.8)) * gloom * hue
+            ambient: own.lerp(gray * dimming, weather.cloudiness.max(weather.fog * 0.8)) * gloom * hue
                 + flash,
             ..self
         }

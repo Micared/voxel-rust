@@ -1,0 +1,9 @@
+# Stillwater, the shell that keeps quiet. Press J to call it, and J again to send it away.
+# Animals and monsters around you slow down until they hardly move at all.
+
+[spirit Stillwater]
+power = stillness
+body = #e6dccb
+trim = #4c7f93
+glow = #a8e6f0
+lasts = 45

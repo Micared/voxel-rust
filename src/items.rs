@@ -12,6 +12,7 @@ use crate::{
     hotbar,
     hud::Hud,
     mesh::MeshData,
+    evolution::{Gene, Genes},
     mobs::Kind,
     save::{self, Reader},
     textures::Texture,
@@ -364,7 +365,7 @@ pub fn drops(block: Block, held: Option<Item>, random: &mut u32) -> Option<(Item
 }
 
 /// What someone leaves behind.
-pub fn loot(kind: Kind, random: &mut u32) -> Vec<(Item, u16)> {
+pub fn loot(kind: Kind, genes: Genes, random: &mut u32) -> Vec<(Item, u16)> {
     let mut some = |thing: Thing, least: u16, most: u16| {
         let count = least + (next_random(random) * (most - least + 1) as f32) as u16;
         (Item::Thing(thing), count.min(most))
@@ -378,6 +379,24 @@ pub fn loot(kind: Kind, random: &mut u32) -> Vec<(Item, u16)> {
         Kind::Gloam => vec![some(Thing::Coal, 0, 2), some(Thing::Feather, 0, 1)],
         Kind::Slinger => vec![some(Thing::Arrow, 1, 4), some(Thing::Stick, 0, 2)],
         Kind::Crawler => vec![some(Thing::Chitin, 1, 3)],
+        Kind::Beast => {
+            let big = genes.get(Gene::Size) > 0.5;
+            let meat = if big { some(Thing::RawBeef, 2, 3) } else { some(Thing::RawMutton, 1, 3) };
+            let hide = match () {
+                _ if genes.get(Gene::Fur) > 0.45 => some(Thing::Wool, 1, 3),
+                _ if genes.get(Gene::Armor) > 0.6 => some(Thing::Chitin, 1, 3),
+                _ => some(Thing::Leather, 2, 3),
+            };
+            vec![meat, hide]
+        }
+        Kind::Critter | Kind::Flier => {
+            let cover = if genes.get(Gene::Fur) > genes.get(Gene::Plumes) + 0.2 { Thing::Wool } else { Thing::Feather };
+            vec![some(Thing::RawChicken, 1, 1), some(cover, 1, 3)]
+        }
+        Kind::Swimmer => vec![some(Thing::RawFish, 1, 1 + (genes.get(Gene::Size) * 2.5) as u16)],
+        Kind::Stalker => vec![some(Thing::Leather, 0, 2), some(Thing::Coal, 0, 2)],
+        Kind::Spitter => vec![some(Thing::Arrow, 1, 4), some(Thing::Stick, 0, 2)],
+        Kind::Lurker => vec![some(Thing::Chitin, 1, 3)],
     };
     loot.retain(|(_, count)| *count > 0);
     loot
@@ -545,6 +564,7 @@ fn all_recipes() -> Vec<Recipe> {
         recipe(Block::PlaneKit.into(), 1, &[(planks, 12), (wool, 6), (iron, 5), (copper, 2), (coal, 4)], bench),
     ]);
     let sulfur = block(Block::Sulfur);
+    recipes.push(recipe(Block::RocketKit.into(), 1, &[(iron, 14), (copper, 6), (sulfur, 6), (coal, 12), (sand, 4)], bench));
     recipes.push(recipe(Block::Tnt.into(), 1, &[(sulfur, 2), (coal, 2), (block(Block::Salt), 1)], bench));
     recipes
 }
@@ -891,7 +911,7 @@ mod tests {
         let mut random = 5;
         for kind in Kind::ALL {
             for _ in 0..50 {
-                have.extend(loot(kind, &mut random).into_iter().map(|(item, _)| item));
+                have.extend(loot(kind, Genes::PLAIN, &mut random).into_iter().map(|(item, _)| item));
             }
         }
         // Loot shouldn't hide that something can't be made.

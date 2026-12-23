@@ -138,6 +138,11 @@ impl Weather {
     }
 }
 
+/// How much of the time the wind comes from the east, from 0 to 1.
+pub fn easterly(z: f32) -> f32 {
+    0.5 + 0.5 * (6.0 * latitude(z)).sin()
+}
+
 /// Average temperature at sea level for how far north or south somewhere is.
 pub fn usual_at(z: f32) -> f32 {
     28.0 - 42.0 * latitude(z).sin().powi(3)

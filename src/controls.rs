@@ -40,7 +40,9 @@ impl Controls {
     }
 
     pub fn look(&self, camera: &mut Camera, dx: f64, dy: f64) {
-        camera.turn(dx as f32 * SENSITIVITY, -dy as f32 * SENSITIVITY);
+        // Upside down, everything is the other way round.
+        let way = if camera.is_upside_down() { -SENSITIVITY } else { SENSITIVITY };
+        camera.turn(dx as f32 * way, -dy as f32 * way);
     }
 
     pub fn input(&self) -> Input {

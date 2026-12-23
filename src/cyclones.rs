@@ -156,7 +156,7 @@ pub fn near(random: &Noise, world: &World, clock: f64, viewer: Vec3) -> Vec<Cycl
                     let place = at((age - 0.04 * i as f32).max(0.0));
                     let place = Vec3::new(place.x, 0.0, place.y);
                     let (x, z) = (place.x.floor() as i32, place.z.floor() as i32);
-                    if world.surface(x, z) >= SEA_LEVEL {
+                    if world.rough_height(glam::Vec2::new(x as f32, z as f32)) >= SEA_LEVEL as f32 {
                         return 0.0;
                     }
                     let (temperature, _) = world.climate(place);

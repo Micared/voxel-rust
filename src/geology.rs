@@ -50,6 +50,14 @@ const BARREN: f32 = 20.0;
 /// The same for hollows where rain has dissolved limestone.
 const SINK_CELL: i32 = 44;
 const SINK_REACH: i32 = 13;
+/// The same for hot spots deep below the plates. They stay put while a plate drifts over them,
+/// so they leave a row of volcanoes behind, this far apart. Only the first is still active.
+const HOTSPOT_CELL: i32 = 2300;
+const HOTSPOT_REACH: i32 = 720;
+const HOTSPOT_STEP: f32 = 148.0;
+const HOTSPOT_RISES: [f32; 5] = [62.0, 46.0, 32.0, 20.0, 12.0];
+/// How high above the sea they stand as islands. The oldest have sunk below it again.
+const ISLAND_PEAKS: [f32; 5] = [36.0, 21.0, 9.0, 2.0, -5.0];
 
 /// Where a layer of sediment settled, which decides what rock it became.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +83,8 @@ struct Crust {
     arc: f32,
     /// How fast plates move past each other here.
     strain: f32,
+    /// Which way the plate drifts.
+    drift: Vec2,
 }
 
 /// The volcanoes and sinkholes around some place.
@@ -90,6 +100,8 @@ struct Volcano {
     /// Height of the land it stands on, and of its rim.
     base: f32,
     summit: f32,
+    /// Whether melt still reaches it.
+    is_active: bool,
 }
 
 /// A crater with lava in it.
@@ -151,9 +163,41 @@ pub struct Column {
     vent: Option<f32>,
     /// Height of the lava in a crater, or 0.
     pub lava: i32,
+    is_extinct: bool,
+    /// Height of the land before it gets rounded to whole blocks.
+    pub exact: f32,
+    /// Height of the topmost water block of a river or lake, or 0. The sea doesn't count.
+    pub water: i32,
+    pub is_lake: bool,
+    /// How well rivers and lakes water the ground, from 0 to 1.
+    pub damp: f32,
+    /// How coarse the bed of a river is, from 0 to 1, and whether it brings gold along.
+    pub coarse: f32,
+    pub has_gold: bool,
+    /// Whether a lake has dried up here.
+    pub is_salty: bool,
 }
 
 impl Column {
+    /// Distance to the middle of a volcano, if it's on one.
+    pub fn vent(&self) -> Option<f32> {
+        self.vent
+    }
+
+    pub fn is_mountain(&self) -> bool {
+        self.uplift > 0.25
+    }
+
+    /// Lowers the land that a volcano stands on.
+    pub fn sink(&mut self, by: f32) {
+        self.ground += by as i32;
+    }
+
+    /// Whether it's under a river or lake.
+    pub fn is_flooded(&self) -> bool {
+        self.water > self.height
+    }
+
     /// Whether it's in or right around a volcano's throat.
     pub fn is_throat(&self) -> bool {
         self.vent.is_some_and(|distance| distance < CRATER + 5.0)
@@ -161,7 +205,7 @@ impl Column {
 
     /// Whether it's too hot and poisonous for soil and plants.
     pub fn is_barren(&self) -> bool {
-        self.vent.is_some_and(|distance| distance < BARREN)
+        !self.is_extinct && self.vent.is_some_and(|distance| distance < BARREN)
     }
 }
 
@@ -203,6 +247,7 @@ pub struct Geology {
     basins: Noise,
     vents: Noise,
     sinks: Noise,
+    hotspots: Noise,
     /// Millions of years since the plates were where they are now, and how far the land has come
     /// up out of the sea since then.
     age: f64,
@@ -233,6 +278,7 @@ impl Geology {
             basins: slow(54, 800.0),
             vents: noise(55),
             sinks: noise(56),
+            hotspots: noise(57),
             age,
             rise: planet.rise(),
         }
@@ -259,9 +305,57 @@ impl Geology {
             (middle.clamp(first, last) - middle).as_vec2().length() < radius
         };
         Landmarks {
-            volcanoes: cells(VENT_CELL).filter_map(|cell| self.volcano(cell, is_near)).collect(),
+            volcanoes: self.volcanoes(first, last).volcanoes,
             sinks: cells(SINK_CELL).filter_map(|cell| self.sink(cell, is_near)).collect(),
         }
+    }
+
+    /// The same, without the sinkholes.
+    pub fn volcanoes(&self, first: IVec2, last: IVec2) -> Landmarks {
+        let cells = |size: i32| {
+            let (first, last) = (first.div_euclid(IVec2::splat(size)), last.div_euclid(IVec2::splat(size)));
+            (first.y..=last.y).flat_map(move |z| (first.x..=last.x).map(move |x| IVec2::new(x, z)))
+        };
+        let is_near = |middle: IVec2, radius: f32| {
+            (middle.clamp(first, last) - middle).as_vec2().length() < radius
+        };
+        let mut volcanoes: Vec<Volcano> =
+            cells(VENT_CELL).filter_map(|cell| self.volcano(cell, is_near)).collect();
+        if self.edition > 2 {
+            volcanoes.extend(cells(HOTSPOT_CELL).flat_map(|cell| self.hotspot(cell, is_near)));
+        }
+        Landmarks { volcanoes, sinks: Vec::new() }
+    }
+
+    /// The row of volcanoes that a hot spot in a cell has made, youngest first.
+    fn hotspot(&self, cell: IVec2, is_near: impl Fn(IVec2, f32) -> bool) -> Vec<Volcano> {
+        let [east, south, size, chance] = self.hotspots.hash(cell).to_le_bytes().map(i32::from);
+        if chance > 130 {
+            return Vec::new();
+        }
+        let room = HOTSPOT_CELL - 2 * HOTSPOT_REACH;
+        let origin = cell * HOTSPOT_CELL + HOTSPOT_REACH + IVec2::new(east, south) * room / 256;
+        if !is_near(origin, HOTSPOT_REACH as f32) {
+            return Vec::new();
+        }
+        let way = self.tectonics(origin.as_vec2()).drift.normalize_or(Vec2::X);
+        (0..HOTSPOT_RISES.len())
+            .filter_map(|i| {
+                let middle = origin + (way * HOTSPOT_STEP * i as f32).round().as_ivec2();
+                let radius = 70.0 - 4.0 * i as f32 + size as f32 / 64.0;
+                if !is_near(middle, radius) {
+                    return None;
+                }
+                let (column, base) = self.land(middle.as_vec2());
+                // Those above sinking plates are made in another way.
+                if column.arc > 0.1 {
+                    return None;
+                }
+                let summit = if base < SEA { SEA + ISLAND_PEAKS[i] } else { base + HOTSPOT_RISES[i] };
+                let summit = summit.min((HEIGHT - 24) as f32).floor();
+                (summit > base + 10.0).then_some(Volcano { middle, radius, base, summit, is_active: i == 0 })
+            })
+            .collect()
     }
 
     /// Like `column`, for when the landmarks around it are known.
@@ -278,16 +372,22 @@ impl Geology {
                 }
             }
             column.ground = height as i32;
+            // Where two of them meet, it's the closer one that counts.
             let volcano = landmarks
                 .volcanoes
                 .iter()
-                .find(|volcano| distance_to(volcano.middle) < volcano.radius);
-            if let Some(&Volcano { middle, radius, base, summit }) = volcano {
+                .filter(|volcano| distance_to(volcano.middle) < volcano.radius)
+                .min_by(|a, b| {
+                    let along = |volcano: &Volcano| distance_to(volcano.middle) / volcano.radius;
+                    if self.edition > 2 { along(a).total_cmp(&along(b)) } else { std::cmp::Ordering::Equal }
+                });
+            if let Some(&Volcano { middle, radius, base, summit, is_active }) = volcano {
                 let distance = distance_to(middle);
                 column.vent = Some(distance);
+                column.is_extinct = !is_active;
                 if distance < CRATER {
                     height = summit - 7.0;
-                    if holds_lava(summit) {
+                    if is_active && holds_lava(summit) {
                         column.lava = summit as i32 - 4;
                     }
                 } else {
@@ -299,6 +399,7 @@ impl Geology {
             }
         }
         // Leave room above the peaks for trees.
+        column.exact = height;
         column.height = (height as i32).clamp(4, HEIGHT - 16);
         column
     }
@@ -307,6 +408,26 @@ impl Geology {
     fn land(&self, p: Vec2) -> (Column, f32) {
         let Crust { oceanic, uplift, arc, .. } = self.tectonics(p);
         let rising = uplift.max(0.0);
+        if self.edition > 2 {
+            // Only what the plates do. Water cuts the valleys later on.
+            let height = self.lowland(p, oceanic)
+                + self.hills.eroded(p / 230.0, 5) * (14.0 + 24.0 * rising)
+                + rising * (16.0 + 118.0 * self.ridges.ridges(p / 330.0, 5))
+                + uplift.min(0.0) * 26.0;
+            let mut height = shelve(height);
+            if height > PEAK_LEVEL {
+                height = PEAK_LEVEL + (height - PEAK_LEVEL) * 0.4;
+            }
+            let column = Column {
+                oceanic,
+                uplift,
+                arc,
+                fold: self.folds.fractal(p / 170.0, 3) * (14.0 + 70.0 * rising),
+                basin: self.basins.fractal(p / 850.0, 2) * 1.3,
+                ..Default::default()
+            };
+            return (column, height);
+        }
         let mut column = Column {
             oceanic,
             uplift,
@@ -330,6 +451,25 @@ impl Geology {
             height = PEAK_LEVEL + (height - PEAK_LEVEL) * 0.4;
         }
         (column, height)
+    }
+
+    /// Lets the layers of rock show in land that water has shaped.
+    pub fn settle(&self, column: &Column, height: f32) -> f32 {
+        self.wear_layers(column, height)
+    }
+
+    /// How easily water wears down the rock at some height, compared to sandstone.
+    pub fn weakness(&self, column: &Column, height: f32) -> f32 {
+        match self.rock(column, height as i32) {
+            Block::Quartzite => 0.35,
+            Block::Granite => 0.42,
+            Block::Basalt | Block::Andesite => 0.5,
+            Block::Slate => 0.75,
+            Block::Limestone | Block::Marble => 0.85,
+            Block::Shale => 1.7,
+            Block::Salt => 2.2,
+            _ => 1.0,
+        }
     }
 
     /// Hard layers stand out as cliffs, and soft ones wear back into gentle slopes.
@@ -369,10 +509,13 @@ impl Geology {
     /// deep enough for the water in them to melt the rock above.
     fn volcano(&self, cell: IVec2, is_near: impl Fn(IVec2, f32) -> bool) -> Option<Volcano> {
         let [east, south, size, chance] = self.vents.hash(cell).to_le_bytes().map(i32::from);
-        let room = VENT_CELL - 2 * VENT_REACH;
-        let middle = cell * VENT_CELL + VENT_REACH + IVec2::new(east, south) * room / 256;
-        let radius = 55.0 + size as f32 / 8.6;
-        if chance > 215 || !is_near(middle, radius) {
+        // Fewer of them with more room to be anywhere look less like a grid.
+        let is_new = self.edition > 2;
+        let reach = if is_new { 68 } else { VENT_REACH };
+        let room = VENT_CELL - 2 * reach;
+        let middle = cell * VENT_CELL + reach + IVec2::new(east, south) * room / 256;
+        let radius = if is_new { 46.0 + size as f32 / 12.0 } else { 55.0 + size as f32 / 8.6 };
+        if chance > if is_new { 125 } else { 215 } || !is_near(middle, radius) {
             return None;
         }
         let (column, base) = self.land(middle.as_vec2());
@@ -385,6 +528,7 @@ impl Geology {
             radius,
             base,
             summit,
+            is_active: true,
         })
     }
 
@@ -392,6 +536,15 @@ impl Geology {
     pub fn vents(&self, spot: Vec2, radius: f32) -> Vec<Vent> {
         if self.edition == 1 {
             return Vec::new();
+        }
+        if self.edition > 2 {
+            let (first, last) = ((spot - radius).as_ivec2(), (spot + radius).as_ivec2());
+            let found = self.volcanoes(first, last).volcanoes.into_iter();
+            return found
+                .filter(|volcano| volcano.is_active && holds_lava(volcano.summit))
+                .filter(|volcano| volcano.middle.as_vec2().distance(spot) < radius)
+                .map(|volcano| Vent { middle: volcano.middle, summit: volcano.summit as i32 })
+                .collect();
         }
         let cell_at = |p: Vec2| p.as_ivec2().div_euclid(IVec2::splat(VENT_CELL));
         let (first, last) = (cell_at(spot - radius), cell_at(spot + radius));
@@ -460,7 +613,9 @@ impl Geology {
         let mut uplift = 0.0;
         let mut arc = 0.0;
         let mut strain = 0.0;
+        let mut drift = Vec2::ZERO;
         for (i, &(share, plate)) in nearby.iter().enumerate() {
+            drift += plate.velocity * share;
             if plate.is_oceanic {
                 oceanic += share;
             }
@@ -505,6 +660,7 @@ impl Geology {
             uplift: uplift.min(1.25),
             arc,
             strain,
+            drift,
         }
     }
 
@@ -739,6 +895,7 @@ impl Geology {
         let grain = self.lumps.hash3(pos) % 100;
         // Volcanic gas leaves sulfur behind where it reaches the air.
         if let Some(distance) = column.vent
+            && !column.is_extinct
             && (CRATER - 1.5..CRATER + 8.0).contains(&distance)
             && pos.y > column.height - 3
             && grain < 45
