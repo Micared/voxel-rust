@@ -250,9 +250,20 @@ impl Ore {
     }
 }
 
-/// Where the mods are kept, next to the worlds.
-pub fn folder() -> Option<PathBuf> {
+/// The mods that were downloaded along with the game, if there are any beside it.
+fn beside_game() -> Option<PathBuf> {
+    let folder = std::env::current_exe().ok()?.parent()?.join("mods");
+    folder.is_dir().then_some(folder)
+}
+
+/// Where players keep mods of their own, next to the worlds.
+fn beside_worlds() -> Option<PathBuf> {
     save::folder().map(|folder| folder.join("mods"))
+}
+
+/// Where the mods are, or most of them.
+pub fn folder() -> Option<PathBuf> {
+    beside_game().or_else(beside_worlds)
 }
 
 /// Shows the folder with the mods in a window of its own.
@@ -269,23 +280,34 @@ pub fn open_folder() -> bool {
 
 /// Reads every mod. Has to happen before anything is drawn.
 pub fn load() {
-    let Some(folder) = folder() else {
-        return;
-    };
-    if !folder.exists()
-        && let Err(error) = write_example(&folder)
+    let (game, worlds) = (beside_game(), beside_worlds());
+    if game.is_none()
+        && let Some(folder) = worlds.as_ref().filter(|folder| !folder.exists())
+        && let Err(error) = write_example(folder)
     {
         eprintln!("could not make a folder for mods: {error}");
     }
-    load_from(&folder);
+    let folders: Vec<PathBuf> = game.into_iter().chain(worlds).filter(|folder| folder.is_dir()).collect();
+    load_all(&folders);
 }
 
 /// Reads every mod in a folder, and leaves a report there.
+#[cfg(test)]
 pub fn load_from(folder: &Path) {
+    load_all(&[folder.to_path_buf()]);
+}
+
+/// Reads every mod in some folders, and leaves a report in the first one.
+fn load_all(folders: &[PathBuf]) {
+    let Some(folder) = folders.first() else {
+        return;
+    };
     let mut loader = Loader::default();
-    loader.add_all(folder);
-    let report = loader.report();
+    loader.add_all(folders);
+    let mut report = loader.report();
     if !report.is_empty() {
+        let places: String = folders.iter().map(|folder| format!("Looked in {}\r\n", folder.display())).collect();
+        report.insert_str(0, &places);
         eprint!("{report}");
         if let Err(error) = fs::write(folder.join("report.txt"), report) {
             eprintln!("could not write the report about mods: {error}");
@@ -401,16 +423,24 @@ struct Loader {
 }
 
 impl Loader {
-    fn add_all(&mut self, folder: &Path) {
-        let Ok(entries) = fs::read_dir(folder) else {
-            return;
+    /// Reads the mods in some folders. If a mod is in several, only the first one counts, even if
+    /// it's switched off there.
+    fn add_all(&mut self, places: &[PathBuf]) {
+        let plain_name = |path: &PathBuf| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            name.trim_start_matches(OFF).to_string()
         };
-        let mut folders: Vec<PathBuf> = entries
-            .filter_map(|entry| Some(entry.ok()?.path()))
-            .filter(|path| path.is_dir())
-            .collect();
-        // The same order every time.
-        folders.sort();
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for place in places {
+            let Ok(entries) = fs::read_dir(place) else {
+                continue;
+            };
+            let known: Vec<String> = folders.iter().map(plain_name).collect();
+            let found = entries.filter_map(|entry| Some(entry.ok()?.path()));
+            folders.extend(found.filter(|path| path.is_dir() && !known.contains(&plain_name(path))));
+        }
+        // The same order for everyone, wherever they keep them.
+        folders.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         for folder in folders {
             let name = folder.file_name().unwrap_or_default().to_string_lossy().to_string();
             if !name.starts_with([OFF, '.']) {
@@ -984,6 +1014,39 @@ mod tests {
     }
 
     #[test]
+    fn mods_beside_the_game_come_first() {
+        let folder = std::env::temp_dir().join(format!("voxel-rust-places-{}", std::process::id()));
+        let (game, worlds) = (folder.join("game"), folder.join("worlds"));
+        let add = |place: &Path, name: &str, lasts: u32| {
+            fs::create_dir_all(place.join(name)).unwrap();
+            let plain = name.trim_start_matches(OFF);
+            let text = format!("[spirit {plain}]\nbody = #101010\ntrim = #101010\nglow = #101010\nlasts = {lasts}");
+            fs::write(place.join(name).join("mod.txt"), text).unwrap();
+        };
+        add(&game, "Moth", 10);
+        add(&game, "Shell", 10);
+        add(&game, "_Weight", 10);
+        // Switched off, a copy, one that's off beside the game, and one that's only here.
+        add(&worlds, "_Moth", 20);
+        add(&worlds, "Shell", 20);
+        add(&worlds, "Weight", 20);
+        add(&worlds, "Owl", 20);
+        let mut loader = Loader::default();
+        loader.add_all(&[game.clone(), worlds.clone()]);
+        let mut only_worlds = Loader::default();
+        only_worlds.add_all(&[folder.join("nothing"), worlds]);
+        fs::remove_dir_all(&folder).unwrap();
+        let found = |loader: &Loader| -> Vec<(String, f32)> {
+            loader.pack.spirits.iter().map(|spirit| (spirit.name.clone(), spirit.lasts)).collect()
+        };
+        assert_eq!(loader.problems, Vec::<String>::new());
+        let expected = [("Moth", 10.0), ("Owl", 20.0), ("Shell", 10.0)];
+        assert_eq!(found(&loader), expected.map(|(name, lasts)| (name.to_string(), lasts)));
+        let expected = [("Owl", 20.0), ("Shell", 20.0), ("Weight", 20.0)];
+        assert_eq!(found(&only_worlds), expected.map(|(name, lasts)| (name.to_string(), lasts)));
+    }
+
+    #[test]
     fn mistakes_are_explained_and_the_rest_still_loads() {
         let folder = std::env::temp_dir().join(format!("voxel-rust-mods-{}", std::process::id()));
         let broken = folder.join("Broken");
@@ -1001,7 +1064,7 @@ mod tests {
             [spaceship Big]\r\n";
         fs::write(broken.join("mod.txt"), text).unwrap();
         let mut loader = Loader::default();
-        loader.add_all(&folder);
+        loader.add_all(std::slice::from_ref(&folder));
         fs::remove_dir_all(&folder).unwrap();
         print!("{}", loader.report());
         assert_eq!(loader.mods, [("Broken".to_string(), 1)]);

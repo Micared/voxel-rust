@@ -9,6 +9,9 @@ don't change it later on.
 
 If something goes wrong, look in report.txt, which appears in here.
 
+The game reads the mods folder beside it first, and then the one next to your worlds. If a mod
+is in both, the one beside the game counts, even if it's switched off there.
+
 
 BLOCKS
 
