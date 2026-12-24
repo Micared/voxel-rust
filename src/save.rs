@@ -20,6 +20,7 @@ use crate::{
     eruptions::{Chamber, Chambers},
     hotbar::SLOTS,
     life::Survivor,
+    mats::Bed,
     mods,
     mobs::{Animal, Herds, Kind},
     planet::{Era, History, OLDEST},
@@ -36,8 +37,8 @@ const MAGIC: &[u8; 4] = b"VOXW";
 /// fourth one had no blocks from mods, the fifth one had no survival, the sixth one had
 /// neither logic boards nor vehicles, in the seventh one the planet never got any older, and in
 /// the eighth one there was only one planet, and animals had no genes. The ninth one knew nothing
-/// about strain.
-const VERSION: u32 = 10;
+/// about strain, and the tenth one had no mats.
+const VERSION: u32 = 11;
 const CHECKSUM_BYTES: usize = 8;
 
 /// Everything that makes up a saved game.
@@ -63,6 +64,8 @@ pub struct Save {
     pub history: History,
     /// Everyone who has used strain here.
     pub adepts: Vec<Adept>,
+    /// The mats that grow on this planet now.
+    pub mats: Vec<Bed>,
 }
 
 impl Save {
@@ -149,6 +152,11 @@ impl Save {
                 bytes.extend(adept.strain.to_le_bytes());
                 bytes.extend(adept.spent.to_le_bytes());
             }
+        }
+
+        if version >= 11 {
+            put_u32(&mut bytes, self.mats.len() as u32);
+            self.mats.iter().for_each(|bed| bed.put(&mut bytes));
         }
 
         let checksum = checksum(&bytes);
@@ -242,6 +250,13 @@ impl Save {
             }
         }
 
+        let mut mats = Vec::new();
+        if version >= 11 {
+            for _ in 0..reader.u32()? {
+                mats.push(Bed::read(&mut reader)?);
+            }
+        }
+
         let is_sound = reader.0.is_empty() && (selected as usize) < SLOTS && looking != Vec3::ZERO;
         is_sound.then_some(Self {
             edition,
@@ -259,6 +274,7 @@ impl Save {
             vehicles,
             history,
             adepts,
+            mats,
         })
     }
 }
@@ -834,6 +850,7 @@ mod tests {
             chambers: [(IVec2::new(-70, 900), Chamber { fill: 0.4, level: 56 })].into(),
             survivor: survivor(),
             adepts: Vec::new(),
+            mats: Vec::new(),
         }
     }
 
@@ -933,6 +950,25 @@ mod tests {
         bytes.drain(8..12);
         bytes[4] = 1;
         assert_eq!(Save::decode(&seal(&bytes)), Some(Save { edition: 1, ..save }));
+    }
+
+    #[test]
+    fn mats_are_kept() {
+        let mut world = crate::world::World::new(crate::SEED);
+        let start = world.start();
+        let clock = std::time::Instant::now();
+        while !world.is_loaded(IVec2::new(start.x as i32, start.z as i32).div_euclid(IVec2::splat(SIZE))) {
+            world.update(start, 0.0);
+            assert!(clock.elapsed().as_secs() < 120, "the land never loaded");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mats = crate::mats::Mats::sown(&world, start);
+        let save = Save { mats: mats.kept(), ..example() };
+        let loaded = Save::decode(&save.encode()).unwrap();
+        assert_eq!(crate::mats::Mats::new(loaded.mats.clone()).living(), mats.living());
+        assert_eq!(loaded, save);
+        // The tenth one didn't have them.
+        assert_eq!(Save::decode(&save.encode_as(10)), Some(example()));
     }
 
     #[test]

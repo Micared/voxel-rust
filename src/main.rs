@@ -37,6 +37,7 @@ mod meters;
 mod mobs;
 mod mods;
 mod moisture;
+mod mats;
 mod net;
 mod noise;
 mod pack;
@@ -97,6 +98,7 @@ use hotbar::Hotbar;
 use hud::{AMBER, FAINT, FrameCounter, Hud, INK};
 use items::{Item, Need, Thing};
 use life::{Life, Survivor};
+use mats::Mats;
 use menu::{Choice, Menu};
 use mobs::{Herds, Kind, Mobs, Spell};
 use net::{HOST, Link};
@@ -272,6 +274,7 @@ fn new_save(seed: u32) -> Save {
         vehicles: Vec::new(),
         history: History::default(),
         adepts: Vec::new(),
+        mats: Vec::new(),
     }
 }
 
@@ -336,6 +339,8 @@ struct App {
     /// Whether a basin makes this player fall up, and all the techniques at work here.
     is_lifted: bool,
     workings: Workings,
+    /// The simplest life there is, on the ground.
+    mats: Mats,
     /// How far spirits may speed up time, until the game closes.
     speed_cap: Cap,
     passage: Passage,
@@ -446,6 +451,7 @@ impl App {
             is_cushioned: false,
             is_lifted: false,
             workings: Workings::new(save.adepts),
+            mats: Mats::new(save.mats),
             speed_cap: Cap::On,
             passage: Passage::new(save.history.eras),
             mobs: Mobs::new(land_seed, save.herds),
@@ -569,6 +575,7 @@ impl App {
             disasters: &mut self.disasters,
             storms: &mut self.storms,
             workings: &mut self.workings,
+            mats: &mut self.mats,
             time_of_day: &mut self.time_of_day,
             player: &self.player,
             camera: &self.camera,
@@ -1648,6 +1655,7 @@ impl App {
                 eras: self.passage.eras.clone(),
             },
             adepts: self.workings.adepts(),
+            mats: self.mats.kept(),
         }
     }
 
@@ -2444,6 +2452,11 @@ impl App {
                 self.shots.throw(from, velocity, Kind::Slinger.strength());
             }
         }
+        if is_livable && self.menu.is_none() {
+            let others = self.host.iter().flat_map(Host::peers).map(Peer::position);
+            let players: Vec<Vec3> = [feet].into_iter().chain(others).collect();
+            self.tend_mats(&players, dt);
+        }
         self.update_party(&camera, dt);
         self.update_shots(feet, &camera, dt);
         self.update_sounds(&camera, dt);
@@ -2458,6 +2471,7 @@ impl App {
         }
         if self.menu.is_none() {
             self.workings.add_to(&mut animals, camera.position);
+            self.mats.add_to(&mut animals, camera.position);
         }
         let is_first_person = (self.view == View::Eyes || staged.is_some()) && self.menu.is_none() && !self.is_dead();
         let mut particles = self.eruptions.particles(&camera);
@@ -2492,6 +2506,9 @@ impl App {
         let reading = self.world.reading(self.camera.position, self.camera.forward());
         let seen = self.world.clear_distance(self.camera.position, self.camera.forward(), 26.0);
         let creature = self.mobs.describe(self.camera.position, self.camera.forward(), seen);
+        // It stops a little short of the ground.
+        let touched = self.camera.position + self.camera.forward() * (seen + 0.27);
+        let creature = creature.or_else(|| self.mats.describe(touched).filter(|_| seen < 12.0));
         let travel_problem = self.travel_problem();
         let is_in_lava = self.world.is_in_lava(camera.position);
         let air = self.describe_air(&camera);

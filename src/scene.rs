@@ -2429,6 +2429,53 @@ mod tests {
         let wet = Conditions { wetness: 1.0, ..Default::default() };
         shoot(&mut scene, ice + Vec3::new(-3.0, 2.0, 5.0), ice + Vec3::new(4.0, -2.0, -8.0), 0.4, "puddles", false, wet);
     }
+    /// Takes pictures of living mats after some time.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_mat_pictures() {
+        use crate::{mats::Mats, mesh::MeshData};
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, world) = load_world(SIZE);
+        let start = world.start();
+        let natives = crate::evolution::Life::new(crate::SEED, world.planet()).mats;
+        let mut mats = Mats::sown(&world, start + Vec3::new(3.0, 0.0, 3.0));
+        for (round, seconds) in [("early", 12), ("later", 200)] {
+            for _ in 0..seconds * 60 {
+                mats.update(&world, &[start], Some(&natives), 0.0, 1.0, 1.0 / 60.0);
+            }
+            for (name, eye, at, time_of_day) in [
+                ("close", Vec3::new(0.0, 1.7, 0.0), Vec3::new(3.5, 0.0, 3.5), 0.42),
+                ("above", Vec3::new(-6.0, 13.0, -6.0), Vec3::new(5.0, 0.0, 5.0), 0.42),
+                ("night", Vec3::new(-1.0, 3.0, -1.0), Vec3::new(5.0, 0.0, 5.0), 0.95),
+            ] {
+                let camera = Camera::looking_at(start + eye, start + at);
+                let mut mesh = MeshData::default();
+                mats.add_to(&mut mesh, camera.position);
+                scene.set_animals(&device, &mesh);
+                let moment = Moment { camera: &camera, time: 20.0, time_of_day, underwater: false, weather: Conditions::default() };
+                take_picture(&device, &queue, &mut scene, &moment, &folder.join(format!("mats {round} {name}")).with_extension("bmp"));
+            }
+        }
+        println!("{} cells", mats.living());
+        for (name, time_of_day) in [("planets day", 0.42), ("planets night", 0.95)] {
+            let mut mesh = MeshData::default();
+            let eye = start + Vec3::new(-4.0, 9.0, -4.0);
+            for seed in 0..6 {
+                let natives = crate::evolution::Life::new(seed, world.planet()).mats;
+                let mut mats = Mats::new(Vec::new());
+                for _ in 0..90 * 60 {
+                    mats.update(&world, &[start], Some(&natives), 0.0, 1.0, 1.0 / 60.0);
+                }
+                mats.add_to(&mut mesh, eye);
+            }
+            scene.set_animals(&device, &mesh);
+            let camera = Camera::looking_at(eye, start + Vec3::new(8.0, 0.0, 6.0));
+            let moment = Moment { camera: &camera, time: 20.0, time_of_day, underwater: false, weather: Conditions::default() };
+            take_picture(&device, &queue, &mut scene, &moment, &folder.join(format!("mats {name}")).with_extension("bmp"));
+        }
+    }
+
     /// Takes pictures of techniques, basins, and the bars that go with them.
     #[test]
     #[ignore = "writes files and needs a graphics card"]

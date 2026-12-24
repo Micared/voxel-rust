@@ -3,9 +3,9 @@
 //!
 //! All of it follows from the age alone, so the same age always gives the same land.
 
-use std::{collections::HashMap, f64::consts::TAU};
+use std::f64::consts::TAU;
 
-use glam::{IVec3, Vec3};
+use glam::Vec3;
 
 use crate::{
     App, DAY_LENGTH, MESSAGE_TIME,
@@ -381,6 +381,7 @@ impl App {
         }
         self.disasters.stop(&mut self.world);
         self.workings.clear();
+        self.mats.clear();
         let changes = self.world.changes();
         let vehicles = self.vehicles.parked();
         let has_changed = changes.edits.values().any(|edits| !edits.is_empty())
@@ -507,14 +508,14 @@ impl App {
 /// Whether a world holds a block, for finding out if something came back.
 #[cfg(test)]
 fn holds(changes: &Changes, block: Block) -> bool {
-    changes.edits.values().flat_map(HashMap::values).any(|&other| other == block)
+    changes.edits.values().flat_map(std::collections::HashMap::values).any(|&other| other == block)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::{collections::HashMap, time::{Duration, Instant}};
 
-    use glam::IVec2;
+    use glam::{IVec2, IVec3};
     use rayon::prelude::*;
 
     use super::*;

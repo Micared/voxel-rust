@@ -11,6 +11,7 @@ use crate::{
     geology::SEA_LEVEL,
     inventory,
     items::{Item, Piece, Plate, Thing, Tier, ToolKind},
+    mats::Wish,
     mobs::Kind,
     party::{self, Action, Guest, Host, News},
     planet::OLDEST,
@@ -29,7 +30,7 @@ const FURTHEST: f32 = 1_000_000.0;
 const MOST_CHOICES: usize = 6;
 
 /// Every command: its name, what goes after that, and what it's for.
-const COMMANDS: [(&str, &str, &str); 19] = [
+const COMMANDS: [(&str, &str, &str); 20] = [
     ("help", "[COMMAND]", "LISTS THE COMMANDS"),
     ("where", "", "TELLS WHERE YOU ARE"),
     ("tp", "X Z, X Y Z, START OR A FRIEND", "TAKES YOU SOMEWHERE"),
@@ -46,6 +47,7 @@ const COMMANDS: [(&str, &str, &str); 19] = [
     ("planet", "[BACK, ON, OFF OR MILLIONS OF YEARS]", "MAKES THE PLANET OLDER, OR TAKES YOU BACK"),
     ("travel", "HOME, NEAR OR A PLANET", "TAKES YOU TO ANOTHER PLANET - P SHOWS THEM ALL"),
     ("life", "", "TELLS WHAT HAS EVOLVED AROUND HERE"),
+    ("mats", "[GROW, GLIDER, ON OR OFF]", "TELLS ABOUT THE LIVING MATS ON THE GROUND, OR SOWS SOME IN FRONT OF YOU"),
     ("strain", "", "TELLS HOW MUCH STRAIN YOU HOLD, AND WHERE IT COMES FROM"),
     ("vr", "ON, OFF OR A SHARPNESS LIKE 80", "PLAYS IN A HEADSET, LIKE F8 - RIGHT HAND: TRIGGER DIGS, A JUMPS, B OPENS THE PACK, STICK TURNS AND PICKS, PRESS IT TO FLY - LEFT HAND: STICK WALKS, PRESS IT TO RUN, TRIGGER BUILDS, GRIP GOES DOWN, X CALLS A SPIRIT OR GETS OUT, Y USES A TECHNIQUE - RIGHT GRIP RESETS YOUR HEIGHT"),
     ("clear", "", "EMPTIES THE CHAT"),
@@ -120,6 +122,7 @@ enum Command {
     /// The name of a planet, or what else was typed.
     Travel(String),
     Life,
+    Mats(Wish),
     Strain,
     /// How sharp the headset's picture should be, or nothing for no headset.
     Headset(Option<f32>),
@@ -285,6 +288,14 @@ fn parse(text: &str) -> Result<Command, String> {
         },
         "travel" => Command::Travel(rest.to_string()),
         "life" => Command::Life,
+        "mats" => Command::Mats(match squash(rest).as_str() {
+            "" => Wish::Tell,
+            "grow" => Wish::Grow,
+            "glider" => Wish::Glider,
+            "on" => Wish::Switch(true),
+            "off" => Wish::Switch(false),
+            _ => return Err("TRY GROW, GLIDER, ON, OR OFF".to_string()),
+        }),
         "strain" => Command::Strain,
         "vr" => match squash(rest).as_str() {
             "on" => Command::Headset(Some(1.0)),
@@ -318,6 +329,7 @@ fn choices(name: &str, players: &[String]) -> Vec<String> {
         "speedcap" => words(&["off", "on"]),
         "planet" => words(&["back", "on", "off"]),
         "travel" => words(&["home", "near"]),
+        "mats" => words(&["grow", "glider", "on", "off"]),
         "vr" => words(&["on", "off"]),
         _ => Vec::new(),
     }
@@ -426,6 +438,7 @@ impl App {
                 | Command::Planet
                 | Command::Life
                 | Command::Strain
+                | Command::Mats(Wish::Tell)
                 | Command::Headset(_)
                 | Command::Clear
                 | Command::Go(Place::Someone(_))
@@ -551,6 +564,7 @@ impl App {
             }
             Command::Life => return Ok(self.describe_life()),
             Command::Strain => return Ok(self.workings.describe()),
+            Command::Mats(wish) => return self.wish_mats(wish),
             Command::Players => {
                 let names: Vec<String> = [self.my_name()].into_iter().chain(self.friends()).collect();
                 format!("HERE: {}", names.join(", "))
@@ -740,6 +754,8 @@ mod tests {
             ("planet back", Command::PlanetBack),
             ("travel near", Command::Travel("near".to_string())),
             ("life", Command::Life),
+            ("mats", Command::Mats(Wish::Tell)),
+            ("mats glider", Command::Mats(Wish::Glider)),
             ("planet 1,250.5", Command::Age(1250.5)),
             ("speedcap 100,000", Command::SpeedCap(Cap::At(100_000.0))),
         ] {
@@ -770,8 +786,8 @@ mod tests {
         let load = |app: &mut App| {
             let started = Instant::now();
             let here = app.player.position();
-            while !is_loaded(app, here) || !is_loaded(app, here + Vec3::X * 8.0) || !is_loaded(app, here - Vec3::X * 8.0) {
-                assert!(started.elapsed() < Duration::from_secs(30), "the land never loaded");
+            while !(0..9).all(|i| is_loaded(app, here + Vec3::new((i % 3 - 1) as f32, 0.0, (i / 3 - 1) as f32) * 10.0)) {
+                assert!(started.elapsed() < Duration::from_secs(120), "the land never loaded");
                 app.world.update(here, 0.01);
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -819,6 +835,14 @@ mod tests {
         app.enter_line("/life");
         println!("{}", app.chat.last());
         assert!(app.chat.last().contains(" - "));
+
+        app.enter_line("/mats grow");
+        println!("{}", app.chat.last());
+        assert!(app.chat.last().contains("SOWN") && app.mats.living() > 10);
+        app.enter_line("/mats glider");
+        assert!(app.chat.last().contains("GLIDER"), "{}", app.chat.last());
+        app.enter_line("/mats off");
+        assert_eq!(app.mats.living(), 0);
 
         app.enter_line("/disaster meteor");
         assert!(app.disasters.sight().is_some());

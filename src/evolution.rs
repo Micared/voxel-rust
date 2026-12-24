@@ -10,6 +10,7 @@ use glam::Vec3;
 use crate::{
     climate::Biome,
     cosmos::Dice,
+    mats::{self, Strain},
     mobs::Kind,
     planet::Planet,
     save::Reader,
@@ -290,6 +291,8 @@ struct Lineage {
 #[derive(Default)]
 pub struct Life {
     pub species: Vec<Species>,
+    /// The simplest life of all, in the order of `Zone`.
+    pub mats: Vec<Strain>,
     settings: Vec<Setting>,
 }
 
@@ -532,7 +535,9 @@ impl Life {
             parent: lineage.parent,
             age: planet.since() - lineage.born,
         });
-        Self { species: species.collect(), settings }
+        let temperatures = Zone::ALL.map(|zone| settings[zone as usize].temperature);
+        let mats = mats::evolve(seed, planet.round(), planet.since() - BEGINS, temperatures);
+        Self { species: species.collect(), mats, settings }
     }
 
     /// The species that lives in some way, in some climate.

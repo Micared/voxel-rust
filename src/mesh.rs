@@ -739,6 +739,33 @@ impl MeshData {
         }
     }
 
+    /// Adds something thin that lies on the ground, from its corner, in any colour. It may shine
+    /// by itself. From far away, the top is enough.
+    pub fn add_tile(&mut self, corner: Vec3, size: Vec3, daylight: f32, color: [f32; 3], shines: bool, has_sides: bool) {
+        let level = |value: f32| (value.clamp(0.0, 1.0) * 15.0).round() as u8;
+        let (hue, shade) = (pack(color[0].rem_euclid(1.0)), level(color[1]) << 4 | level(color[2]));
+        for normal in FACES.into_iter().filter(|normal| *normal == IVec3::Y || has_sides && normal.y == 0) {
+            let (u, v) = face_directions(normal);
+            let first = self.vertices.len() as u32;
+            for (su, sv) in CORNERS {
+                let place = (normal + u * su + v * sv).as_vec3() * 0.5 + 0.5;
+                let uv = if normal.y != 0 { Vec2::new(place.x, place.z) } else { Vec2::new(place.x + place.z - 0.5, 1.0 - place.y) };
+                self.vertices.push(Vertex {
+                    position: corner + place * size,
+                    normal: normal.as_vec3().to_array().map(pack_signed),
+                    heat: pack_signed(if shines { -1.0 } else { 0.0 }),
+                    uv: uv.clamp(Vec2::ZERO, Vec2::ONE).to_array().map(pack),
+                    openness: pack(if normal.y == 0 && place.y < 0.5 { 0.6 } else { 1.0 }),
+                    daylight: pack(daylight),
+                    texture: Texture::BareSkin as u16 | TINTED,
+                    glow: hue,
+                    gleam: shade,
+                });
+            }
+            self.lit.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+        }
+    }
+
     /// Adds the four corners of a face and returns the indices of its two triangles.
     fn add_face(
         &mut self,

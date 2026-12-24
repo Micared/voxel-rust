@@ -42,11 +42,12 @@ use crate::{
     planet::History,
     techniques::{Order, Overview, Tension, Workings},
     vehicles::{self, Vehicles},
+    mats::{Bed, Mats},
     world::{Change, World, bite},
 };
 
 /// Has to go up whenever the messages change, or the land that comes from a seed.
-const VERSION: u32 = 15;
+const VERSION: u32 = 16;
 /// Players in one world, including the host.
 const MOST_PLAYERS: usize = 8;
 /// Longest name of a player, in letters.
@@ -55,6 +56,9 @@ pub const MAX_NAME: usize = 16;
 /// Seconds between telling others where everyone is, and what has changed.
 const SNAPSHOT_INTERVAL: f32 = 1.0 / 15.0;
 const CHANGES_INTERVAL: f32 = 0.1;
+/// Seconds between telling everyone about one bed of mats near them. In between, they work out
+/// for themselves how it goes on.
+const MATS_INTERVAL: f32 = 0.35;
 /// Water and lava only get told about every so many times, as they never stop moving.
 const LIQUIDS_EVERY: u32 = 3;
 /// How far away guests can change things, in blocks. The host sees them a moment late, so this
@@ -112,6 +116,7 @@ pub struct Stage<'a> {
     pub disasters: &'a mut Disasters,
     pub storms: &'a mut Storms,
     pub workings: &'a mut Workings,
+    pub mats: &'a mut Mats,
     pub time_of_day: &'a mut f32,
     pub player: &'a Player,
     pub camera: &'a Camera,
@@ -267,6 +272,8 @@ enum HostMessage {
     Embers(Vec<(IVec3, u8)>),
     /// What's on a logic board now.
     Board(IVec3, Board),
+    /// A bed of mats, as it is right now.
+    Mat(Bed),
     Snapshot(Snapshot),
     News(News),
 }
@@ -612,6 +619,10 @@ impl HostMessage {
                 put_pos(&mut bytes, *pos);
                 board.put(&mut bytes);
             }
+            HostMessage::Mat(bed) => {
+                bytes.push(9);
+                bed.put(&mut bytes);
+            }
             HostMessage::Snapshot(snapshot) => {
                 bytes.push(6);
                 snapshot.put(&mut bytes);
@@ -716,6 +727,7 @@ impl HostMessage {
                 HostMessage::Embers(embers)
             }
             [8] => HostMessage::Board(pos_from(&mut reader)?, Board::read(&mut reader)?),
+            [9] => HostMessage::Mat(Bed::read(&mut reader)?),
             [6] => HostMessage::Snapshot(Snapshot::from(&mut reader)?),
             [7] => HostMessage::News(match reader.take()? {
                 [0] => News::Strike(point_from(&mut reader)?),
@@ -1044,6 +1056,9 @@ pub struct Host {
     rounds: u32,
     snapshot_timer: f32,
     snapshots: u32,
+    mats_timer: f32,
+    /// How many beds of mats everyone has been told about.
+    mats_told: usize,
     news: Vec<News>,
 }
 
@@ -1063,6 +1078,8 @@ impl Host {
             rounds: 0,
             snapshot_timer: 0.0,
             snapshots: 0,
+            mats_timer: 0.0,
+            mats_told: 0,
             news: Vec::new(),
         }
     }
@@ -1182,6 +1199,16 @@ impl Host {
             self.snapshot_timer %= SNAPSHOT_INTERVAL;
             self.send_snapshots(stage);
         }
+        self.mats_timer += dt;
+        if self.mats_timer >= MATS_INTERVAL {
+            self.mats_timer = 0.0;
+            self.mats_told = self.mats_told.wrapping_add(1);
+            for peer in self.peers() {
+                if let Some(bed) = stage.mats.glimpse(peer.pose.position, self.mats_told) {
+                    self.send(peer.id, &HostMessage::Mat(bed));
+                }
+            }
+        }
         std::mem::take(&mut self.news)
     }
 
@@ -1283,6 +1310,8 @@ impl Host {
             },
             // That's between them and the host.
             adepts: Vec::new(),
+            // These come one by one.
+            mats: Vec::new(),
         };
         stage.workings.welcome(id, &name);
         self.send(
@@ -1703,6 +1732,7 @@ impl Guest {
                     stage.world.follow_board(pos, board);
                 }
             }
+            HostMessage::Mat(bed) => stage.mats.follow(bed),
             HostMessage::Snapshot(snapshot) => {
                 if snapshot.number > self.last_snapshot {
                     self.last_snapshot = snapshot.number;
@@ -1715,6 +1745,7 @@ impl Guest {
                     stage.world.turn_to(address, age, Default::default());
                     *stage.eruptions = Eruptions::new(1, Chambers::new());
                     self.pending.clear();
+                    stage.mats.clear();
                 }
                 news.push(heard);
             }
@@ -1780,6 +1811,7 @@ mod tests {
         disasters: Disasters,
         storms: Storms,
         workings: Workings,
+        mats: Mats,
         time_of_day: f32,
         player: Player,
         camera: Camera,
@@ -1798,6 +1830,7 @@ mod tests {
                 disasters: Disasters::new(save.seed),
                 storms: Storms::new(save.seed),
                 workings: workings(),
+                mats: Mats::new(save.mats),
                 time_of_day: save.time_of_day,
                 camera: Camera::looking_at(player.eye(), player.eye() + save.looking),
                 player,
@@ -1813,6 +1846,7 @@ mod tests {
                 disasters: &mut self.disasters,
                 storms: &mut self.storms,
                 workings: &mut self.workings,
+                mats: &mut self.mats,
                 time_of_day: &mut self.time_of_day,
                 player: &self.player,
                 camera: &self.camera,
@@ -1852,6 +1886,7 @@ mod tests {
                 vehicles: Vec::new(),
                 history: History::default(),
                 adepts: Vec::new(),
+                mats: Vec::new(),
             };
             let mut here = Side::new(save, Role::Host);
             // Something from before the guest came.
@@ -2148,6 +2183,27 @@ mod tests {
     }
 
     #[test]
+    fn everyone_sees_the_mats() {
+        let mut game = Game::new();
+        let feet = game.here.player.position();
+        game.here.mats = Mats::sown(&game.here.world, feet);
+        game.until(|game| {
+            game.here.mats.update(&game.here.world, &[feet], Some(&[]), 0.0, 1.0, DT);
+            game.there.mats.update(&game.there.world, &[feet], None, 0.0, 1.0, DT);
+            game.there.mats.living() > 10
+        });
+        // The guest works out by itself how they go on, and it comes to the same.
+        for _ in 0..240 {
+            game.step();
+            game.here.mats.update(&game.here.world, &[feet], Some(&[]), 0.0, 1.0, DT);
+            game.there.mats.update(&game.there.world, &[feet], None, 0.0, 1.0, DT);
+        }
+        let (here, there) = (game.here.mats.living() as f32, game.there.mats.living() as f32);
+        println!("{here} cells here and {there} there");
+        assert!((here - there).abs() < 0.35 * here.max(there) + 10.0);
+    }
+
+    #[test]
     fn guests_can_go_far_away_and_see_the_animals_there() {
         let mut game = Game::new();
         let places = crate::mobs::inland(&game.here.world, 4);
@@ -2168,6 +2224,11 @@ mod tests {
             game.step();
         }
         game.until(|game| game.guest.pending.is_empty() && game.agrees());
+        // More of them may still be settling in, and the guest hears of that a moment later.
+        game.until(|game| {
+            let (seen, real) = (game.there.mobs.sightings(place).len(), game.here.mobs.sightings(place).len());
+            real > 0 && seen.abs_diff(real) < 3
+        });
         let (seen, real) = (game.there.mobs.sightings(place), game.here.mobs.sightings(place));
         println!("the guest sees {} of {} animals", seen.len(), real.len());
         assert!(!real.is_empty() && seen.len().abs_diff(real.len()) < 3);

@@ -51,6 +51,8 @@ const LIGHT_INTERVAL: f32 = 0.7;
 const BIRTH_INTERVAL: f32 = 75.0;
 const NEWBORN: f32 = 0.4;
 const GROWS_UP: f32 = 240.0;
+/// Seconds that every bite of a mat brings the next birth closer.
+const BITE_WORTH: f32 = 0.05;
 /// Most of one kind around a place. With more than that, the one that suits it least dies first.
 const MOST_IN_HERD: usize = 7;
 
@@ -1254,6 +1256,19 @@ impl Mobs {
             self.life_of = Some(planet);
         }
         &self.life
+    }
+
+    /// Where animals have their mouths on the ground right now.
+    pub fn mouths(&self) -> Vec<Vec3> {
+        let eats = |mob: &&Mob| {
+            mob.is_grazing && matches!(mob.kind, Kind::Cow | Kind::Sheep | Kind::Hen | Kind::Beast | Kind::Critter)
+        };
+        self.mobs.iter().filter(eats).map(|mob| mob.body.position + mob.ahead() * mob.body.half_width * 2.0).collect()
+    }
+
+    /// Animals that find plenty to eat have young ones sooner.
+    pub fn feed(&mut self, bites: u32) {
+        self.birth_timer -= bites as f32 * BITE_WORTH;
     }
 
     /// Generations go by faster along with the days, up to a point.
