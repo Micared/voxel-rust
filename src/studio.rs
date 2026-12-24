@@ -59,10 +59,13 @@ pub enum Effect {
     Hurt,
     Cloth,
     Craft,
+    Birdsong,
+    Frog,
+    Drip,
 }
 
 impl Effect {
-    pub const ALL: [Effect; 39] = [
+    pub const ALL: [Effect; 42] = [
         Effect::Stone,
         Effect::Soil,
         Effect::Sand,
@@ -102,6 +105,9 @@ impl Effect {
         Effect::Hurt,
         Effect::Cloth,
         Effect::Craft,
+        Effect::Birdsong,
+        Effect::Frog,
+        Effect::Drip,
     ];
 
     /// What it sounds like to dig or place a block.
@@ -180,6 +186,9 @@ impl Effect {
             Effect::Hurt => 0.38,
             Effect::Cloth => 0.55,
             Effect::Craft => 0.5,
+            Effect::Birdsong => 2.2,
+            Effect::Frog => 1.1,
+            Effect::Drip => 0.45,
         }
     }
 }
@@ -1042,6 +1051,66 @@ pub fn render(effect: Effect, take: usize, rate: f32) -> Vec<f32> {
             }
             let clicks = |t: f32| burst(t, 0.0006, 140.0) + burst(t - second, 0.0006, 140.0);
             let layers = vec![(1.0, taps), (0.4, s.rush(0.8, |_| 2300.0, clicks))];
+            s.finish(layers)
+        }
+        Effect::Birdsong => {
+            // A few notes of the same bird: each one slides, and some of them are trills.
+            let base = s.pick((2500.0, 4300.0));
+            let mut notes = Vec::new();
+            let mut start = 0.03;
+            while start < length - 0.45 {
+                let repeats = 1 + (s.roll() * 3.6) as usize;
+                let (from, to) = (s.vary(base, 0.28), s.vary(base, 0.28));
+                let long = s.pick((0.05, 0.19));
+                let trill = if s.roll() < 0.3 { s.pick((24.0, 42.0)) } else { 0.0 };
+                for _ in 0..repeats {
+                    if start + long < length - 0.05 {
+                        notes.push((start, long, from, to, trill));
+                    }
+                    start += long + s.pick((0.025, 0.06));
+                }
+                start += s.pick((0.05, 0.2));
+            }
+            let note = |t: f32| notes.iter().copied().find(|(start, long, ..)| (*start..start + long).contains(&t));
+            let pitch = |t: f32| {
+                note(t).map_or(base, |(start, long, from, to, trill)| {
+                    mix(from, to, ease(t, start, start + long)) * (1.0 + 0.09 * (TAU * trill * (t - start)).sin())
+                })
+            };
+            let level = |t: f32| note(t).map_or(0.0, |(start, long, ..)| (PI * (t - start) / long).sin().powf(0.7));
+            let layers = vec![
+                (1.0, s.hum(pitch, level)),
+                (0.1, s.hum(|t| pitch(t) * 2.0, |t| level(t).powi(2))),
+                (0.03, s.rush(1.5, pitch, level)),
+            ];
+            s.finish(layers)
+        }
+        Effect::Frog => {
+            // The skin under its chin snaps dozens of times in every croak.
+            let (base, rate_of_snaps) = (s.vary(620.0, 0.18), s.vary(46.0, 0.15));
+            let (first, second) = (s.vary(0.3, 0.12), s.vary(0.5, 0.06));
+            let croak = |t: f32| {
+                let one = ease(t, 0.01, 0.07) * ease(first - t, 0.0, 0.09);
+                let two = ease(t, second, second + 0.06) * ease(second + first * 1.25 - t, 0.0, 0.12);
+                (one + two) * (-7.0 * (t * rate_of_snaps).fract()).exp()
+            };
+            let layers = vec![
+                (1.0, s.hum(|t| base * (1.0 + 0.12 * ease(t, 0.0, 0.3)), croak)),
+                (0.6, s.hum(|_| base * 2.55, croak)),
+                (0.25, s.rush(4.0, |_| base * 1.7, croak)),
+            ];
+            s.finish(layers)
+        }
+        Effect::Drip => {
+            // The drop itself hardly makes a sound. It's the bubble it drags under that rings.
+            let pitch = s.vary(1050.0, 0.3);
+            let (gap, rise) = (s.vary(0.022, 0.3), s.vary(1.1, 0.4));
+            let mut tick = s.silence();
+            s.ping(&mut tick, 0.0, pitch * 3.1, 420.0, 1.0);
+            let layers = vec![
+                (0.2, tick),
+                (1.0, s.hum(|t| pitch * (1.0 + rise * (t - gap).max(0.0) * 5.0), |t| burst(t - gap, 0.002, 38.0))),
+            ];
             s.finish(layers)
         }
     }

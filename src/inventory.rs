@@ -1,12 +1,12 @@
 //! A panel with every kind of block, to choose what goes in the hotbar.
 
-use glam::{Vec2, Vec4};
+use glam::Vec2;
 
 use crate::{
     chunk::Block,
     circuits::Part,
     hotbar::{self, SLOT_PITCH, SLOT_SIZE},
-    hud::{Hud, LETTER_HEIGHT},
+    hud::{FAINT, Hud, INK, LETTER_HEIGHT},
     mods,
 };
 
@@ -147,30 +147,25 @@ pub fn block_at(hud: &Hud, mouse: Vec2, scrolled: usize) -> Option<Block> {
 pub fn draw(hud: &mut Hud, mouse: Vec2, scrolled: usize) {
     let layout = Layout::new(hud);
     let scale = layout.scale;
-    hud.rectangle(Vec2::ZERO, hud.size(), Vec4::new(0.0, 0.0, 0.0, 0.4));
-    let border = Vec2::splat(scale);
-    let edge = Vec4::new(0.3, 0.33, 0.4, 1.0);
-    hud.rectangle(layout.corner - border, layout.size + border * 2.0, edge);
-    let back = Vec4::new(0.025, 0.028, 0.036, 1.0);
-    hud.rectangle(layout.corner, layout.size, back);
+    hud.dim(0.5);
+    hud.panel(layout.corner, layout.size, scale);
 
     let pointed = block_at(hud, mouse, scrolled);
     for (i, block) in shown(scrolled).into_iter().enumerate() {
         hotbar::draw_slot(hud, layout.slot(i), scale, block, pointed == Some(block));
     }
     let line = layout.corner + Vec2::splat(MARGIN * scale);
-    hud.letters(line, scale, "INVENTORY", Vec4::ONE);
+    hud.heading(line, scale, layout.size.x - MARGIN * 2.0 * scale, "INVENTORY");
     let below = line + Vec2::Y * (layout.size.y - (MARGIN * 2.0 + LETTER_HEIGHT as f32) * scale);
     match pointed {
-        Some(block) => hud.letters(below, scale, &hotbar::name(block), Vec4::ONE),
+        Some(block) => hud.letters(below, scale, &hotbar::name(block), INK),
         None => {
-            let gray = Vec4::new(0.45, 0.45, 0.45, 1.0);
             let hint = if hidden_rows() > 0 {
                 "CLICK A BLOCK TO USE IT - SCROLL FOR MORE"
             } else {
                 "CLICK A BLOCK TO PUT IT IN YOUR HOTBAR"
             };
-            hud.letters(below, scale, hint, gray);
+            hud.letters(below, scale, hint, FAINT);
         }
     }
 }

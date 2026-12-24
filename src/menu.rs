@@ -5,11 +5,11 @@ use std::{
     time::SystemTime,
 };
 
-use glam::{Vec2, Vec4};
+use glam::Vec2;
 use winit::keyboard::KeyCode;
 
 use crate::{
-    hud::{Hud, LETTER_HEIGHT},
+    hud::{AMBER, FAINT, Hud, INK, LETTER_HEIGHT, Look, WARNING},
     mods, net, party,
     save::{self, SavedWorld},
 };
@@ -25,9 +25,6 @@ const ROWS: usize = 6;
 /// Letters of a long name that fit next to the time.
 const SHOWN_LETTERS: usize = 32;
 
-const WHITE: Vec4 = Vec4::ONE;
-const GRAY: Vec4 = Vec4::new(0.45, 0.45, 0.45, 1.0);
-const WARNING: Vec4 = Vec4::new(1.0, 0.45, 0.1, 1.0);
 
 /// What the player decided on, with the file it's about.
 #[derive(Debug, PartialEq)]
@@ -311,41 +308,41 @@ impl Menu {
 
     pub fn draw(&self, hud: &mut Hud, mouse: Vec2) {
         let (scale, corner, size) = Self::layout(hud);
-        hud.rectangle(Vec2::ZERO, hud.size(), Vec4::new(0.0, 0.0, 0.0, 0.25));
-        let border = Vec2::splat(scale);
-        let edge = Vec4::new(0.3, 0.33, 0.4, 1.0);
-        hud.rectangle(corner - border, size + border * 2.0, edge);
-        hud.rectangle(corner, size, Vec4::new(0.025, 0.028, 0.036, 1.0));
+        hud.dim(0.5);
+        hud.panel(corner, size, scale);
 
         let line = |x: f32, y: f32| corner + Vec2::new(x, y) * scale;
-        hud.letters(line(MARGIN, MARGIN), scale * 2.0, "VOXEL ENGINE", WHITE);
+        hud.letters(line(MARGIN, MARGIN), scale * 2.0, "VOXEL ENGINE", INK);
         let heading = match (&self.naming, &self.joining) {
             (Some(_), _) => "NEW WORLD",
             (_, Some(_)) => "JOIN A FRIEND",
             _ => "YOUR WORLDS",
         };
         let start = WIDTH - MARGIN - Hud::text_width(1.0, heading);
-        hud.letters(line(start, MARGIN + 5.0), scale, heading, GRAY);
+        hud.letters(line(start, MARGIN + 5.0), scale, heading, FAINT);
+        let wide = Vec2::new((WIDTH - MARGIN * 2.0) * scale, (scale * 0.4).max(1.0));
+        hud.rectangle(line(MARGIN, MARGIN + 16.0), wide, FAINT.with_w(0.35));
+        hud.rectangle(line(MARGIN, MARGIN + 16.0), wide * Vec2::new(0.16, 1.0), AMBER);
 
         let middle = MARGIN + TITLE_HEIGHT;
         if let Some(form) = &self.joining {
             if form.is_waiting {
-                hud.letters(line(MARGIN, middle + 8.0), scale, "LOOKING FOR YOUR FRIEND...", WHITE);
+                hud.letters(line(MARGIN, middle + 8.0), scale, "LOOKING FOR YOUR FRIEND...", INK);
             } else {
                 let above = |row: f32| line(MARGIN, middle + row * ROW_PITCH + 9.0);
-                hud.letters(above(0.0), scale, "YOUR NAME:", GRAY);
-                hud.letters(above(2.0), scale, "THE CODE FROM YOUR FRIEND:", GRAY);
+                hud.letters(above(0.0), scale, "YOUR NAME:", FAINT);
+                hud.letters(above(2.0), scale, "THE CODE FROM YOUR FRIEND:", FAINT);
             }
         } else if let Some(name) = &self.naming {
-            hud.letters(line(MARGIN, middle + 8.0), scale, "TYPE A NAME:", GRAY);
+            hud.letters(line(MARGIN, middle + 8.0), scale, "TYPE A NAME:", FAINT);
             let field = Vec2::new(WIDTH - MARGIN * 2.0, ROW_HEIGHT) * scale;
-            hud.rectangle(line(MARGIN, middle + 20.0), field, Vec4::new(0.0, 0.0, 0.0, 1.0));
-            hud.letters(line(MARGIN + 5.0, middle + 25.0), scale, name, WHITE);
-            let end = MARGIN + 5.0 + name.chars().count() as f32 * 4.0;
-            let caret = Vec2::new(1.0, LETTER_HEIGHT as f32 + 2.0) * scale;
-            hud.rectangle(line(end, middle + 24.0), caret, WHITE);
+            hud.button(line(MARGIN, middle + 20.0), field, scale, Look::Field, true);
+            hud.letters(line(MARGIN + 5.0, middle + 25.0), scale, name, INK);
+            let end = MARGIN + 5.5 + Hud::text_width(1.0, name);
+            let caret = Vec2::new(0.7, LETTER_HEIGHT as f32 + 2.0) * scale;
+            hud.rectangle(line(end, middle + 24.0), caret, AMBER);
         } else if self.worlds.is_empty() {
-            hud.letters(line(MARGIN, middle + 8.0), scale, "NO WORLDS YET", GRAY);
+            hud.letters(line(MARGIN, middle + 8.0), scale, "NO WORLDS YET", FAINT);
         }
 
         if self.naming.is_some() {
@@ -354,27 +351,29 @@ impl Menu {
             } else {
                 "HEALTH - HUNGER - TOOLS - MONSTERS AT NIGHT"
             };
-            hud.letters(line(MARGIN, middle + 4.0 * ROW_PITCH + 5.0), scale, about, GRAY);
+            hud.letters(line(MARGIN, middle + 4.0 * ROW_PITCH + 5.0), scale, about, FAINT);
         }
         let pointed = self.button_at(hud, mouse);
         let now = SystemTime::now();
         for (button, corner, size) in self.buttons(hud) {
-            let color = match (button, pointed == Some(button)) {
-                (Button::World(_), false) => Vec4::new(0.055, 0.06, 0.08, 1.0),
-                (Button::NameField | Button::CodeField, _) => Vec4::new(0.0, 0.0, 0.0, 1.0),
-                (_, false) => Vec4::new(0.03, 0.12, 0.13, 1.0),
-                (_, true) => Vec4::new(0.05, 0.26, 0.29, 1.0),
+            let is_typed_in = matches!((button, &self.joining), (Button::NameField, Some(form)) if !form.is_on_code)
+                || matches!((button, &self.joining), (Button::CodeField, Some(form)) if form.is_on_code);
+            let look = match button {
+                Button::World(_) => Look::Row,
+                Button::NameField | Button::CodeField => Look::Field,
+                Button::New | Button::Create | Button::Join => Look::Main,
+                _ => Look::Button,
             };
-            hud.rectangle(corner, size, color);
+            hud.button(corner, size, scale, look, pointed == Some(button) || is_typed_in);
             let left = corner + Vec2::splat(5.0) * scale;
             let label = match button {
                 Button::World(i) => {
                     let world = &self.worlds[i];
                     let name: String = world.name.chars().take(SHOWN_LETTERS).collect();
-                    hud.letters(left, scale, &name, WHITE);
+                    hud.letters(left, scale, &name, INK);
                     let age = world.saved.map(|time| age(time, now)).unwrap_or_default();
                     let start = size.x - 5.0 * scale - Hud::text_width(scale, &age);
-                    hud.letters(corner + Vec2::new(start, 5.0 * scale), scale, &age, GRAY);
+                    hud.letters(corner + Vec2::new(start, 5.0 * scale), scale, &age, FAINT);
                     continue;
                 }
                 Button::NameField | Button::CodeField => {
@@ -383,11 +382,11 @@ impl Menu {
                     };
                     let is_code = button == Button::CodeField;
                     let typed = if is_code { net::spaced_code(&form.code) } else { form.name.clone() };
-                    hud.letters(left, scale, &typed, WHITE);
+                    hud.letters(left, scale, &typed, INK);
                     if form.is_on_code == is_code {
-                        let end = Vec2::new(typed.len() as f32 * 4.0, -1.0);
-                        let caret = Vec2::new(1.0, LETTER_HEIGHT as f32 + 2.0) * scale;
-                        hud.rectangle(left + end * scale, caret, WHITE);
+                        let end = Vec2::new(Hud::text_width(1.0, &typed) + 0.5, -1.0);
+                        let caret = Vec2::new(0.7, LETTER_HEIGHT as f32 + 2.0) * scale;
+                        hud.rectangle(left + end * scale, caret, AMBER);
                     }
                     continue;
                 }
@@ -402,20 +401,20 @@ impl Menu {
                 Button::Cancel => "CANCEL",
             };
             let start = ((size.x - Hud::text_width(scale, label)) / 2.0).round();
-            hud.letters(corner + Vec2::new(start, 5.0 * scale), scale, label, WHITE);
+            hud.letters(corner + Vec2::new(start, 5.0 * scale), scale, label, INK);
         }
 
         let hidden = self.worlds.len().saturating_sub(self.scrolled + ROWS);
         let (note, color) = match (&self.message, &self.naming) {
             (Some(message), _) => (message.clone(), WARNING),
             (None, None) if self.joining.is_some() => {
-                ("THEY GET A CODE BY PRESSING H IN THEIR WORLD".to_string(), GRAY)
+                ("THEY GET A CODE BY PRESSING H IN THEIR WORLD".to_string(), FAINT)
             }
-            (None, Some(_)) => ("ENTER TO CREATE - ESC TO CANCEL".to_string(), GRAY),
-            (None, None) if hidden > 0 => (format!("SCROLL FOR {hidden} MORE"), GRAY),
+            (None, Some(_)) => ("ENTER TO CREATE - ESC TO CANCEL".to_string(), FAINT),
+            (None, None) if hidden > 0 => (format!("SCROLL FOR {hidden} MORE"), FAINT),
             (None, None) => match mods::note() {
-                Some(note) => (format!("CLICK A WORLD - {note}"), GRAY),
-                None => ("CLICK A WORLD TO PLAY".to_string(), GRAY),
+                Some(note) => (format!("CLICK A WORLD - {note}"), FAINT),
+                None => ("CLICK A WORLD TO PLAY".to_string(), FAINT),
             },
         };
         let below = middle + ROW_PITCH * (ROWS + 1) as f32 + 5.0;

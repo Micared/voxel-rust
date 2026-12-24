@@ -69,6 +69,7 @@ This adds a spirit that you call with J, and send away with J. Its power is one 
     power = gravity            You're light. Press U to fall up and walk on ceilings, while
                                creatures around you float, and U again to come back down.
     power = stillness          Creatures around you slow down until they hardly move.
+    power = strain             Strain gathers twice as fast for you. (See TECHNIQUES.)
 
 These are the other settings:
 
@@ -83,7 +84,72 @@ These are the other settings:
     lasts = 60                 Seconds until the end, from 5 to 600.
 
 If there are several, hold Shift and press J to pick another one. In someone else's world,
-only the host can call one.
+only the host can call one with J, but a technique can call one for anybody.
+
+
+TECHNIQUES
+
+This adds a technique that you use with Q. Hold Shift and press Q to pick another one.
+
+    [technique Scree Rush]
+    effect = push
+    cost = 14
+    trim = #6b6459
+    glow = #d9b45c
+
+Techniques use up strain, which is what builds up in the ground before it gives way. It
+gathers slowly in calm, young land, and much faster near earthquakes and other disasters,
+in storms, where plates grind past each other, and on old or dead planets. Type /strain in
+the chat to see how much you have and where it comes from.
+
+The effect is one of these:
+
+    effect = push              Throws creatures, other players and loose soil away from you.
+    effect = pull              Brings them closer.
+    effect = erode             Wears down the ground where you look. Soil goes first.
+    effect = restore           Brings back the land where you look, as it was before anyone
+                               dug there. Buildings stay, and ore turns into plain stone.
+    effect = weather           Changes the air for a while. Needs one of these, or both:
+        humidity = 45              From -100 to 100, in percent.
+        pressure = -16             From -30 to 30, in hPa. Low pressure brings clouds.
+    effect = summon            Calls a spirit, which can be from any mod:
+        spirit = Cairn
+    effect = domain            Opens a basin around you, where one rule is bent:
+        rule = gravity             Everything falls up.
+        rule = time                Everyone but you is slow, and so are water and fire.
+        rule = weather             The weather stays just as it is.
+        rule = erosion             Nothing wears away, and the land comes back.
+
+These are the other settings. Only the cost and the two colors are needed:
+
+    cost = 14                  Strain that it uses up.
+    cooldown = 3               Seconds until you can use it again. At least 20 for a basin.
+    range = 14                 How far it reaches ahead of you, from 2 to 24 blocks.
+    radius = 5                 How wide it is, from 1 to 10 blocks. For weather it's from 5
+                               to 60, and for a basin from 10 to 40.
+    shape = cone               For push and pull. Can be cone or line.
+    strength = 1               From 0.1 to 3, for push, pull, erode and restore.
+    lasts = 4                  Seconds. Not for push, pull and summon. A basin can stay open
+                               for 5 to 60 seconds.
+    rank = 1                   Who can use it, from 1 to 5.
+    needs = Cairn              A spirit that has to be with you. "any" allows all of them.
+    look = shards              What flies around. Can be dust, sparks, shards or drops.
+    trim = #6b6459             Its colors.
+    glow = #d9b45c
+
+Your rank only depends on how much strain you've used in a world so far:
+
+    1  SILT       from the start      holds 100
+    2  SHALE      150 used            holds 130
+    3  SLATE      500 used            holds 170
+    4  GRANITE    1200 used           holds 220
+    5  BEDROCK    2500 used           holds 280
+
+In creative, everyone can use everything, and strain comes back quickly. Each player can
+have one basin open, and there can be three in all.
+
+With friends, everyone needs the same techniques and spirits, and they all see what the
+others do.
 
 
 REMOVING A MOD

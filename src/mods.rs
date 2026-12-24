@@ -18,6 +18,7 @@ use crate::{
     save,
     sound::Effect,
     spirits::{Design, MOST_DAYS, MOST_HASTE, Power},
+    techniques::{self, Look, RANKS, Rule, Technique},
     textures::{GLINTS, Layer, RESOLUTION, SWAYS, Texture},
 };
 
@@ -40,10 +41,12 @@ const EXAMPLE: [(&str, &[u8]); 4] = [
     ("lantern.png", include_bytes!("../mods/_Gemstones/lantern.png")),
 ];
 
-const SPIRITS: [(&str, &str); 3] = [
+const TEXTS: [(&str, &str); 5] = [
     ("_Eventide", include_str!("../mods/Eventide/mod.txt")),
     ("_Plumbob", include_str!("../mods/Plumbob/mod.txt")),
     ("_Stillwater", include_str!("../mods/Stillwater/mod.txt")),
+    ("_Faultwork", include_str!("../mods/Faultwork/mod.txt")),
+    ("_Basins", include_str!("../mods/Basins/mod.txt")),
 ];
 
 /// Colours in linear light, row by row from the top left.
@@ -112,6 +115,7 @@ struct Pack {
     replaced: HashMap<u16, Picture>,
     ores: Vec<Ore>,
     spirits: Vec<Design>,
+    techniques: Vec<Technique>,
     /// What to say about it on the first screen.
     note: Option<String>,
 }
@@ -173,6 +177,13 @@ pub fn fingerprint() -> u64 {
         } = ore;
         parts.push(format!("{block:?} {within:?} {lowest} {highest} {chance} {radius} {salt}"));
     }
+    // Others are told about these by their numbers.
+    for spirit in spirits() {
+        parts.push(format!("{} {:?} {}", spirit.name, spirit.power, spirit.lasts));
+    }
+    for Technique { name, effect, cost, cooldown, range, radius, strength, lasts, rank, needs, is_cone, .. } in techniques() {
+        parts.push(format!("{name} {effect:?} {cost} {cooldown} {range} {radius} {strength} {lasts} {rank} {needs:?} {is_cone}"));
+    }
     let bytes = parts.iter().flat_map(|part| part.bytes().chain([0]));
     bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3)
@@ -191,6 +202,11 @@ pub fn replacement(texture: Texture) -> Option<&'static Picture> {
 /// Every spirit that can be called.
 pub fn spirits() -> &'static [Design] {
     PACK.get().map_or(&[], |pack| &pack.spirits)
+}
+
+/// Every technique that can be used.
+pub fn techniques() -> &'static [Technique] {
+    PACK.get().map_or(&[], |pack| &pack.techniques)
 }
 
 /// Something to say about the mods on the first screen, if there are any.
@@ -286,7 +302,7 @@ fn write_example(folder: &Path) -> std::io::Result<()> {
         fs::write(example.join(name), bytes)?;
     }
     // These are switched off as well, until someone wants them.
-    for (name, text) in SPIRITS {
+    for (name, text) in TEXTS {
         let spirit = folder.join(name);
         fs::create_dir_all(&spirit)?;
         fs::write(spirit.join("mod.txt"), text)?;
@@ -426,6 +442,7 @@ impl Loader {
                 "block" => self.add_block(name, folder, &section),
                 "texture" => self.replace_texture(folder, &section),
                 "spirit" => self.add_spirit(name, &section),
+                "technique" => self.add_technique(name, &section),
                 other => Err(format!("there's no such thing as a \"{other}\"")),
             };
             match added {
@@ -556,8 +573,9 @@ impl Loader {
             None | Some("time") => Power::Time,
             Some("gravity") => Power::Gravity,
             Some("stillness") => Power::Stillness,
+            Some("strain") => Power::Strain,
             Some(other) => {
-                return Err(format!("power should be time, gravity or stillness, not \"{other}\""));
+                return Err(format!("power should be time, gravity, stillness or strain, not \"{other}\""));
             }
         };
         if power != Power::Time && (section.get("days").is_some() || section.get("haste").is_some()) {
@@ -577,6 +595,112 @@ impl Loader {
         }
         let (body, trim, glow) = (layers[0], layers[1], layers[2]);
         self.pack.spirits.push(Design { name: name.to_string(), power, body, trim, glow, days, haste, lasts });
+        Ok(())
+    }
+
+    fn add_technique(&mut self, mod_name: &str, section: &Section) -> Result<(), String> {
+        section.check_keys(&[
+            "effect", "cost", "cooldown", "range", "radius", "shape", "strength", "lasts", "rank", "needs", "spirit",
+            "rule", "humidity", "pressure", "look", "trim", "glow",
+        ])?;
+        let name = section.name.as_str();
+        if name.is_empty() || name.len() > save::MAX_NAME || !name.chars().all(save::is_allowed) {
+            return Err("a name can only have up to 24 letters, digits, spaces and dashes".into());
+        }
+        if self.pack.techniques.iter().any(|known| is_same_name(&known.name, name)) {
+            return Err("there's already a technique with that name".into());
+        }
+        if self.pack.techniques.len() >= techniques::MOST_KNOWN {
+            return Err("there's no room for any more techniques".into());
+        }
+        let kind = section.get("effect").ok_or("it needs an effect")?;
+        let effect = match kind {
+            "push" => techniques::Effect::Push,
+            "pull" => techniques::Effect::Pull,
+            "erode" => techniques::Effect::Erode,
+            "restore" => techniques::Effect::Restore,
+            "weather" => {
+                let damp = section.number("humidity", -100.0, 100.0)?.unwrap_or(0.0) / 100.0;
+                let pressure = section.number("pressure", -30.0, 30.0)?.unwrap_or(0.0);
+                if damp == 0.0 && pressure == 0.0 {
+                    return Err("it needs humidity or pressure, or it wouldn't do anything".into());
+                }
+                techniques::Effect::Weather { damp, pressure }
+            }
+            "summon" => techniques::Effect::Summon(section.get("spirit").ok_or("it needs the name of a spirit")?.to_string()),
+            "domain" => techniques::Effect::Domain(match section.get("rule") {
+                Some("gravity") => Rule::Gravity,
+                Some("time") => Rule::Time,
+                Some("weather") => Rule::Weather,
+                Some("erosion") => Rule::Erosion,
+                _ => return Err("rule should be gravity, time, weather or erosion".into()),
+            }),
+            other => {
+                return Err(format!(
+                    "effect should be push, pull, erode, weather, restore, summon or domain, not \"{other}\""
+                ));
+            }
+        };
+        for (key, wanted) in [("rule", "domain"), ("spirit", "summon"), ("humidity", "weather"), ("pressure", "weather")] {
+            if section.get(key).is_some() && kind != wanted {
+                return Err(format!("{key} is only for the effect {wanted}"));
+            }
+        }
+        let is_domain = kind == "domain";
+        let (least_wait, usual_wait) = if is_domain { (20.0, 90.0) } else { (0.5, 5.0) };
+        let (small, large, usual_radius) = match kind {
+            "domain" => (10.0, 40.0, 20.0),
+            "weather" => (5.0, 60.0, 30.0),
+            _ => (1.0, 10.0, 4.0),
+        };
+        let usual_time = techniques::usual_time(&effect);
+        let (shortest, longest) = match kind {
+            "domain" => (5.0, 60.0),
+            "weather" => (10.0, 180.0),
+            "erode" | "restore" => (1.0, 20.0),
+            _ if section.get("lasts").is_some() => return Err(format!("lasts isn't for the effect {kind}")),
+            _ => (usual_time, usual_time),
+        };
+        let rank = section.number("rank", 1.0, RANKS.len() as f32)?.unwrap_or(1.0) as usize;
+        let cost = section.number("cost", 1.0, RANKS[RANKS.len() - 1].2)?.ok_or("it needs a cost")?;
+        let (rank_name, _, most) = RANKS[rank - 1];
+        if cost > most {
+            return Err(format!("nobody of rank {rank} ({rank_name}) can hold more than {most} strain"));
+        }
+        let is_cone = match section.get("shape") {
+            None | Some("cone") => true,
+            Some("line") => false,
+            Some(other) => return Err(format!("shape should be cone or line, not \"{other}\"")),
+        };
+        let look = match section.get("look") {
+            None | Some("dust") => Look::Dust,
+            Some("sparks") => Look::Sparks,
+            Some("shards") => Look::Shards,
+            Some("drops") => Look::Drops,
+            Some(other) => return Err(format!("look should be dust, sparks, shards or drops, not \"{other}\"")),
+        };
+        let needs = section.get("needs").map(|name| if name == "any" { String::new() } else { name.to_string() });
+        let mut technique = Technique {
+            name: name.to_string(),
+            effect,
+            cost,
+            cooldown: section.number("cooldown", least_wait, 600.0)?.unwrap_or(usual_wait),
+            range: section.number("range", 2.0, 24.0)?.unwrap_or(12.0),
+            radius: section.number("radius", small, large)?.unwrap_or(usual_radius),
+            is_cone,
+            strength: section.number("strength", 0.1, 3.0)?.unwrap_or(1.0),
+            lasts: section.number("lasts", shortest, longest)?.unwrap_or(usual_time),
+            rank,
+            needs,
+            look,
+            trim: Texture::Stone.into(),
+            glow: Texture::Stone.into(),
+        };
+        let color = |key: &str| parse_color(section.get(key).ok_or(format!("it needs a color for {key}"))?);
+        let (trim, glow) = (color("trim")?, color("glow")?);
+        technique.trim = self.add_picture(paint(trim, &format!("{mod_name}:{name}:trim")), 0)?;
+        technique.glow = self.add_picture(paint(glow, &format!("{mod_name}:{name}:glow")), 0)?;
+        self.pack.techniques.push(technique);
         Ok(())
     }
 
@@ -669,7 +793,7 @@ fn vein(section: &Section, id: &str) -> Result<Option<Ore>, String> {
 }
 
 /// Compares names without caring about spaces or capitals.
-fn is_same_name(a: &str, b: &str) -> bool {
+pub fn is_same_name(a: &str, b: &str) -> bool {
     let plain = |name: &str| -> String {
         let letters = name.chars().filter(|letter| !letter.is_whitespace());
         letters.map(|letter| letter.to_ascii_lowercase()).collect()
@@ -812,6 +936,51 @@ mod tests {
         // Faster days than that would flicker.
         let fast = parse("[spirit Fast]\nbody = #000000\ntrim = #000000\nglow = #000000\ndays = 5000").unwrap();
         assert!(loader.add_spirit("Fast", &fast[0]).is_err());
+    }
+
+    #[test]
+    fn techniques_load_and_their_mistakes_are_explained() {
+        let mut all = Loader::default();
+        for (name, count) in [("Faultwork", 4), ("Basins", 7)] {
+            let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("mods").join(name);
+            all.add_mod(name, &folder);
+            assert_eq!(all.problems, Vec::<String>::new());
+            assert_eq!(all.mods.last(), Some(&(name.to_string(), count)));
+        }
+        let find = |name: &str| all.pack.techniques.iter().find(|technique| technique.name == name).unwrap();
+        let rush = find("Scree Rush");
+        assert!(rush.effect == techniques::Effect::Push && rush.is_cone && rush.look == Look::Shards);
+        assert_eq!((rush.cost, rush.cooldown, rush.range, rush.radius, rush.rank), (14.0, 3.0, 14.0, 5.0, 1));
+        assert_eq!(find("Low Front").effect, techniques::Effect::Weather { damp: 0.45, pressure: -16.0 });
+        assert_eq!(find("Uplift Basin").needs.as_deref(), Some("Cairn"));
+        // Everything that gets summoned or needed is there, and every rule has a basin.
+        for technique in &all.pack.techniques {
+            let summoned = if let techniques::Effect::Summon(name) = &technique.effect { Some(name) } else { None };
+            for name in summoned.into_iter().chain(&technique.needs) {
+                assert!(all.pack.spirits.iter().any(|spirit| is_same_name(&spirit.name, name)), "no {name}");
+            }
+        }
+        for rule in [Rule::Gravity, Rule::Time, Rule::Weather, Rule::Erosion] {
+            assert!(all.pack.techniques.iter().any(|technique| technique.effect == techniques::Effect::Domain(rule)));
+        }
+
+        let colors = "trim = #101010\nglow = #ffffff\n";
+        for (text, problem) in [
+            ("effect = teleport\ncost = 5", "effect should be"),
+            ("effect = push", "needs a cost"),
+            ("effect = push\ncost = 5\nrule = time", "only for the effect domain"),
+            ("effect = domain\ncost = 5", "rule should be"),
+            ("effect = domain\nrule = time\ncost = 5\nradius = 90", "radius should be"),
+            ("effect = domain\nrule = time\ncost = 5\ncooldown = 1", "cooldown should be"),
+            ("effect = pull\ncost = 200", "can hold more"),
+            ("effect = weather\ncost = 20", "wouldn't do anything"),
+            ("effect = summon\ncost = 20", "name of a spirit"),
+            ("effect = push\ncost = 5\npower = 9", "no setting"),
+        ] {
+            let sections = parse(&format!("[technique Odd]\n{text}\n{colors}")).unwrap();
+            let error = Loader::default().add_technique("Odd", &sections[0]).unwrap_err();
+            assert!(error.contains(problem), "{error}");
+        }
     }
 
     #[test]

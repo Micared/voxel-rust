@@ -1045,16 +1045,17 @@ impl Vehicles {
         fast.map(|vehicle| vehicle.body.position)
     }
 
-    /// How loud the loudest engine is from somewhere, and how fast it turns, both from 0 to 1.
-    pub fn noise(&self, ears: Vec3) -> (f32, f32) {
+    /// How loud the loudest engine is from somewhere, how fast it turns, both from 0 to 1, and
+    /// where it is.
+    pub fn noise(&self, ears: Vec3) -> (f32, f32, Vec3) {
         let running = self.list.iter().filter(|vehicle| vehicle.kind.has_engine() && vehicle.riders[0].is_some());
         let heard = running.map(|vehicle| {
             let distance = vehicle.body.position.distance(ears);
             let (top, reach) = if vehicle.kind == Kind::Plane { (30.0, 40.0) } else { (BUGGY_SPEED, 18.0) };
             let effort = (vehicle.speed() / top).max(vehicle.throttle).min(1.0);
-            ((0.35 + 0.4 * effort) / (1.0 + (distance / reach).powi(2)), effort)
+            ((0.35 + 0.4 * effort) / (1.0 + (distance / reach).powi(2)), effort, vehicle.body.position)
         });
-        heard.max_by(|a, b| a.0.total_cmp(&b.0)).filter(|(level, _)| *level > 0.01).unwrap_or((0.0, 0.0))
+        heard.max_by(|a, b| a.0.total_cmp(&b.0)).filter(|(level, ..)| *level > 0.01).unwrap_or((0.0, 0.0, ears))
     }
 
     pub fn add_to(&self, mesh: &mut MeshData, viewer: Vec3) {

@@ -1,0 +1,46 @@
+# Faultwork, three techniques and a spirit, as an example of how to make your own.
+# Press Q to use a technique, and hold Shift and press Q to pick another one.
+# They use up strain, which gathers fastest near quakes, storms, fault lines and old, dead rock.
+
+# The ground's grain lets go all at once, and everything in front of you is swept away.
+[technique Scree Rush]
+effect = push
+cost = 14
+cooldown = 3
+range = 14
+radius = 5
+shape = cone
+look = shards
+trim = #6b6459
+glow = #d9b45c
+
+# A thousand years of bad weather in a few seconds. Soil goes first, and granite hardly notices.
+[technique Old Winds]
+effect = erode
+cost = 26
+cooldown = 10
+range = 16
+radius = 4
+lasts = 4
+rank = 2
+look = dust
+trim = #8a7a5e
+glow = #cfc3a0
+
+[technique Stack Cairn]
+effect = summon
+spirit = Cairn
+cost = 30
+cooldown = 60
+look = dust
+trim = #6d726c
+glow = #9fd07a
+
+# Cairn, a heap of flat stones that never quite touch. Strain runs through it like water, so it
+# gathers twice as fast while Cairn is with you.
+[spirit Cairn]
+power = strain
+body = #7b7f78
+trim = #4f6b45
+glow = #b8e08a
+lasts = 120

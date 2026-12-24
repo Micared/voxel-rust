@@ -5,7 +5,7 @@ use glam::{IVec3, Vec2, Vec4};
 
 use crate::{
     board::{Board, CHIP_HEIGHT, CHIP_WIDTH, Chip, Gate, HEIGHT, SIDES, Source, Target, WIDTH},
-    hud::{Hud, LETTER_HEIGHT},
+    hud::{AMBER, FAINT, Hud, INK, LETTER_HEIGHT, Look, WARNING},
 };
 
 /// Sizes in units of a letter's pixels.
@@ -34,7 +34,6 @@ const COLORS: [Vec4; 6] = [
     Vec4::new(0.11, 0.58, 0.11, 1.0),
     Vec4::new(0.71, 0.05, 0.05, 1.0),
 ];
-const GRAY: Vec4 = Vec4::new(0.45, 0.45, 0.45, 1.0);
 const LIVE: Vec4 = Vec4::new(1.0, 0.72, 0.12, 1.0);
 const DEAD: Vec4 = Vec4::new(0.2, 0.13, 0.06, 1.0);
 
@@ -307,25 +306,24 @@ impl Workshop {
         let at = |place: Vec2| corner + place * scale;
         let point = Self::point(hud, mouse);
         let pointed = Self::spot(board, point);
-        hud.rectangle(Vec2::ZERO, hud.size(), Vec4::new(0.0, 0.0, 0.0, 0.4));
-        let border = Vec2::splat(scale);
-        hud.rectangle(corner - border, PANEL * scale + border * 2.0, Vec4::new(0.3, 0.33, 0.4, 1.0));
-        hud.rectangle(corner, PANEL * scale, Vec4::new(0.025, 0.028, 0.036, 1.0));
-        hud.letters(at(Vec2::splat(6.0)), scale, "IN", GRAY);
-        hud.letters(at(Vec2::new(CANVAS.x, 6.0)), scale, "LOGIC BOARD", Vec4::ONE);
+        hud.dim(0.5);
+        hud.panel(corner, PANEL * scale, scale);
+        hud.letters(at(Vec2::splat(6.0)), scale, "IN", FAINT);
+        hud.letters(at(Vec2::new(CANVAS.x, 6.0)), scale, "LOGIC BOARD", INK);
         for (i, (button, label)) in BUTTONS.into_iter().enumerate() {
-            let light = if pointed == Spot::Button(button) { 0.16 } else { 0.07 };
-            hud.rectangle(at(Self::button_place(i)), BUTTON * scale, Vec4::new(light, light, light * 1.3, 1.0));
+            hud.button(at(Self::button_place(i)), BUTTON * scale, scale, Look::Button, pointed == Spot::Button(button));
+
             let start = (BUTTON.x - Hud::text_width(1.0, label)) * 0.5;
-            hud.letters(at(Self::button_place(i) + Vec2::new(start, 3.0)), scale, label, Vec4::ONE);
+            hud.letters(at(Self::button_place(i) + Vec2::new(start, 3.0)), scale, label, INK);
         }
 
         // The board itself, with rows of holes.
-        hud.rectangle(at(CANVAS), CANVAS_SIZE * scale, Vec4::new(0.008, 0.055, 0.028, 1.0));
+        hud.rounded(at(CANVAS), CANVAS_SIZE * scale, 3.0 * scale, Vec4::new(0.008, 0.045, 0.028, 1.0));
+        hud.outline(at(CANVAS), CANVAS_SIZE * scale, 3.0 * scale, (scale * 0.5).max(1.0), Vec4::new(0.06, 0.24, 0.13, 1.0));
         for y in (6..HEIGHT).step_by(12) {
             for x in (6..WIDTH).step_by(12) {
                 let hole = at(CANVAS + Vec2::new(x as f32, y as f32));
-                hud.rectangle(hole, border, Vec4::new(0.02, 0.1, 0.05, 1.0));
+                hud.disc(hole, 0.7 * scale, Vec4::new(0.025, 0.12, 0.065, 1.0));
             }
         }
         self.draw_sides(board, hud, scale, corner);
@@ -352,10 +350,10 @@ impl Workshop {
             let is_live = source.is_some_and(|source| board.is_source_on(source));
             let is_marked = pointed == Spot::Pin(end) && !matches!(self.drag, Some(Drag::New(_) | Drag::Move(..)));
             let size = Vec2::splat(if is_marked { 7.0 } else { 5.0 });
-            let place = Self::pin(board, end) - size * 0.5;
-            hud.rectangle(at(place), size * scale, if is_marked { Vec4::ONE } else { Vec4::new(0.0, 0.0, 0.0, 1.0) });
+            let (place, radius) = (at(Self::pin(board, end)), size.x * 0.5 * scale);
+            hud.disc(place, radius, if is_marked { INK } else { Vec4::new(0.0, 0.0, 0.0, 1.0) });
             let fill = if is_live { LIVE } else { Vec4::new(0.42, 0.26, 0.08, 1.0) };
-            hud.rectangle(at(place + 1.0), (size - 2.0) * scale, fill);
+            hud.disc(place, radius - scale, fill);
         }
 
         for (i, gate) in Gate::ALL.into_iter().enumerate() {
@@ -364,7 +362,7 @@ impl Workshop {
         }
         // Next to the gates in the second row.
         let label = Self::palette_place(Gate::ALL.len()) + Vec2::new(5.0, 6.0);
-        hud.letters(at(label), scale, "THESE COMPARE WHAT SENSORS READ", GRAY);
+        hud.letters(at(label), scale, "THESE COMPARE WHAT SENSORS READ", FAINT);
         match self.drag {
             Some(Drag::New(gate)) => {
                 draw_chip(hud, mouse - CHIP * 0.5 * scale, scale, gate.name(), false, true, 0.8);
@@ -382,7 +380,7 @@ impl Workshop {
             None => {}
         }
         let (text, color) = match self.problem {
-            Some(problem) => (problem.to_string(), Vec4::new(1.0, 0.35, 0.2, 1.0)),
+            Some(problem) => (problem.to_string(), WARNING),
             None => self.explain(board, pointed),
         };
         hud.letters(at(Vec2::new(6.0, HELP_TOP)), scale, &text, color);
@@ -392,7 +390,7 @@ impl Workshop {
         let out = "OUT";
         let start = PANEL.x - 6.0 - Hud::text_width(1.0, out);
         // Right under the buttons there's no room for a heading, so it goes below the last side.
-        hud.letters(corner + Vec2::new(start, CANVAS.y + CANVAS_SIZE.y - 1.0) * scale, scale, out, GRAY);
+        hud.letters(corner + Vec2::new(start, CANVAS.y + CANVAS_SIZE.y - 1.0) * scale, scale, out, FAINT);
         for (row, side) in ORDER.into_iter().enumerate() {
             let (sends, listens) = (board.feeder(Target::Side(side)).is_some(), board.listens(side));
             let top = CANVAS.y + 11.0 + 22.0 * row as f32;
@@ -408,7 +406,7 @@ impl Workshop {
                 };
                 let mut color = COLORS[side as usize] * fade;
                 color.w = 1.0;
-                hud.rectangle(corner + Vec2::new(patch, top - 5.0) * scale, Vec2::new(4.0, 10.0) * scale, color);
+                hud.rounded(corner + Vec2::new(patch, top - 5.0) * scale, Vec2::new(4.0, 10.0) * scale, 1.5 * scale, color);
                 let place = corner + Vec2::new(text, top - 2.0) * scale;
                 hud.letters(place, scale, name, Vec4::new(fade, fade, fade, 1.0));
                 if let Some(reading) = board.reading(side).filter(|_| is_left) {
@@ -426,10 +424,10 @@ impl Workshop {
             (Some(Drag::Wire(End::To(_))), _) => "NOW LET GO ON AN OUTPUT - OR ANYWHERE ON A GATE".to_string(),
             (Some(Drag::New(_)), _) => "DROP IT ON THE BOARD".to_string(),
             (Some(Drag::Move(..)), _) => "DROP IT OUTSIDE THE BOARD TO REMOVE IT".to_string(),
-            (None, Spot::Palette(gate)) => return (gate.explain().to_string(), Vec4::ONE),
+            (None, Spot::Palette(gate)) => return (gate.explain().to_string(), INK),
             (None, Spot::Chip(i)) => {
                 let chip = &board.chips()[i];
-                return (chip.explain(), if chip.gate.reads() { Vec4::ONE } else { GRAY });
+                return (chip.explain(), if chip.gate.reads() { INK } else { FAINT });
             }
             (None, Spot::Pin(End::From(Source::Side(side)))) => {
                 let name = SIDES[side as usize];
@@ -448,19 +446,19 @@ impl Workshop {
             _ if board.is_empty() => "DRAG A GATE ONTO THE BOARD - THEN DRAG WIRES BETWEEN THE PINS".to_string(),
             _ => "SIDES ARE NAMED ON THE BLOCK - E CLOSES THIS".to_string(),
         };
-        (text, GRAY)
+        (text, FAINT)
     }
 }
 
 fn draw_chip(hud: &mut Hud, corner: Vec2, scale: f32, label: &str, is_on: bool, is_marked: bool, opacity: f32) {
     let size = CHIP * scale;
-    let border = if is_marked { Vec4::ONE } else { Vec4::new(0.25, 0.27, 0.32, 1.0) };
-    hud.rectangle(corner, size, border.with_w(opacity));
-    let body = if is_on { Vec4::new(0.3, 0.17, 0.02, 1.0) } else { Vec4::new(0.02, 0.022, 0.03, 1.0) };
-    hud.rectangle(corner + scale, size - 2.0 * scale, body.with_w(opacity));
+    let body = if is_on { Vec4::new(0.36, 0.17, 0.02, 1.0) } else { Vec4::new(0.016, 0.015, 0.015, 1.0) };
+    hud.rounded(corner, size, 2.0 * scale, body.with_w(opacity));
+    let edge = if is_marked { AMBER } else { FAINT * 0.8 };
+    hud.outline(corner, size, 2.0 * scale, (scale * 0.7).max(1.0), edge.with_w(opacity));
     let start = (CHIP.x - Hud::text_width(1.0, label)) * 0.5;
     let place = Vec2::new(start.floor(), (CHIP.y - LETTER_HEIGHT as f32) * 0.5).floor();
-    hud.letters(corner + place * scale, scale, label, Vec4::ONE.with_w(opacity));
+    hud.letters(corner + place * scale, scale, label, INK.with_w(opacity));
 }
 
 /// A wire that leaves and arrives sideways.

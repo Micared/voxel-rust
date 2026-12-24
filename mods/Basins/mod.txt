@@ -1,0 +1,95 @@
+# Basins, three more techniques, and four places where one rule of the world is bent.
+# Press Q to use a technique, and hold Shift and press Q to pick another one.
+
+# The ground sinks a little towards you, and brings along whatever stands on it.
+[technique Drawdown]
+effect = pull
+cost = 14
+cooldown = 3
+range = 14
+radius = 2.5
+shape = line
+look = dust
+trim = #5a5346
+glow = #b98f62
+
+# Lays the land back down as it was: washed out banks, craters, and holes that someone dug.
+[technique Resettle]
+effect = restore
+cost = 30
+cooldown = 8
+range = 16
+radius = 4
+lasts = 4
+rank = 2
+look = dust
+trim = #6a7f52
+glow = #bfe3a0
+
+# Damp air and low pressure, all in one spot. Give it a moment to cloud over.
+[technique Low Front]
+effect = weather
+humidity = 45
+pressure = -16
+cost = 45
+cooldown = 90
+range = 20
+radius = 45
+lasts = 90
+rank = 3
+look = drops
+trim = #56707c
+glow = #a9d3dd
+
+# The slow basin. Varves are the thin layers that lakes lay down, one for every year.
+[technique Varve Basin]
+effect = domain
+rule = time
+cost = 90
+cooldown = 90
+radius = 20
+lasts = 15
+rank = 3
+look = dust
+trim = #7a6f5a
+glow = #e3cf9b
+
+# The basin where things fall up.
+[technique Upfall Basin]
+effect = domain
+rule = gravity
+cost = 110
+cooldown = 100
+radius = 24
+lasts = 15
+rank = 4
+look = shards
+trim = #54505c
+glow = #d98f6a
+
+# The basin where the weather waits.
+[technique Stillfront Basin]
+effect = domain
+rule = weather
+cost = 80
+cooldown = 90
+radius = 32
+lasts = 40
+rank = 4
+look = drops
+trim = #5d7480
+glow = #cfe6ea
+
+# The basin where the land rises back up. It takes Cairn, from Faultwork.
+[technique Uplift Basin]
+effect = domain
+rule = erosion
+needs = Cairn
+cost = 140
+cooldown = 120
+radius = 20
+lasts = 20
+rank = 5
+look = shards
+trim = #5f6e4c
+glow = #c8e58c

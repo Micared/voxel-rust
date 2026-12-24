@@ -772,16 +772,19 @@ pub fn draw_icon(hud: &mut Hud, middle: Vec2, pixel: f32, item: Item) {
         return;
     }
     let shapes = shapes(item);
+    // Every one of its pixels gets split up, if there's room for that on the screen.
+    let fine = (pixel.round() as i32).clamp(1, 2);
     let corner = middle - 8.0 * pixel;
+    let pixel = pixel / fine as f32;
     let top = |x: i32, y: i32| {
-        let point = Vec2::new(x as f32, y as f32) + 0.5;
+        let point = (Vec2::new(x as f32, y as f32) + 0.5) / fine as f32;
         shapes.iter().rposition(|(shape, _)| shape.covers(point))
     };
-    for y in 0..16 {
+    for y in 0..16 * fine {
         // Neighbours of the same colour become one rectangle.
         let mut run: Option<(i32, Vec3)> = None;
-        for x in 0..=16 {
-            let color = top(x, y).filter(|_| x < 16).map(|i| {
+        for x in 0..=16 * fine {
+            let color = top(x, y).filter(|_| x < 16 * fine).map(|i| {
                 // Lit from the top left, like the blocks.
                 let light = if top(x - 1, y - 1).is_none() {
                     1.35

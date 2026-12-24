@@ -5,7 +5,7 @@ use winit::keyboard::KeyCode;
 
 use crate::{
     chunk::Block,
-    hud::{Hud, LETTER_HEIGHT},
+    hud::{FAINT, Hud, INK, LETTER_HEIGHT},
     life::{self, Survivor},
     mods, pack,
 };
@@ -43,6 +43,8 @@ pub struct Hotbar {
     /// Turns of the mouse wheel that don't add up to a whole slot yet.
     scrolled: f32,
     name_seconds: f32,
+    /// Room for more bars above it, in units of a letter's pixels.
+    pub lift: f32,
 }
 
 impl Hotbar {
@@ -65,6 +67,7 @@ impl Hotbar {
             selected: 0,
             scrolled: 0.0,
             name_seconds: NAME_SECONDS,
+            lift: 0.0,
         }
     }
 
@@ -148,6 +151,11 @@ impl Hotbar {
         (scale, corner)
     }
 
+    /// Width of all slots together, in units of a letter's pixels.
+    pub fn width() -> f32 {
+        SLOT_PITCH * SLOTS as f32 - 1.0
+    }
+
     /// `note` is shown above the left end.
     #[cfg(test)]
     pub fn draw(&self, hud: &mut Hud, note: Option<&str>) {
@@ -157,6 +165,11 @@ impl Hotbar {
     /// The same, but in survival it shows what's in the pack instead.
     pub fn draw_with(&self, hud: &mut Hud, note: Option<&str>, survivor: Option<&Survivor>) {
         let (scale, corner) = Self::layout(hud);
+        // One tray under all of them.
+        let edge = Vec2::splat(2.0 * scale);
+        let tray = Vec2::new(Self::width(), SLOT_SIZE) * scale + edge * 2.0;
+        hud.rounded(corner - edge, tray, 4.0 * scale, Vec4::new(0.012, 0.011, 0.011, 0.55));
+        hud.outline(corner - edge, tray, 4.0 * scale, (scale * 0.4).max(1.0), FAINT.with_w(0.3));
         for (i, (&block, (_, label))) in self.slots.iter().zip(KEYS).enumerate() {
             let corner = corner + Vec2::X * i as f32 * SLOT_PITCH * scale;
             let is_selected = i == self.selected;
@@ -164,12 +177,11 @@ impl Hotbar {
                 Some(survivor) => pack::draw_slot(hud, corner, scale, survivor.pack.stack(i), is_selected),
                 None => draw_slot(hud, corner, scale, block, is_selected),
             }
-            let brightness = if is_selected { 1.0 } else { 0.6 };
-            let color = Vec4::new(brightness, brightness, brightness, 1.0);
-            hud.letters(corner + Vec2::splat(1.5 * scale).floor(), scale, label, color);
+            let color = if is_selected { INK } else { FAINT };
+            hud.letters(corner + Vec2::splat(2.0 * scale).floor(), scale * 0.8, label, color);
         }
 
-        let mut above = (LETTER_HEIGHT as f32 + 6.0) * scale;
+        let mut above = (LETTER_HEIGHT as f32 + 6.0 + self.lift) * scale;
         if let Some(survivor) = survivor {
             let width = (SLOT_PITCH * SLOTS as f32 - 1.0) * scale;
             let protection = survivor.pack.protection();
@@ -203,13 +215,8 @@ pub fn is_slot_key(key: KeyCode) -> bool {
 /// Draws a box with a block in it.
 pub fn draw_slot(hud: &mut Hud, corner: Vec2, scale: f32, block: Block, is_marked: bool) {
     let size = Vec2::splat(SLOT_SIZE * scale);
-    if is_marked {
-        let border = Vec2::splat(scale);
-        hud.rectangle(corner - border, size + border * 2.0, Vec4::ONE);
-        hud.rectangle(corner, size, Vec4::new(0.09, 0.1, 0.13, 1.0));
-    } else {
-        hud.rectangle(corner, size, Vec4::new(0.0, 0.0, 0.0, 0.5));
-    }
+    hud.slot(corner, size, scale, is_marked);
+
     let middle = corner + Vec2::splat(SLOT_SIZE / 2.0 + 1.0) * scale;
     hud.block(middle, ICON_RADIUS * scale, block);
 }

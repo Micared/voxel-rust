@@ -118,20 +118,42 @@ fn value_noise(p: vec2<f32>) -> f32 {
     return mix(near, far, t.y);
 }
 
-// Bright moving lines where waves focus sunlight onto whatever is under water.
-fn caustics(p: vec2<f32>) -> f32 {
-    let t = frame.time * 0.5;
-    let bend = vec2<f32>(value_noise(p * 0.7 + t), value_noise(p * 0.7 + 31.0 - t)) * 1.2;
-    let a = 1.0 - abs(2.0 * value_noise(p * 1.1 + bend + vec2<f32>(t, 0.0)) - 1.0);
-    let b = 1.0 - abs(2.0 * value_noise(p * 1.7 - bend + vec2<f32>(0.0, t)) - 1.0);
-    return pow(a, 7.0) + pow(b, 7.0) * 0.7;
+// A net of lines around cells that slowly change shape, from 0 inside them to 1 on the lines.
+fn web(p: vec2<f32>, time: f32) -> f32 {
+    let cell = floor(p);
+    let f = fract(p);
+    var nearest = 9.0;
+    var second = 9.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let step = vec2<f32>(f32(x), f32(y));
+            let turn = vec2<f32>(hash(cell + step), hash(cell + step + 71.7)) * 6.2832;
+            let away = length(step + 0.5 + 0.42 * sin(turn + time * 1.3) - f);
+            if away < nearest {
+                second = nearest;
+                nearest = away;
+            } else if away < second {
+                second = away;
+            }
+        }
+    }
+    return 1.0 - smoothstep(0.0, 0.42, second - nearest);
 }
 
+// Bright moving lines where waves focus sunlight onto whatever is under water.
+fn caustics(p: vec2<f32>) -> f32 {
+    let t = frame.time;
+    let bend = vec2<f32>(value_noise(p * 0.8 + t * 0.4), value_noise(p * 0.8 + 31.0 - t * 0.35)) * 0.9;
+    let wide = web(p * 0.72 + bend, t * 0.9);
+    let fine = web(p * 1.35 - bend + 13.0, t * 1.2);
+    // Brightest where two lines cross.
+    return wide * wide * 0.75 + fine * fine * fine * 0.45 + wide * fine * 0.9;
+}
 // Rings spreading from raindrops on water, as the slope of the surface.
 fn rain_ripples(p: vec2<f32>) -> vec2<f32> {
     var slope = vec2<f32>(0.0);
-    for (var i = 0; i < 2; i++) {
-        let q = p * (1.7 + f32(i) * 0.9) + f32(i) * 11.3;
+    for (var i = 0; i < 3; i++) {
+        let q = p * (1.5 + f32(i) * 0.8) + f32(i) * 11.3;
         let cell = floor(q);
         let time = frame.time * 1.4 + hash(cell) * 9.0;
         // Every ring in a cell starts somewhere new.

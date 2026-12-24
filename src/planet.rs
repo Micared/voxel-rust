@@ -380,6 +380,7 @@ impl App {
             (self.ride, self.view, self.player.seat) = (None, self.view_on_foot, None);
         }
         self.disasters.stop(&mut self.world);
+        self.workings.clear();
         let changes = self.world.changes();
         let vehicles = self.vehicles.parked();
         let has_changed = changes.edits.values().any(|edits| !edits.is_empty())

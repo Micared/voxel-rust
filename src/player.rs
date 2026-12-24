@@ -160,6 +160,19 @@ impl Player {
         self.body.on_ground
     }
 
+    /// Moves as far as someone has really walked, unless there's something in the way.
+    pub fn shift(&mut self, space: &impl Fn(IVec3) -> Option<(Block, u64)>, moved: Vec3) {
+        if self.body.is_blocked(space) {
+            return;
+        }
+        let (velocity, on_ground) = (self.body.velocity, self.body.on_ground);
+        let moved = moved.with_y(0.0);
+        // It only looks at the directions that something is going in.
+        self.body.velocity = moved;
+        self.body.travel(space, moved, false);
+        (self.body.velocity, self.body.on_ground) = (velocity, on_ground);
+    }
+
     /// Moves someone who plays on another computer to where they are now.
     pub fn follow(&mut self, position: Vec3, on_ground: bool, dt: f32) {
         if dt <= 0.0 {
@@ -454,13 +467,23 @@ impl Player {
         let bob = Vec3::new(self.stride.cos() * 0.4, self.stride.sin().abs(), 0.0) * self.effort * 0.014;
         let place = Vec3::new(0.27 - 0.1 * chop, -0.25 + 0.04 * chop, -0.42 - 0.07 * chop) - bob;
         let hand = view * Mat4::from_translation(place) * Mat4::from_rotation_x(-0.75 * chop);
+        self.add_arm(mesh, hand, daylight, true);
+    }
+
+    /// The same for a hand that's really somewhere, which only one of them holds something in.
+    pub fn add_real_hand(&self, mesh: &mut MeshData, hand: Mat4, daylight: f32, holds: bool) {
+        let chop = if holds { (self.swing / SWING_TIME * PI).sin() } else { 0.0 };
+        self.add_arm(mesh, hand * Mat4::from_rotation_x(-0.5 * chop), daylight, holds);
+    }
+
+    fn add_arm(&self, mesh: &mut MeshData, hand: Mat4, daylight: f32, holds: bool) {
         let forearm = hand * Mat4::from_rotation_y(0.25) * Mat4::from_rotation_x(0.35);
         let (skin, shirt) = ([Texture::PlayerSkin; 6], [Texture::PlayerShirt; 6]);
         let half = Vec3::new(0.04, 0.04, 0.0);
         mesh.add_box(forearm, -half - Vec3::Z * 0.04, half + Vec3::Z * 0.14, skin, daylight);
         let half = half * 1.15;
         mesh.add_box(forearm, -half + Vec3::Z * 0.14, half + Vec3::Z * 0.4, shirt, daylight);
-        if let Some(held) = self.gear.held {
+        if let Some(held) = self.gear.held.filter(|_| holds) {
             let grip = hand
                 * Mat4::from_rotation_y(0.2)
                 * Mat4::from_rotation_x(-0.45)
@@ -477,6 +500,16 @@ mod tests {
 
     const DT: f32 = 1.0 / 60.0;
 
+    #[test]
+    fn walking_across_the_room_stops_at_walls() {
+        let mut player = Player::new(Vec3::new(4.5, 1.01, 0.5));
+        for _ in 0..100 {
+            player.shift(&world, Vec3::new(0.05, 0.3, 0.01));
+        }
+        let place = player.position();
+        assert!(place.x > 5.4 && place.x < 5.8 && (place.z - 1.5).abs() < 0.01, "{place}");
+        assert!((place.y - 1.01).abs() < 1e-4 && player.velocity() == Vec3::ZERO);
+    }
     /// Flat ground up to 0, with a one block step at x = 3 and a tall wall at x = 6.
     fn world(pos: IVec3) -> Option<(Block, u64)> {
         let is_solid = pos.y < 0 || (pos.x >= 3 && pos.y < 1) || (pos.x >= 6 && pos.y < 9);

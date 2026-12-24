@@ -9,7 +9,8 @@ use crate::{
     body::{Body, Glide},
     chunk::{Block, SIZE},
     creatures::{self, Form, Pose},
-    evolution::{Gene, Genes, Life, Zone},
+    evolution::{Gait, Gene, Genes, Life, Zone},
+    techniques::Shove,
     geology::SEA_LEVEL,
     items::{self, Item},
     mesh::MeshData,
@@ -31,6 +32,15 @@ const ROAM: f32 = 14.0;
 const GRAVITY: f32 = 28.0;
 /// Enough to get up one block.
 const JUMP_SPEED: f32 = 8.6;
+/// How fast hoppers take off, at ease and in a hurry, and how fast climbers go up walls.
+const HOPS: (f32, f32) = (5.0, 8.4);
+const CLIMB_SPEED: f32 = 3.2;
+/// How far from home the ones that soar make their rounds, and how close someone can get to a
+/// bird on the ground.
+const ROUNDS: f32 = 17.0;
+const SHY_WITHIN: f32 = 4.5;
+/// The rest of a herd runs along when one of them is frightened, this far away.
+const STAMPEDE: f32 = 14.0;
 /// How long a fright lasts, in seconds.
 const FRIGHT: f32 = 4.0;
 /// Seconds between fresh looks at how much daylight reaches an animal.
@@ -124,10 +134,6 @@ impl Kind {
         matches!(self, Kind::Fish | Kind::Swimmer)
     }
 
-    fn flies(self) -> bool {
-        matches!(self, Kind::Bee | Kind::Flier)
-    }
-
     fn throws(self) -> bool {
         matches!(self, Kind::Slinger | Kind::Spitter)
     }
@@ -151,7 +157,7 @@ impl Kind {
             return creatures::form(self, genes);
         }
         let (half_width, height) = self.size();
-        Form { half_width, height, speed: self.speed(), health: self.health(), strength: self.strength() }
+        Form { half_width, height, speed: self.speed(), top_speed: self.speed() * if self == Kind::Fish { 3.0 } else { 3.2 }, health: self.health(), strength: self.strength() }
     }
 
     fn health(self) -> f32 {
@@ -287,6 +293,11 @@ struct Mob {
     strike: Option<Strike>,
     /// The height that it floats to while something holds it up.
     lift: Option<f32>,
+    gait: Gait,
+    /// Seconds that it still wants to fly. Below zero it's coming down, and at zero it's down.
+    aloft: f32,
+    /// Seconds left of a dash, or until the next hop.
+    burst: f32,
 }
 
 /// What a spirit does to every creature around a place.
@@ -310,6 +321,7 @@ impl Mob {
     fn new(animal: Animal, random: &mut u32) -> Self {
         let form = animal.kind.form(animal.genes);
         next_random(random);
+        let gait = animal.genes.gait(animal.kind);
         Self {
             // The state of a random sequence like this one never repeats.
             id: *random,
@@ -341,7 +353,21 @@ impl Mob {
             grudge: 0.0,
             strike: None,
             lift: None,
+            gait,
+            aloft: if animal.kind == Kind::Flier { 5.0 + 20.0 * next_random(random) } else { 0.0 },
+            burst: 0.0,
         }
+    }
+
+    fn is_aloft(&self) -> bool {
+        self.aloft != 0.0
+    }
+
+    fn take_off(&mut self, seconds: f32) {
+        self.aloft = self.aloft.max(seconds);
+        self.timer = 0.0;
+        self.is_grazing = false;
+        self.body.velocity.y = self.body.velocity.y.max(4.5);
     }
 
     fn ahead(&self) -> Vec3 {
@@ -364,8 +390,13 @@ impl Mob {
         self.is_grazing = false;
         let away = self.body.position - from;
         self.face(away);
-        if self.kind.flies() {
-            self.target = self.body.position + away.with_y(0.0).normalize_or_zero() * 8.0 + Vec3::Y * 2.0;
+        let direction = away.with_y(0.0).normalize_or_zero();
+        if self.kind == Kind::Bee {
+            self.target = self.body.position + direction * 8.0 + Vec3::Y * 2.0;
+            self.timer = 2.0;
+        } else if self.gait.has_wings() {
+            self.take_off(FRIGHT + 3.0);
+            self.target = self.body.position + direction * 16.0 + Vec3::Y * 8.0;
             self.timer = 2.0;
         }
     }
@@ -380,6 +411,7 @@ impl Mob {
         self.clock += dt;
         self.timer -= dt;
         self.fear = (self.fear - dt).max(0.0);
+        self.burst = (self.burst - dt).max(-10.0);
         self.body.lag *= (-14.0 * dt).exp();
         self.update_light(world, dt);
         self.set_grown(self.grown + (1.0 - NEWBORN) / GROWS_UP * dt);
@@ -392,7 +424,8 @@ impl Mob {
 
         match self.kind {
             Kind::Fish | Kind::Swimmer => self.swim(world, time, dt, random),
-            Kind::Bee | Kind::Flier => self.fly(world, rests, dt, random),
+            Kind::Bee => self.fly(world, rests, dt, random),
+            Kind::Flier => self.live_aloft(world, rests, dt, random),
             _ if self.kind.is_monster() => self.hunt(world, dt, random),
             _ => self.walk(world, dt, random),
         }
@@ -431,7 +464,9 @@ impl Mob {
         let graze = if self.is_grazing { 1.0 } else { 0.0 };
         self.graze += (graze - self.graze) * (1.0 - (-4.0 * dt).exp());
         let speed = self.body.velocity.with_y(0.0).length();
-        self.stride = (self.stride + speed * dt * 5.0 / self.body.height.max(0.5)) % TAU;
+        // Long leaps in a gallop take fewer steps.
+        let pace = speed * (1.0 - 0.5 * creatures::gallop(self.gait, speed));
+        self.stride = (self.stride + pace * dt * 5.0 / self.body.height.max(0.5)) % TAU;
         let effort = (speed / self.form.speed).min(1.4);
         self.effort += (effort - self.effort) * (1.0 - (-8.0 * dt).exp());
     }
@@ -454,6 +489,13 @@ impl Mob {
     }
 
     fn walk(&mut self, world: &World, dt: f32, random: &mut u32) {
+        if self.is_aloft() {
+            if self.lift.is_none() {
+                self.wing(world, false, dt, random);
+                return;
+            }
+            self.aloft = 0.0;
+        }
         if self.timer <= 0.0 && self.fear == 0.0 {
             self.is_moving = !self.is_moving;
             self.is_grazing = !self.is_moving && next_random(random) < 0.65;
@@ -464,8 +506,120 @@ impl Mob {
             } else if self.is_moving {
                 self.heading = next_random(random) * TAU;
             }
+            // Now and then, they do what they're good at just because they can.
+            let is_keen = self.is_moving && next_random(random) < 0.3;
+            if is_keen && self.gait == Gait::Run {
+                self.burst = 1.2 + 1.3 * next_random(random);
+            } else if is_keen && self.gait == Gait::Wing && self.is_in_the_open(world) {
+                self.take_off(5.0 + 8.0 * next_random(random));
+            }
         }
         self.move_along(world, dt, random);
+    }
+
+    /// Whether there's nothing but sky above it.
+    fn is_in_the_open(&self, world: &World) -> bool {
+        let head = self.body.position + Vec3::Y * self.body.height;
+        let [x, y, z] = head.floor().as_ivec3().to_array();
+        world.roof(x, z).is_some_and(|roof| roof <= y + 1)
+    }
+
+    /// Whatever it would land on straight below, unless that's water or lava.
+    fn footing(&self, world: &World) -> Option<f32> {
+        let feet = (self.body.position + Vec3::Y * 0.1).floor().as_ivec3();
+        for y in (0..=feet.y).rev().take(64) {
+            match world.space(feet.with_y(y))? {
+                (block, _) if block.is_water() || block.is_lava() => return None,
+                (_, 0) => {}
+                _ => return Some(y as f32 + 1.0),
+            }
+        }
+        None
+    }
+
+    /// Birds fly about, and come down for a rest and something to eat.
+    fn live_aloft(&mut self, world: &World, rests: bool, dt: f32, random: &mut u32) {
+        if !self.is_aloft() {
+            let is_wet = world.is_underwater(self.middle());
+            if !is_wet && self.timer <= 0.0 && rests {
+                self.timer = 3.0;
+                self.is_grazing = false;
+            }
+            if !is_wet && self.timer > 0.0 && self.fear == 0.0 {
+                self.body.velocity *= Vec3::new(0.8, 1.0, 0.8);
+                self.body.velocity.y = (self.body.velocity.y - GRAVITY * self.gravity * dt).max(-3.0);
+                self.travel(world, dt);
+                return;
+            }
+            self.take_off(14.0 + 26.0 * next_random(random));
+        }
+        self.wing(world, rests, dt, random);
+    }
+
+    /// Flies towards its target, or down to the ground once it has had enough.
+    fn wing(&mut self, world: &World, rests: bool, dt: f32, random: &mut u32) {
+        self.aloft -= dt;
+        if rests && self.fear == 0.0 || self.aloft == 0.0 {
+            self.aloft = self.aloft.min(-0.001);
+        }
+        let position = self.body.position;
+        let is_landing = self.aloft < 0.0;
+        let floor = if is_landing { self.footing(world) } else { None };
+        // In a hurry to get away, or to get someone.
+        let in_a_hurry = self.fear > 0.0 || self.prey.is_some();
+        let speed = self.form.top_speed * if in_a_hurry { 1.0 } else { 0.65 };
+        let mut wanted = if let Some(floor) = floor {
+            self.ahead() * 1.3 - Vec3::Y * (0.9 + 0.7 * (position.y - floor)).min(4.5)
+        } else {
+            if is_landing {
+                // There's only water here, so it goes home first.
+                self.target = self.home + Vec3::Y * 6.0;
+            } else if self.timer <= 0.0 {
+                self.target = self.next_stop(world, random);
+            }
+            ((self.target - position) * 1.6).clamp_length_max(speed)
+        };
+        if floor.is_none() && (self.target - position).with_y(0.0).length() > 0.5 {
+            self.face(self.target - position);
+        }
+        if world.is_underwater(position - Vec3::Y * 0.3) {
+            wanted.y = 3.0;
+        }
+        let nimble = if self.gait == Gait::Soar && !in_a_hurry { 1.8 } else { 3.5 };
+        self.body.velocity += (wanted - self.body.velocity) * (1.0 - (-nimble * dt).exp());
+        let bumped = self.travel(world, dt);
+        if self.body.on_ground && is_landing {
+            self.aloft = 0.0;
+            self.timer = 4.0 + 9.0 * next_random(random);
+            self.is_moving = false;
+            self.is_grazing = next_random(random) < 0.6;
+        } else if bumped && floor.is_some() {
+            self.heading += 1.4;
+        } else if bumped {
+            // Up and over whatever is in the way.
+            self.body.velocity.y = 3.2;
+        }
+    }
+
+    /// Where someone with wings goes next.
+    fn next_stop(&mut self, world: &World, random: &mut u32) -> Vec3 {
+        let own = (self.id % 7) as f32;
+        let (offset, low, high) = if self.gait == Gait::Soar {
+            // On with its round, at a height of its own.
+            self.timer = 0.5;
+            let from_home = self.body.position - self.home;
+            let angle = from_home.z.atan2(from_home.x) + if self.id % 2 == 0 { 0.75 } else { -0.75 };
+            (Vec2::from_angle(angle) * (ROUNDS - own), 7.0, 11.0 + 1.4 * own + 2.5 * (self.clock * 0.13).sin())
+        } else {
+            self.timer = 1.5 + 2.5 * next_random(random);
+            let angle = Vec2::from_angle(next_random(random) * TAU);
+            let (reach, high) = if self.gait == Gait::Wing { (ROAM, 9.0) } else { (9.0, 6.0) };
+            (angle * reach * next_random(random).sqrt(), 1.6, 1.6 + high * next_random(random))
+        };
+        let stop = self.home + Vec3::new(offset.x, 0.0, offset.y);
+        let roof = world.roof(stop.x.floor() as i32, stop.z.floor() as i32);
+        let height = (self.home.y + high).max(roof.map_or(0.0, |roof| roof as f32) + low);
+        stop.with_y(height)
     }
 
     /// Goes after its prey, or wanders about if there's none.
@@ -490,6 +644,26 @@ impl Mob {
                 }
             }
         }
+        if self.gait == Gait::Run && distance > 4.0 && self.burst < -3.0 {
+            // Nobody can keep that up for long.
+            self.burst = 3.0;
+        }
+        let is_far = self.is_aloft() || distance > 5.0 || away.y > 2.0;
+        let swoops = self.gait == Gait::Wing && self.lift.is_none() && is_far && self.is_in_the_open(world);
+        if swoops {
+            // Around above its prey, and down as soon as it's ready to strike.
+            self.aloft = self.aloft.max(1.0);
+            self.timer = 1.0;
+            let back = -away.with_y(0.0).normalize_or(Vec3::X);
+            let side = Vec3::new(-back.z, 0.0, back.x) * 3.0;
+            self.target = player + match self.strike_timer {
+                _ if self.kind.throws() => back * 10.0 + side + Vec3::Y * 6.0,
+                wait if wait > 0.5 => back * 6.0 + side + Vec3::Y * 5.0,
+                _ => Vec3::Y * 0.5,
+            };
+        } else {
+            self.aloft = 0.0;
+        }
         if self.strike_timer <= 0.0 {
             let eye = self.body.position + Vec3::Y * self.body.height * 0.85;
             let aim = player + Vec3::Y * 1.1 - eye;
@@ -504,32 +678,48 @@ impl Mob {
                     self.strike = Some(Strike::Throw(eye, shots::lob(eye, player + Vec3::Y * 0.9, THROW_SPEED)));
                 }
             } else if distance < self.body.half_width + 1.15 && (-1.6..2.1).contains(&away.y) && can_reach(aim.length() - 0.4) {
-                self.strike_timer = BLOW_INTERVAL;
+                self.strike_timer = BLOW_INTERVAL * if swoops { 2.3 } else { 1.0 };
                 self.strike = Some(Strike::Blow(i));
             }
         }
-        self.move_along(world, dt, random);
+        if swoops {
+            self.wing(world, false, dt, random);
+        } else {
+            self.move_along(world, dt, random);
+        }
     }
 
     /// Walks or swims the way it's facing, and hops up whatever is in the way.
     fn move_along(&mut self, world: &World, dt: f32, random: &mut u32) {
-        let is_swimming = world.is_underwater(self.middle());        if self.is_moving && !is_swimming && self.body.on_ground && !self.is_safe_ahead(world) {
+        let is_swimming = world.is_underwater(self.middle());
+        let hops = self.gait == Gait::Hop && !is_swimming && self.lift.is_none();
+        let is_fast = self.fear > 0.0 || self.gait == Gait::Run && self.burst > 0.0 || hops && self.prey.is_some();
+        let speed = match self.is_moving || is_swimming {
+            false => 0.0,
+            true if is_fast => self.form.top_speed,
+            // Hops cover more ground than steps.
+            true => self.form.speed * if hops { 1.6 } else { 1.0 },
+        };
+        // How long a hop takes, which is more where little pulls it down.
+        let up = if is_fast { HOPS.1 } else { HOPS.0 };
+        let airtime = 2.0 * up / (GRAVITY * self.gravity.max(0.2));
+        let is_ready = self.is_moving && !is_swimming && self.body.on_ground && (!hops || self.burst <= 0.0);
+        let is_good = is_ready && self.is_safe_ahead(world, 0.5) && (!hops || self.is_safe_ahead(world, (speed * airtime).min(9.0)));
+        if is_ready && !is_good {
             // Turn away from cliffs and water.
             self.timer = self.timer.max(0.5);
             self.heading += 1.2 + next_random(random);
             self.yaw = self.heading;
             self.body.velocity = Vec3::ZERO;
+        } else if is_ready && hops {
+            self.body.velocity = self.ahead() * speed + Vec3::Y * up;
+            self.burst = airtime + if is_fast { 0.04 } else { 0.25 + 0.3 * next_random(random) };
         }
 
-        let speed = match (self.is_moving || is_swimming, self.fear > 0.0) {
-            (false, _) => 0.0,
-            (true, false) => self.form.speed,
-            (true, true) => self.form.speed * if self.kind.has_evolved() { 2.4 } else { 3.2 },
-        };
+        let speed = if hops && self.body.on_ground && self.body.velocity.y <= 0.0 { 0.0 } else { speed };
         let grip = if self.body.on_ground { 10.0 } else { 3.0 };
         let change = self.ahead() * speed - self.body.velocity.with_y(0.0);
-        self.body.velocity += change * (1.0 - (-grip * dt).exp());
-        let was_on_ground = self.body.on_ground;
+        self.body.velocity += change * (1.0 - (-grip * dt).exp());        let was_on_ground = self.body.on_ground;
         if is_swimming {
             self.body.velocity.y += (2.2 - self.body.velocity.y) * (1.0 - (-5.0 * dt).exp());
         } else if let Some(height) = self.lift {
@@ -538,11 +728,24 @@ impl Mob {
         } else {
             // Hens flutter down, and so does anything else with feathers.
             let flutters = self.kind == Kind::Hen || self.kind.has_evolved() && self.genes.get(Gene::Plumes) > 0.5;
-            let fastest = if flutters { 2.6 } else { 45.0 };
+            // Climbers hold on to whatever they can on the way down.
+            let fastest = if flutters && self.gait != Gait::Hop { 2.6 } else if self.gait == Gait::Climb { 5.0 } else { 45.0 };
             self.body.velocity.y = (self.body.velocity.y - GRAVITY * self.gravity * dt).max(-fastest);
         }
         let bumped = self.travel(world, dt);
-        if bumped && (was_on_ground || is_swimming) && self.is_moving {
+        if bumped && self.gait == Gait::Climb && self.is_moving && !is_swimming && self.lift.is_none() {
+            let above = self.body.position + Vec3::Y * (self.body.height + 0.15);
+            if matches!(world.space(above.floor().as_ivec3()), Some((_, 0))) {
+                self.body.velocity = self.ahead() * self.form.speed + Vec3::Y * CLIMB_SPEED;
+                if self.prey.is_none() {
+                    // It doesn't let go halfway up.
+                    self.timer = self.timer.max(0.5);
+                }
+            } else {
+                self.heading += 1.8 + next_random(random);
+                self.timer = self.timer.max(0.7);
+            }
+        } else if bumped && (was_on_ground || is_swimming) && self.is_moving {
             let feet = self.body.position + self.ahead() * (self.body.half_width + 0.4);
             let above = (feet + Vec3::Y * 1.1).floor().as_ivec3();
             if is_swimming || matches!(world.space(above), Some((_, 0))) {
@@ -556,10 +759,11 @@ impl Mob {
     }
 
     /// Whether there's ground not too far down in front of it.
-    fn is_safe_ahead(&self, world: &World) -> bool {
-        let front = self.body.position + self.ahead() * (self.body.half_width + 0.5);
+    fn is_safe_ahead(&self, world: &World, distance: f32) -> bool {
+        let front = self.body.position + self.ahead() * (self.body.half_width + distance);
         let feet = (front + Vec3::Y * 0.1).floor().as_ivec3();
-        for y in (feet.y - 3..=feet.y + 1).rev() {
+        let drop = if self.gait == Gait::Climb { 10 } else { 3 };
+        for y in (feet.y - drop..=feet.y + 1).rev() {
             match world.space(feet.with_y(y)) {
                 None => return false,
                 Some((block, _)) if block.is_water() || block.is_lava() => return false,
@@ -593,6 +797,19 @@ impl Mob {
             return;
         }
 
+        if self.gait == Gait::Leap {
+            if self.body.velocity.y > 4.0 {
+                // On its way out.
+                self.body.velocity.y -= 4.0 * dt;
+                self.travel(world, dt);
+                return;
+            }
+            let eager = if self.fear > 0.0 { 1.5 } else { 0.12 };
+            let has_room = || (1..=6).all(|i| is_deep(middle + self.ahead() * i as f32 - Vec3::Y * 0.3));
+            if !is_deep(middle + Vec3::Y * 4.0) && next_random(random) < eager * dt && has_room() {
+                self.body.velocity = self.ahead() * 5.5 + Vec3::Y * 10.0;
+            }
+        }
         if self.timer <= 0.0 && self.fear == 0.0 {
             self.timer = 1.0 + 2.0 * next_random(random);
             let away = (self.home - self.body.position).with_y(0.0);
@@ -608,12 +825,15 @@ impl Mob {
             self.heading += 6.0 * dt;
             self.yaw = self.heading;
         }
-        let speed = self.form.speed * if self.fear > 0.0 { 3.0 } else { 1.0 };
+        let speed = if self.fear > 0.0 { self.form.top_speed } else { self.form.speed };
         let mut climb = (self.clock * 0.6).sin() * 0.35;
         if !is_deep(middle + Vec3::Y * 0.6) {
             climb = -0.5;
         } else if !is_deep(middle - Vec3::Y * 0.6) {
             climb = 0.4;
+        }
+        if self.body.velocity.y > 4.0 {
+            return;
         }
         let target = self.ahead() * speed + Vec3::Y * climb;
         self.body.velocity += (target - self.body.velocity) * (1.0 - (-3.0 * dt).exp());
@@ -631,8 +851,7 @@ impl Mob {
             let x = (self.home.x + angle.x).floor() as i32;
             let z = (self.home.z + angle.y).floor() as i32;
             // Mostly low, where the flowers would be.
-            let up = if self.kind == Kind::Flier { 9.0 * next_random(random) } else { 0.0 };
-            let low = self.home.y - 2.0 + up + 3.0 * next_random(random) * next_random(random);
+            let low = self.home.y - 2.0 + 3.0 * next_random(random) * next_random(random);
             let ground = ground(world, IVec2::new(x, z)).map_or(low, |ground| {
                 low.max(ground.pos.y as f32 + 1.4)
             });
@@ -697,6 +916,7 @@ impl Mob {
                 reach: reach.clamp(0.0, 1.0),
                 on_ground: self.body.on_ground,
                 climb: self.body.velocity.y,
+                pace: self.body.velocity.with_y(0.0).length(),
                 daylight: light,
             };
             return creatures::add_to(mesh, self.kind, self.genes, &pose);
@@ -960,7 +1180,7 @@ pub struct Mobs {
     /// Whether there are any monsters at all, and whether it's dark outside.
     is_dangerous: bool,
     is_night: bool,
-    spell: Option<Spell>,
+    spells: Vec<Spell>,
     appear_timer: f32,
     /// Blows that landed, with who was hit, and stones that were thrown.
     blows: Vec<(usize, f32, Vec3)>,
@@ -992,7 +1212,7 @@ impl Mobs {
             voices: Vec::new(),
             is_dangerous: false,
             is_night: false,
-            spell: None,
+            spells: Vec::new(),
             appear_timer: 0.0,
             blows: Vec::new(),
             throws: Vec::new(),
@@ -1108,7 +1328,7 @@ impl Mobs {
         let Some(species) = self.life.species_of(mob.kind, mob.genes).filter(|_| mob.kind.has_evolved()) else {
             return Some(format!("{young}{:?}", mob.kind).to_ascii_uppercase());
         };
-        Some(format!("{young}{} {} - {}", mob.genes.looks(mob.kind), species.name, mob.kind.role()))
+        Some(format!("{young}{} {} - {}, {}", mob.genes.looks(mob.kind), species.name, mob.kind.role(), mob.gait.verb()))
     }
 
     pub fn update(&mut self, world: &World, players: &[Vec3], rests: bool, dt: f32) {
@@ -1153,18 +1373,25 @@ impl Mobs {
                     mob.health -= SUNBURN * dt;
                 }
             }
-            let spell = self.spell.filter(|spell| spell.middle.distance(mob.body.position) < spell.reach);
+            // Birds on the ground don't let anyone get close.
+            let is_perched = mob.kind == Kind::Flier && !mob.is_aloft();
+            if let Some(&player) = players.iter().find(|player| is_perched && player.distance(mob.body.position) < SHY_WITHIN) {
+                mob.flee(player);
+            }
+            let place = mob.body.position;
+            let spells = || self.spells.iter().filter(|spell| spell.middle.distance(place) < spell.reach);
             // Each one floats at a height of its own.
             let own = (mob.id % 5) as f32 * 0.7;
-            mob.lift = spell.and_then(|spell| Some(spell.middle.y + spell.lift? + own));
-            let pace = spell.map_or(1.0, |spell| spell.pace);
+            mob.lift = spells().find_map(|spell| Some(spell.middle.y + spell.lift? + own));
+            let pace = spells().map(|spell| spell.pace).product::<f32>();
             mob.gravity = gravity;
             mob.update(world, rests, self.clock, dt * pace, &mut self.random);
             match mob.strike.take() {
                 Some(Strike::Blow(i)) => self.blows.push((i, mob.form.strength, mob.middle())),
                 Some(Strike::Throw(from, velocity)) => self.throws.push((from, velocity)),
                 None => {}
-            }            if mob.speaks(dt, &mut self.random) && self.voices.len() < 32 {
+            }
+            if mob.speaks(dt, &mut self.random) && self.voices.len() < 32 {
                 self.voices.push((mob.voice(), mob.middle()));
             }
         }
@@ -1175,8 +1402,17 @@ impl Mobs {
         (self.is_dangerous, self.is_night) = (is_dangerous, is_night);
     }
 
-    pub fn set_spell(&mut self, spell: Option<Spell>) {
-        self.spell = spell;
+    pub fn set_spells(&mut self, spells: Vec<Spell>) {
+        self.spells = spells;
+    }
+
+    /// Pushes or pulls everyone that a technique reaches.
+    pub fn shove(&mut self, shove: &Shove) {
+        for mob in &mut self.mobs {
+            if let Some(speed) = shove.on(mob.middle()) {
+                mob.body.velocity += speed;
+            }
+        }
     }
 
     /// Blows that landed since the last time this was asked: who was hit, by their place in the
@@ -1442,10 +1678,17 @@ impl Mobs {
 
     /// Frightens one animal, from wherever someone is standing.
     pub fn startle(&mut self, id: u32, from: Vec3) {
-        if let Some(mob) = self.mobs.iter_mut().find(|mob| mob.id == id) {
-            mob.flee(from);
-            if mob.body.on_ground {
-                mob.body.velocity.y = 4.5;
+        let Some(mob) = self.mobs.iter_mut().find(|mob| mob.id == id) else {
+            return;
+        };
+        mob.flee(from);
+        if mob.body.on_ground {
+            mob.body.velocity.y = 4.5;
+        }
+        let (kind, place) = (mob.kind, mob.body.position);
+        if !matches!(mob.gait, Gait::Walk | Gait::Climb) && kind.has_evolved() {
+            for mate in self.mobs.iter_mut().filter(|mate| mate.kind == kind && mate.body.position.distance(place) < STAMPEDE) {
+                mate.flee(from);
             }
         }
     }
@@ -1476,8 +1719,8 @@ impl Mobs {
     }
 
     /// Puts someone new in a place, and tells whether there was room.
-    pub fn spawn(&mut self, world: &World, kind: Kind, position: Vec3, yaw: f32) -> bool {
-        let Some(genes) = self.genes_for(world, kind, position) else {
+    pub fn spawn(&mut self, world: &World, kind: Kind, genes: Option<Genes>, position: Vec3, yaw: f32) -> bool {
+        let Some(genes) = genes.or_else(|| self.genes_for(world, kind, position)) else {
             return false;
         };
         let animal = Animal { kind, position, home: position, yaw, genes, grown: 1.0 };
@@ -1511,6 +1754,18 @@ impl Mobs {
         let mut mob = Mob::new(animal, &mut self.random);
         (mob.is_grazing, mob.timer) = (is_grazing, 1000.0);
         self.mobs.push(mob);
+    }
+}
+
+#[cfg(test)]
+impl Mobs {
+    /// Someone in the middle of a movement, for pictures.
+    pub fn add_moving(&mut self, kind: Kind, genes: Genes, position: Vec3, yaw: f32, velocity: Vec3, on_ground: bool) {
+        self.add_with(kind, genes, position, yaw, false);
+        if let Some(mob) = self.mobs.last_mut() {
+            (mob.body.velocity, mob.body.on_ground) = (velocity, on_ground);
+            (mob.stride, mob.effort, mob.clock) = (0.9, 1.2, 0.35);
+        }
     }
 }
 
@@ -1585,7 +1840,9 @@ mod tests {
                 assert!(away < 60.0, "a {:?} strayed {away} blocks", mob.kind);
                 let is_wet = world.is_underwater(mob.middle());
                 if mob.kind.swims() {
-                    assert!(is_wet, "a fish left the water at {position}");
+                    // Some of them jump, but they always come down in the water again.
+                    let falls_in = mob.gait == Gait::Leap && (1..5).any(|y| world.is_underwater(mob.middle() - Vec3::Y * y as f32));
+                    assert!(is_wet || falls_in, "a fish left the water at {position}");
                 }
             }
         }
@@ -1657,11 +1914,14 @@ mod tests {
             .expect("there's open ground somewhere");
         let mut mobs = Mobs::new(crate::SEED, Herds::default());
         let count = |mobs: &Mobs| mobs.mobs.iter().filter(|mob| mob.kind.is_monster()).count();
+        // Whether one that throws has had someone to throw at for a while.
+        let noticed = std::cell::Cell::new(false);
         let run = |mobs: &mut Mobs, seconds: u32| {
             let (mut blows, mut throws, mut most) = (0, 0, 0);
             for _ in 0..seconds * 60 {
                 mobs.update(&world, &[place], false, 1.0 / 60.0);
                 blows += mobs.take_blows().len();
+                noticed.set(noticed.get() || mobs.mobs.iter().any(|mob| mob.kind.throws() && mob.prey.is_some() && mob.strike_timer < -3.0));
                 throws += mobs.take_throws().len();
                 most = most.max(count(mobs));
             }
@@ -1675,7 +1935,9 @@ mod tests {
         let clock = Instant::now();
         let (blows, throws, most) = run(&mut mobs, 180);
         println!("night: {blows} blows, {throws} stones, up to {most} monsters, {:?} per frame", clock.elapsed() / 10800);
-        assert!(blows > 3 && throws > 0 && (1..=MOST_MONSTERS + 3).contains(&most));
+        // Which ones come is up to chance.
+        println!("one that could have thrown: {}", noticed.get());
+        assert!(blows > 3 && (throws > 0 || !noticed.get()) && (1..=MOST_MONSTERS + 3).contains(&most));
         assert!(mobs.herds().animals.iter().all(|animal| !animal.kind.is_monster()));
         mobs.set_danger(true, false);
         run(&mut mobs, 12);
@@ -1696,6 +1958,145 @@ mod tests {
         assert!(!loot.is_empty() && mobs.mobs.len() == 1);
         mobs.blast(Vec3::new(5.5, 71.0, 3.0), 9.0, |_| 100.0);
         assert!(mobs.mobs.is_empty());
+    }
+
+    /// Genes for getting about in some way.
+    fn mover(kind: Kind, gait: Gait) -> Genes {
+        let mut genes = Genes([100; crate::evolution::GENES]);
+        let changes: &[(Gene, u8)] = match gait {
+            Gait::Run => &[(Gene::Speed, 220), (Gene::Legs, 200), (Gene::Plumes, 20)],
+            Gait::Hop => &[(Gene::Legs, 200), (Gene::Pairs, 10), (Gene::Speed, 60)],
+            Gait::Climb => &[(Gene::Pairs, 250), (Gene::Bulk, 60)],
+            Gait::Wing => &[(Gene::Plumes, 240), (Gene::Legs, 90)],
+            Gait::Soar => &[(Gene::Plumes, 230)],
+            Gait::Leap => &[(Gene::Speed, 220)],
+            _ => &[],
+        };
+        for &(gene, value) in changes {
+            genes.0[gene as usize] = value;
+        }
+        assert_eq!(genes.gait(kind), gait);
+        genes
+    }
+
+    #[test]
+    fn everyone_gets_about_in_their_own_way() {
+        let mut world = World::new(crate::SEED);
+        let place = inland(&world, 1)[0].floor();
+        load(&mut world, place);
+        // A floor of stone with a wall, high above everything.
+        let floor = IVec3::new(place.x as i32, 170, place.z as i32);
+        for i in 0..61 * 61 {
+            let (x, z) = (i % 61 - 30, i / 61 - 30);
+            assert!(world.place_at(floor + IVec3::new(x, 0, z), Block::Stone, |_| false));
+            if z == -12 {
+                for y in 1..=6 {
+                    assert!(world.place_at(floor + IVec3::new(x, y, z), Block::Stone, |_| false));
+                }
+            }
+        }
+        let start = floor.as_vec3() + Vec3::new(0.5, 1.02, 0.5);
+        let run = |mob: &mut Mob, seconds: f32, each: &mut dyn FnMut(&mut Mob)| {
+            for _ in 0..(seconds * 60.0) as u32 {
+                mob.update(&world, false, 0.0, 1.0 / 60.0, &mut 5);
+                each(mob);
+            }
+        };
+        let new = |kind, gait| {
+            let animal = Animal { kind, position: start, home: start, yaw: 0.0, genes: mover(kind, gait), grown: 1.0 };
+            Mob::new(animal, &mut 9)
+        };
+
+        // Away from someone behind them, at full speed.
+        let mut speeds = Vec::new();
+        for gait in [Gait::Walk, Gait::Run, Gait::Hop] {
+            let mut mob = new(Kind::Beast, gait);
+            run(&mut mob, 0.2, &mut |_| {});
+            mob.flee(start + Vec3::Z);
+            let (mut fastest, mut highest) = (0.0f32, 0.0f32);
+            run(&mut mob, 1.2, &mut |mob| {
+                fastest = fastest.max(mob.body.velocity.with_y(0.0).length());
+                highest = highest.max(mob.body.position.y - start.y);
+            });
+            println!("{gait:?}: {fastest} blocks per second, up to {highest} high");
+            speeds.push((fastest, highest));
+        }
+        assert!(speeds[1].0 > 8.0 && speeds[1].0 > speeds[0].0 + 2.0, "runners are the fastest");
+        assert!(speeds[2].1 > 0.9 && speeds[0].1 < 0.2, "only hoppers leave the ground");
+
+        let mut climber = new(Kind::Critter, Gait::Climb);
+        let mut highest = 0.0f32;
+        run(&mut climber, 14.0, &mut |mob| {
+            (mob.is_moving, mob.timer) = (true, 1.0);
+            if highest < 5.9 {
+                mob.heading = 0.0;
+            }
+            highest = highest.max(mob.body.position.y - start.y);
+        });
+        println!("climbed {highest} up a wall of 6");
+        assert!(highest > 5.9);
+
+        // Birds go up, come down, and fly off when someone gets close.
+        for (kind, gait) in [(Kind::Flier, Gait::Soar), (Kind::Flier, Gait::Flutter), (Kind::Beast, Gait::Wing)] {
+            let mut bird = new(kind, gait);
+            let (mut highest, mut down, mut up, mut away) = (0.0f32, 0, 0, 0.0f32);
+            run(&mut bird, 240.0, &mut |mob| {
+                highest = highest.max(mob.body.position.y - start.y);
+                away = away.max((mob.body.position - start).with_y(0.0).length());
+                if mob.body.on_ground { down += 1 } else { up += 1 }
+            });
+            println!("{gait:?}: up to {highest}, {away} away, {up} steps in the air and {down} on the ground");
+            assert!(highest > 3.0 && down > 120 && up > 600 && away < 45.0);
+            if gait == Gait::Soar {
+                assert!(highest > 9.0);
+            }
+        }
+
+        // One with wings comes down on someone who thought they were safe on a tower.
+        let mut hunter = new(Kind::Stalker, Gait::Wing);
+        let prey = start + Vec3::new(4.0, 7.0, 4.0);
+        let (mut blows, mut highest) = (0, 0.0f32);
+        run(&mut hunter, 30.0, &mut |mob| {
+            mob.prey = Some((0, prey));
+            highest = highest.max(mob.body.position.y - start.y);
+            blows += mob.strike.take().is_some() as i32;
+        });
+        println!("{blows} blows from above, from up to {highest}");
+        assert!((3..=12).contains(&blows) && highest > 8.0);
+        let mut thrower = new(Kind::Spitter, Gait::Wing);
+        let mut stones = 0;
+        run(&mut thrower, 30.0, &mut |mob| {
+            mob.prey = Some((0, start + Vec3::new(9.0, 0.0, 4.0)));
+            stones += matches!(mob.strike.take(), Some(Strike::Throw(..))) as i32;
+        });
+        println!("{stones} stones from the air");
+        assert!((5..=15).contains(&stones));
+    }
+
+    #[test]
+    fn some_fish_jump() {
+        let mut world = World::new(crate::SEED);
+        let near = world.start();
+        let is_deep = |world: &World, x: i32, z: i32| world.surface(x, z) < SEA_LEVEL - 6;
+        let spot = (0..4000)
+            .map(|i| near + Vec3::new((i as f32 * 2.4).cos(), 0.0, (i as f32 * 2.4).sin()) * i as f32 * 2.0)
+            .find(|p| (0..25).all(|i| is_deep(&world, p.x as i32 + (i % 5 - 2) * 8, p.z as i32 + (i / 5 - 2) * 8)))
+            .expect("there's a sea somewhere");
+        load(&mut world, spot);
+        let position = Vec3::new(spot.x.floor() + 0.5, SEA_LEVEL as f32 - 1.5, spot.z.floor() + 0.5);
+        let animal = Animal { kind: Kind::Swimmer, position, home: position, yaw: 0.0, genes: mover(Kind::Swimmer, Gait::Leap), grown: 1.0 };
+        let mut fish = Mob::new(animal, &mut 9);
+        let (mut jumps, mut was_wet, mut dry) = (0, true, 0);
+        let mut random = 5;
+        for i in 0..60 * 120 {
+            fish.update(&world, false, i as f32 / 60.0, 1.0 / 60.0, &mut random);
+            let is_wet = world.is_underwater(fish.middle());
+            jumps += (was_wet && !is_wet) as i32;
+            dry += !is_wet as i32;
+            was_wet = is_wet;
+        }
+        println!("{jumps} jumps in two minutes, {dry} steps out of the water");
+        assert!(jumps >= 3 && dry < 60 * 60);
     }
 
     #[test]

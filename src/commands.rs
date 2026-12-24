@@ -7,7 +7,7 @@ use crate::{
     chunk::{Block, HEIGHT},
     cosmos::{self, Address},
     disasters,
-    evolution::Zone,
+    evolution::{Gait, Genes, Zone},
     geology::SEA_LEVEL,
     inventory,
     items::{Item, Piece, Plate, Thing, Tier, ToolKind},
@@ -17,6 +17,7 @@ use crate::{
     player::Player,
     spirits::{Cap, TOP_SPEED},
     storms::Forecast,
+    vr,
 };
 
 /// Most things and animals that can be asked for in one go.
@@ -28,7 +29,7 @@ const FURTHEST: f32 = 1_000_000.0;
 const MOST_CHOICES: usize = 6;
 
 /// Every command: its name, what goes after that, and what it's for.
-const COMMANDS: [(&str, &str, &str); 17] = [
+const COMMANDS: [(&str, &str, &str); 19] = [
     ("help", "[COMMAND]", "LISTS THE COMMANDS"),
     ("where", "", "TELLS WHERE YOU ARE"),
     ("tp", "X Z, X Y Z, START OR A FRIEND", "TAKES YOU SOMEWHERE"),
@@ -36,7 +37,7 @@ const COMMANDS: [(&str, &str, &str); 17] = [
     ("weather", "NAME", "CHANGES THE WEATHER"),
     ("disaster", "NAME OR STOP", "STARTS OR STOPS A DISASTER"),
     ("give", "ITEM [COUNT]", "GIVES YOU THINGS"),
-    ("spawn", "ANIMAL [COUNT]", "PUTS ANIMALS IN FRONT OF YOU"),
+    ("spawn", "ANIMAL [COUNT]", "PUTS ANIMALS IN FRONT OF YOU, LIKE A BEAST OR A RUNNER"),
     ("heal", "", "FILLS UP YOUR HEALTH, FOOD AND AIR"),
     ("mode", "SURVIVAL OR CREATIVE", "CHANGES HOW YOU PLAY"),
     ("players", "", "TELLS WHO IS HERE"),
@@ -45,6 +46,8 @@ const COMMANDS: [(&str, &str, &str); 17] = [
     ("planet", "[BACK, ON, OFF OR MILLIONS OF YEARS]", "MAKES THE PLANET OLDER, OR TAKES YOU BACK"),
     ("travel", "HOME, NEAR OR A PLANET", "TAKES YOU TO ANOTHER PLANET - P SHOWS THEM ALL"),
     ("life", "", "TELLS WHAT HAS EVOLVED AROUND HERE"),
+    ("strain", "", "TELLS HOW MUCH STRAIN YOU HOLD, AND WHERE IT COMES FROM"),
+    ("vr", "ON, OFF OR A SHARPNESS LIKE 80", "PLAYS IN A HEADSET, LIKE F8 - RIGHT HAND: TRIGGER DIGS, A JUMPS, B OPENS THE PACK, STICK TURNS AND PICKS, PRESS IT TO FLY - LEFT HAND: STICK WALKS, PRESS IT TO RUN, TRIGGER BUILDS, GRIP GOES DOWN, X CALLS A SPIRIT OR GETS OUT, Y USES A TECHNIQUE - RIGHT GRIP RESETS YOUR HEIGHT"),
     ("clear", "", "EMPTIES THE CHAT"),
 ];
 
@@ -104,6 +107,8 @@ enum Command {
     Stop,
     Give(Item, u16),
     Spawn(Kind, u32),
+    /// Whatever gets about in some way.
+    SpawnMover(Gait, u32),
     Heal,
     Mode(bool),
     SpeedCap(Cap),
@@ -115,6 +120,9 @@ enum Command {
     /// The name of a planet, or what else was typed.
     Travel(String),
     Life,
+    Strain,
+    /// How sharp the headset's picture should be, or nothing for no headset.
+    Headset(Option<f32>),
     Players,
     Seed,
     Clear,
@@ -166,6 +174,10 @@ fn disaster_names() -> Vec<(String, Command)> {
 
 fn animals() -> Vec<(String, Kind)> {
     Kind::ALL.map(|kind| (format!("{kind:?}").to_ascii_lowercase(), kind)).to_vec()
+}
+
+fn movers() -> Vec<(String, Gait)> {
+    Gait::ALL.map(|gait| (gait.name().to_string(), gait)).to_vec()
 }
 
 fn items() -> Vec<(String, Item)> {
@@ -247,7 +259,13 @@ fn parse(text: &str) -> Result<Command, String> {
         }
         "spawn" => {
             let (name, count) = split_count(rest);
-            Command::Spawn(pick(&animals(), name)?, count.unwrap_or(1).clamp(1, MOST_ANIMALS))
+            let count = count.unwrap_or(1).clamp(1, MOST_ANIMALS);
+            let one = squash(name);
+            let one = one.strip_suffix('s').unwrap_or(&one);
+            match movers().into_iter().find(|(name, _)| name == one) {
+                Some((_, gait)) => Command::SpawnMover(gait, count),
+                None => Command::Spawn(pick(&animals(), name)?, count),
+            }
         }
         "heal" => Command::Heal,
         "mode" => {
@@ -267,6 +285,15 @@ fn parse(text: &str) -> Result<Command, String> {
         },
         "travel" => Command::Travel(rest.to_string()),
         "life" => Command::Life,
+        "strain" => Command::Strain,
+        "vr" => match squash(rest).as_str() {
+            "on" => Command::Headset(Some(1.0)),
+            "off" => Command::Headset(None),
+            _ => match rest.trim_end_matches('%').parse::<f32>() {
+                Ok(percent) if vr::SHARPNESS.contains(&percent) => Command::Headset(Some(percent / 100.0)),
+                _ => return Err("TRY ON, OFF, OR A SHARPNESS FROM 40 TO 200".to_string()),
+            },
+        },
         "players" => Command::Players,
         "seed" => Command::Seed,
         _ => Command::Clear,
@@ -286,11 +313,12 @@ fn choices(name: &str, players: &[String]) -> Vec<String> {
         "weather" => names(forecasts()),
         "disaster" => names(disaster_names()),
         "give" => names(items()),
-        "spawn" => names(animals()),
+        "spawn" => names(movers()).into_iter().chain(names(animals())).collect(),
         "mode" => words(&["survival", "creative"]),
         "speedcap" => words(&["off", "on"]),
         "planet" => words(&["back", "on", "off"]),
         "travel" => words(&["home", "near"]),
+        "vr" => words(&["on", "off"]),
         _ => Vec::new(),
     }
 }
@@ -397,6 +425,8 @@ impl App {
                 | Command::Seed
                 | Command::Planet
                 | Command::Life
+                | Command::Strain
+                | Command::Headset(_)
                 | Command::Clear
                 | Command::Go(Place::Someone(_))
         );
@@ -441,6 +471,11 @@ impl App {
                 self.shout(News::Tell(message.clone()));
                 message
             }
+            Command::Headset(sharpness) => {
+                self.switch_headset(sharpness)?;
+                let text = if sharpness.is_some() { "PUT ON YOUR HEADSET - /HELP VR TELLS THE BUTTONS" } else { "HEADSET OFF" };
+                text.to_string()
+            }
             Command::Erupt => self.eruptions.wake(&self.world, feet),
             Command::Stop => {
                 let sight = self.disasters.sight().ok_or("THERE'S NOTHING TO STOP")?;
@@ -450,7 +485,18 @@ impl App {
                 message
             }
             Command::Give(item, count) => self.give(item, count)?,
-            Command::Spawn(kind, count) => self.spawn(kind, count)?,
+            Command::Spawn(kind, count) => self.spawn(kind, None, count)?,
+            Command::SpawnMover(gait, count) => {
+                let (temperature, humidity) = self.world.climate(feet);
+                let zone = Zone::new(temperature, humidity);
+                let with_monsters = self.survivor.is_on;
+                let species = self.mobs.life(&self.world).mover(gait, zone, with_monsters).cloned();
+                let Some(species) = species else {
+                    return Err(format!("NOTHING HERE IS A {} NOW - ANOTHER PLANET OR TIME MAY HAVE ONE", gait.name().to_ascii_uppercase()));
+                };
+                let reply = self.spawn(species.kind, Some(species.genes), count)?;
+                format!("{reply} - THE {} {}", species.name, gait.verb())
+            }
             Command::Heal => {
                 if !self.survivor.is_on {
                     return Err("NOTHING HURTS YOU IN CREATIVE".to_string());
@@ -504,6 +550,7 @@ impl App {
                 self.travel(address)?
             }
             Command::Life => return Ok(self.describe_life()),
+            Command::Strain => return Ok(self.workings.describe()),
             Command::Players => {
                 let names: Vec<String> = [self.my_name()].into_iter().chain(self.friends()).collect();
                 format!("HERE: {}", names.join(", "))
@@ -555,7 +602,7 @@ impl App {
                 Some(parent) => format!("FROM THE {parent}, {:.0} MILLION YEARS AGO", species.age),
                 None => "THE FIRST OF ITS KIND".to_string(),
             };
-            format!("{} {} - {} - {origin}", species.genes.looks(species.kind), species.name, species.kind.role())
+            format!("{} {} - {}, {} - {origin}", species.genes.looks(species.kind), species.name, species.kind.role(), species.genes.gait(species.kind).verb())
         }));
         lines
     }
@@ -616,7 +663,7 @@ impl App {
         }
     }
 
-    fn spawn(&mut self, kind: Kind, count: u32) -> Result<String, String> {
+    fn spawn(&mut self, kind: Kind, genes: Option<Genes>, count: u32) -> Result<String, String> {
         if kind.is_monster() && !self.survivor.is_on {
             return Err("MONSTERS ONLY COME IN SURVIVAL".to_string());
         }
@@ -637,7 +684,7 @@ impl App {
             };
             let yaw = i as f32 * 1.7;
             let good: Vec<Vec3> = spots.into_iter().filter(is_good).collect();
-            if good.into_iter().any(|spot| self.mobs.spawn(&self.world, kind, spot, yaw)) {
+            if good.into_iter().any(|spot| self.mobs.spawn(&self.world, kind, genes, spot, yaw)) {
                 spawned += 1;
             }
         }
@@ -682,6 +729,7 @@ mod tests {
             ("give stone 99999", Command::Give(Block::Stone.into(), MOST_THINGS)),
             ("give buggy kit", Command::Give(Block::BuggyKit.into(), 1)),
             ("summon cow 3", Command::Spawn(Kind::Cow, 3)),
+            ("spawn runners 3", Command::SpawnMover(Gait::Run, 3)),
             ("tp start", Command::Go(Place::Start)),
             ("tp -20 35.5", Command::Go(Place::At(at(-20.0), None, at(35.5)))),
             ("teleport ~ ~10 ~-3", Command::Go(Place::At(near(0.0), Some(near(10.0)), near(-3.0)))),

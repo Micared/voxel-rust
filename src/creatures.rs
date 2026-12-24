@@ -5,7 +5,7 @@ use std::f32::consts::PI;
 use glam::{Mat4, Vec3};
 
 use crate::{
-    evolution::{Gene, Genes},
+    evolution::{Gait, Gene, Genes},
     mesh::MeshData,
     mobs::Kind,
     textures::Texture,
@@ -18,6 +18,8 @@ pub struct Form {
     pub height: f32,
     /// Usual speed, in blocks per second.
     pub speed: f32,
+    /// The fastest it can go, when it has to.
+    pub top_speed: f32,
     pub health: f32,
     /// Damage that a blow does, or a stone.
     pub strength: f32,
@@ -41,6 +43,7 @@ impl Build {
         let scale = match kind {
             Kind::Beast => 0.6 + 1.25 * size,
             Kind::Critter => 0.3 + 0.7 * size,
+            Kind::Flier if genes.gait(kind) == Gait::Soar => 0.5 + 1.0 * size,
             Kind::Flier => 0.3 + 0.8 * size,
             Kind::Swimmer => 0.3 + 1.1 * size,
             Kind::Stalker => 0.65 + 0.9 * size,
@@ -70,15 +73,29 @@ pub fn form(kind: Kind, genes: Genes) -> Form {
         Kind::Swimmer | Kind::Flier => (build.scale * 0.24, build.scale * 0.45),
         _ => (build.width * 0.55 + 0.04, build.legs + build.depth + 0.35 * build.neck + 0.3 * build.head),
     };
+    let usual = match kind {
+        Kind::Beast | Kind::Critter => 0.8 + 1.0 * speed,
+        Kind::Swimmer => 1.0 + 1.3 * speed,
+        Kind::Flier => 2.0 + 1.6 * speed,
+        Kind::Lurker => 2.1 + 1.0 * speed,
+        _ => 2.5 + 1.6 * speed,
+    };
+    // Hunters are never quite as fast as someone who runs from them.
+    let hunts = kind.is_monster();
     Form {
         half_width: half_width.clamp(0.12, 0.85),
         height: height.clamp(0.25, 2.9),
-        speed: match kind {
-            Kind::Beast | Kind::Critter => 0.8 + 1.0 * speed,
-            Kind::Swimmer => 1.0 + 1.3 * speed,
-            Kind::Flier => 2.0 + 1.6 * speed,
-            Kind::Lurker => 2.1 + 1.0 * speed,
-            _ => 2.5 + 1.6 * speed,
+        speed: usual,
+        top_speed: match genes.gait(kind) {
+            Gait::Run if hunts => 4.8 + 2.2 * speed,
+            Gait::Run => 6.0 + 4.5 * speed,
+            Gait::Hop if hunts => 4.2 + 2.0 * speed,
+            Gait::Hop => 4.5 + 3.5 * speed,
+            Gait::Wing if hunts => 4.6 + 2.2 * speed,
+            Gait::Wing => 4.5 + 3.5 * speed,
+            Gait::Soar => 5.5 + 4.0 * speed,
+            Gait::Flutter => 2.2 * usual,
+            _ => 3.0 * usual,
         },
         health: match kind {
             Kind::Beast => 16.0 + 42.0 * size + 22.0 * armor,
@@ -104,7 +121,14 @@ pub struct Pose {
     pub reach: f32,
     pub on_ground: bool,
     pub climb: f32,
+    /// How fast it moves over the ground, in blocks per second.
+    pub pace: f32,
     pub daylight: f32,
+}
+
+/// How much of a gallop there is in the way something moves, from 0 to 1.
+pub fn gallop(gait: Gait, pace: f32) -> f32 {
+    if gait == Gait::Run { ((pace - 2.5) / 2.5).clamp(0.0, 1.0) } else { 0.0 }
 }
 
 /// Adds boxes of one creature to a mesh.
@@ -259,13 +283,51 @@ fn add_tail(sculptor: &mut Sculptor, genes: Genes, root: Mat4, long: f32, thick:
     }
 }
 
+/// A pair of wings with two joints each, that are either spread or folded along the body.
+/// `root` is in the middle of the back, `half` is how far out they begin.
+fn add_wings(sculptor: &mut Sculptor, genes: Genes, root: Mat4, half: f32, span: f32, wide: f32, beat: f32, is_folded: bool) {
+    let cover = if genes.get(Gene::Fur) > genes.get(Gene::Plumes) { Texture::BareSkin } else { Texture::Feathers };
+    let thin = 0.018 * span.max(0.5);
+    for side in [-1.0f32, 1.0] {
+        let shoulder = root * at(side * half, 0.0, 0.0);
+        if is_folded {
+            let flank = shoulder * Mat4::from_rotation_x(-0.12);
+            sculptor.add(flank, Vec3::new(0.0, -wide * 0.75, 0.0), Vec3::new(side * thin * 2.5, thin, span * 0.55), cover, 0.08);
+            sculptor.add(flank, Vec3::new(side * thin, -wide * 0.5, span * 0.3), Vec3::new(side * thin * 3.5, thin * 0.5, span * 0.8), cover, -0.08);
+            continue;
+        }
+        let shoulder = shoulder * Mat4::from_rotation_z(side * (0.12 + 0.6 * beat));
+        let inner = span * 0.5;
+        sculptor.add(shoulder, Vec3::new(0.0, -thin, 0.0), Vec3::new(side * inner, thin, wide), cover, 0.08);
+        let tip = shoulder * at(side * inner, 0.0, 0.0) * Mat4::from_rotation_z(side * (0.35 * beat - 0.12));
+        sculptor.add(tip, Vec3::new(0.0, -thin * 0.8, wide * 0.06), Vec3::new(side * inner * 0.7, thin * 0.8, wide * 0.85), cover, -0.04);
+        // Feathers at the end stand apart.
+        for i in 0..3 {
+            let z = wide * (0.08 + 0.26 * i as f32);
+            sculptor.add(tip, Vec3::new(side * inner * 0.7, -thin * 0.6, z), Vec3::new(side * inner * (1.05 - 0.1 * i as f32), thin * 0.6, z + wide * 0.18), cover, -0.14);
+        }
+    }
+}
+
 fn add_walker(sculptor: &mut Sculptor, kind: Kind, genes: Genes, body: Mat4, pose: &Pose) {
     let get = |gene| genes.get(gene);
     let build = Build::new(kind, genes);
     let Build { scale, length, width, depth, legs, neck, head } = build;
     let skin = hide(genes);
     let pairs = genes.pairs();
-    let bob = (pose.stride * 2.0).sin().abs() * 0.03 * scale * pose.effort;
+    let gait = genes.gait(kind);
+    let gallop = gallop(gait, pose.pace);
+    let flies = gait == Gait::Wing && !pose.on_ground;
+    let body = match gait {
+        // Up a wall, with its belly against it.
+        Gait::Climb if !pose.on_ground && pose.climb > 1.0 => body * at(0.0, depth * 0.4, 0.0) * Mat4::from_rotation_x(1.25),
+        Gait::Wing if flies => body * at(0.0, legs * 0.5, 0.0) * Mat4::from_rotation_x((pose.climb * 0.06).clamp(-0.35, 0.35)) * at(0.0, legs * -0.5, 0.0),
+        // The back goes up and down in a gallop, and a hopper leans into every hop.
+        Gait::Run => body * at(0.0, legs, 0.0) * Mat4::from_rotation_x(pose.stride.sin() * 0.13 * gallop) * at(0.0, -legs, 0.0),
+        Gait::Hop if !pose.on_ground => body * at(0.0, legs, 0.0) * Mat4::from_rotation_x((pose.climb * 0.04).clamp(-0.3, 0.3)) * at(0.0, -legs, 0.0),
+        _ => body,
+    };
+    let bob = (pose.stride * 2.0).sin().abs() * (0.03 + 0.07 * gallop) * scale * pose.effort;
     let trunk = body * at(0.0, legs + bob, 0.0);
     // Those with two legs lean back a little, and rock as they walk.
     let trunk = if pairs == 1 { trunk * Mat4::from_rotation_x(0.35) } else { trunk };
@@ -294,7 +356,14 @@ fn add_walker(sculptor: &mut Sculptor, kind: Kind, genes: Genes, body: Mat4, pos
             }
         }
     }
-    if get(Gene::Plumes) > 0.5 && kind != Kind::Lurker {
+    if gait == Gait::Wing {
+        let root = trunk * at(0.0, depth * 0.95, -long * 0.7);
+        let span = scale * (0.95 + 0.9 * get(Gene::Plumes));
+        // Harder on the way up than on the way down.
+        let effort = (0.45 + 0.2 * pose.climb).clamp(0.25, 1.0);
+        let beat = (pose.clock * 8.5 / scale.max(0.4).sqrt()).sin() * effort;
+        add_wings(sculptor, genes, root, half * 0.8, span, length * 0.55, beat, !flies);
+    } else if get(Gene::Plumes) > 0.5 && kind != Kind::Lurker {
         // Too small to fly with, but good for showing off.
         let flap = if pose.on_ground { 0.12 + 0.06 * (pose.clock * 2.0).sin() } else { 0.9 + 0.6 * (pose.clock * 20.0).sin() };
         for side in [-1.0f32, 1.0] {
@@ -309,7 +378,16 @@ fn add_walker(sculptor: &mut Sculptor, kind: Kind, genes: Genes, body: Mat4, pos
         for side in [-1.0f32, 1.0] {
             // Neighbouring legs swing the other way.
             let phase = if (pair % 2 == 0) == (side < 0.0) { 0.0 } else { PI };
-            let swing = (pose.stride + phase).sin() * pose.effort * 0.6;
+            // In a gallop, the ones in front reach out together, and then the ones behind.
+            let phase = if gallop > 0.4 && pairs > 1 { PI * 0.85 * pair as f32 + 0.25 * side } else { phase };
+            let step = (pose.stride + phase).sin() * pose.effort * (0.6 + 0.12 * gallop);
+            let (swing, tuck) = match gait {
+                _ if flies => (-1.0, 0.5),
+                // Both at once: back when it takes off, and forward to land.
+                Gait::Hop if pose.on_ground => (0.0, 0.0),
+                Gait::Hop => ((-pose.climb * 0.13).clamp(-0.9, 0.6), 0.45),
+                _ => (step, 0.0),
+            };
             if kind == Kind::Lurker {
                 // Out to the side and then down, like a crab.
                 let hip = trunk * at(side * half, depth * 0.35, z) * Mat4::from_rotation_y(swing * 0.7);
@@ -322,7 +400,7 @@ fn add_walker(sculptor: &mut Sculptor, kind: Kind, genes: Genes, body: Mat4, pos
             let knee = legs * 0.5;
             sculptor.add(hip, Vec3::new(-thick * 0.62, -knee, -thick * 0.65), Vec3::new(thick * 0.62, depth * 0.25, thick * 0.65), skin, -0.04);
             // The lower half bends as the foot comes forward.
-            let bend = ((pose.stride + phase).cos().max(0.0) * 0.7 * pose.effort).min(0.8);
+            let bend = if flies || gait == Gait::Hop { tuck } else { ((pose.stride + phase).cos().max(0.0) * (0.7 + 0.5 * gallop) * pose.effort).min(1.3) };
             let shin = hip * at(0.0, -knee, 0.0) * Mat4::from_rotation_x(-bend);
             sculptor.add(shin, Vec3::new(-thick * 0.45, -knee, -thick * 0.45), Vec3::new(thick * 0.45, 0.0, thick * 0.45), Texture::BareSkin, -0.1);
             sculptor.add(shin, Vec3::new(-thick * 0.55, -knee, -thick * 0.95), Vec3::new(thick * 0.55, -knee + thick * 0.45, thick * 0.5), Texture::BareSkin, -0.2);
@@ -425,22 +503,25 @@ fn add_flier(sculptor: &mut Sculptor, genes: Genes, body: Mat4, pose: &Pose) {
     let (half, long) = (scale * (0.1 + 0.08 * get(Gene::Bulk)), scale * 0.3);
     sculptor.add(middle, Vec3::new(-half, -half, -long), Vec3::new(half, half, long), skin, 0.0);
     sculptor.add(middle, Vec3::new(-half * 0.8, -half * 1.15, -long * 0.8), Vec3::new(half * 0.8, -half * 0.6, long * 0.7), Texture::BareSkin, 0.2);
-    // Big wings beat slowly.
-    let span = scale * (0.35 + 1.0 * get(Gene::Plumes));
+    // Big wings beat slowly, and those that soar mostly hold them still.
+    let soars = genes.gait(Kind::Flier) == Gait::Soar;
+    let span = scale * (0.4 + if soars { 1.15 } else { 0.8 } * get(Gene::Plumes));
     let beat = (pose.clock * (20.0 - 11.0 * get(Gene::Plumes)) / scale.max(0.4).sqrt() * 0.9).sin();
+    let flapping = if soars { ((pose.clock * 0.55).sin() * 2.0 - 1.0 + pose.climb * 0.5).clamp(0.06, 0.9) } else { 1.0 };
+    let beat = if pose.on_ground { 0.0 } else { beat * flapping };
     let wing_pairs = if genes.pairs() > 2 { 2 } else { 1 };
     let cover = if get(Gene::Fur) > get(Gene::Plumes) { Texture::BareSkin } else { Texture::Feathers };
     for pair in 0..wing_pairs {
-        let z = -long * 0.55 + long * 0.75 * pair as f32;
-        let beat = if pair == 0 { beat } else { -beat };
-        for side in [-1.0f32, 1.0] {
-            let root = middle * at(side * half * 0.9, half * 0.6, z) * Mat4::from_rotation_z(side * (0.15 + 0.6 * beat));
-            let inner = span * 0.5;
-            let wide = scale * 0.34;
-            sculptor.add(root, Vec3::new(0.0, -scale * 0.018, 0.0), Vec3::new(side * inner, scale * 0.018, wide), cover, 0.08);
-            let tip = root * at(side * inner, 0.0, 0.0) * Mat4::from_rotation_z(side * (0.35 * beat - 0.15));
-            sculptor.add(tip, Vec3::new(0.0, -scale * 0.014, scale * 0.02), Vec3::new(side * inner, scale * 0.014, wide * 0.78), cover, -0.08);
-        }
+        let root = middle * at(0.0, half * 0.6, -long * 0.55 + long * 0.75 * pair as f32);
+        add_wings(sculptor, genes, root, half * 0.9, span, scale * 0.34, if pair == 0 { beat } else { -beat }, pose.on_ground);
+    }
+    // Legs, that are tucked away in the air.
+    for side in [-1.0f32, 1.0] {
+        let thin = scale * 0.022;
+        let leg = middle * at(side * half * 0.5, -half * 0.8, long * 0.15) * Mat4::from_rotation_x(if pose.on_ground { 0.0 } else { -1.35 });
+        let long = scale * 0.25 - half * 0.8;
+        sculptor.add_plain(leg, Vec3::new(-thin, -long, -thin), Vec3::new(thin, 0.0, thin), Texture::Horn, 0.0);
+        sculptor.add_plain(leg, Vec3::new(-thin * 2.0, -long, -thin * 4.5), Vec3::new(thin * 2.0, -long + thin * 1.4, thin), Texture::Horn, 0.0);
     }
     let tail = scale * (0.12 + 0.6 * get(Gene::Tail));
     let root = middle * at(0.0, 0.0, long * 0.9) * Mat4::from_rotation_x(0.12 + 0.08 * beat);

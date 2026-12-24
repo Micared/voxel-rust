@@ -24,6 +24,7 @@ use crate::{
     mobs::{Animal, Herds, Kind},
     planet::{Era, History, OLDEST},
     shape::Remains,
+    techniques::Adept,
     terrain::EDITION,
     vehicles::Parked,
     world::Changes,
@@ -34,8 +35,9 @@ const MAGIC: &[u8; 4] = b"VOXW";
 /// the second one had no animals, the third one had volcanoes that never ran dry, the
 /// fourth one had no blocks from mods, the fifth one had no survival, the sixth one had
 /// neither logic boards nor vehicles, in the seventh one the planet never got any older, and in
-/// the eighth one there was only one planet, and animals had no genes.
-const VERSION: u32 = 9;
+/// the eighth one there was only one planet, and animals had no genes. The ninth one knew nothing
+/// about strain.
+const VERSION: u32 = 10;
 const CHECKSUM_BYTES: usize = 8;
 
 /// Everything that makes up a saved game.
@@ -59,6 +61,8 @@ pub struct Save {
     pub vehicles: Vec<Parked>,
     /// The age of the planet, and what was built at other times.
     pub history: History,
+    /// Everyone who has used strain here.
+    pub adepts: Vec<Adept>,
 }
 
 impl Save {
@@ -134,6 +138,16 @@ impl Save {
             if version >= 9 {
                 era.address.put(&mut bytes);
                 put_herds(&mut bytes, &era.herds, version);
+            }
+        }
+
+        if version >= 10 {
+            put_u32(&mut bytes, self.adepts.len() as u32);
+            for adept in &self.adepts {
+                bytes.push(adept.name.len() as u8);
+                bytes.extend(adept.name.as_bytes());
+                bytes.extend(adept.strain.to_le_bytes());
+                bytes.extend(adept.spent.to_le_bytes());
             }
         }
 
@@ -219,6 +233,15 @@ impl Save {
             }
         }
 
+        let mut adepts = Vec::new();
+        if version >= 10 {
+            for _ in 0..reader.u32()? {
+                let name = reader.text()?.to_string();
+                let (strain, spent) = (reader.f32()?.max(0.0), reader.f32()?.max(0.0));
+                adepts.push(Adept { name, strain, spent });
+            }
+        }
+
         let is_sound = reader.0.is_empty() && (selected as usize) < SLOTS && looking != Vec3::ZERO;
         is_sound.then_some(Self {
             edition,
@@ -235,6 +258,7 @@ impl Save {
             survivor,
             vehicles,
             history,
+            adepts,
         })
     }
 }
@@ -809,12 +833,17 @@ mod tests {
             },
             chambers: [(IVec2::new(-70, 900), Chamber { fill: 0.4, level: 56 })].into(),
             survivor: survivor(),
+            adepts: Vec::new(),
         }
     }
 
     #[test]
     fn saves_survive_a_round_trip_and_damage_is_noticed() {
         let mut save = example();
+        save.adepts = vec![
+            Adept { name: String::new(), strain: 61.5, spent: 712.0 },
+            Adept { name: "Sam".to_string(), strain: 0.0, spent: 14.0 },
+        ];
         // Another planet, with young animals on it, and more of them left behind at home.
         save.history.address = Address { galaxy: 2, star: 11, orbit: 1 };
         save.herds.animals[9].genes.0[3] = 201;

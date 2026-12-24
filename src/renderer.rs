@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use glam::{IVec2, UVec2};
+use glam::{IVec2, UVec2, Vec2};
 use wgpu::CurrentSurfaceTexture;
 use winit::{dpi::PhysicalSize, window::Window};
 
 use crate::{
+    headset::{Found, Headset, Motion, PANEL, Stage},
     hud::HudVertex,
     mesh::MeshData,
     scene::{Moment, Scene},
@@ -13,6 +14,10 @@ use crate::{
 
 /// Owns the GPU connection and shows the scene in the window.
 pub struct Renderer {
+    /// It goes first, because it uses everything below.
+    headset: Option<Headset>,
+    /// Whether the scene is being drawn for the headset right now.
+    is_worn: bool,
     window: Arc<Window>,
     instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
@@ -65,6 +70,8 @@ impl Renderer {
         let size = UVec2::new(config.width, config.height);
         let scene = Scene::new(&device, &queue, config.format, size);
         Self {
+            headset: None,
+            is_worn: false,
             window,
             instance,
             surface,
@@ -73,6 +80,60 @@ impl Renderer {
             config,
             scene,
         }
+    }
+
+    /// The same with a headset, which decides what graphics card to use.
+    pub fn for_headset(window: Arc<Window>, found: Found, sharpness: f32) -> Result<Self, String> {
+        let card = found.open_card()?;
+        let surface = card.instance.create_surface(window.clone()).map_err(|error| {
+            eprintln!("no picture in the window: {error}");
+            "THE WINDOW DOESN'T WORK WITH THE HEADSET".to_string()
+        })?;
+        let size = window.inner_size();
+        let mut config = surface
+            .get_default_config(&card.adapter, size.width.max(1), size.height.max(1))
+            .ok_or("THE HEADSET AND THE WINDOW ARE ON DIFFERENT GRAPHICS CARDS")?;
+        config.present_mode = wgpu::PresentMode::AutoNoVsync;
+        // Everything is drawn in one format, whichever of the two it's for.
+        let formats = surface.get_capabilities(&card.adapter).formats;
+        let choose = |known: &[wgpu::TextureFormat]| formats.iter().copied().find(|format| known.contains(format));
+        let (headset, format) = Headset::new(found, &card, sharpness, choose)?;
+        config.format = format;
+        surface.configure(&card.device, &config);
+        let scene = Scene::new(&card.device, &card.queue, format, UVec2::new(config.width, config.height));
+        Ok(Self {
+            headset: Some(headset),
+            is_worn: false,
+            window,
+            instance: card.instance,
+            surface,
+            device: card.device,
+            queue: card.queue,
+            config,
+            scene,
+        })
+    }
+
+    /// Starts a frame. With a headset on, it waits for the right time, and tells where the
+    /// head and hands are.
+    pub fn begin(&mut self) -> Option<Motion> {
+        let headset = self.headset.as_mut()?;
+        let motion = headset.begin();
+        if motion.is_some() != self.is_worn {
+            self.is_worn = motion.is_some();
+            let size = if self.is_worn { headset.size() } else { UVec2::new(self.config.width, self.config.height) };
+            self.scene.resize(&self.device, size);
+        }
+        motion
+    }
+
+    pub fn has_lost_headset(&self) -> bool {
+        self.headset.as_ref().is_some_and(Headset::is_over)
+    }
+
+    /// Text and screens for the panel. The rest of what's flat goes right in front of the eyes.
+    pub fn set_panel(&mut self, vertices: &[HudVertex]) {
+        self.scene.set_panel(&self.device, vertices);
     }
 
     pub fn upload_chunk(&mut self, pos: IVec2, mesh: &MeshData) {
@@ -104,13 +165,26 @@ impl Renderer {
         self.scene.set_hud(&self.device, vertices);
     }
 
-    /// Size of the picture in pixels.
+    /// How many pixels of the picture there are for each one of the window. They only differ
+    /// with a headset.
+    pub fn mouse_scale(&self) -> Vec2 {
+        self.size().as_vec2() / UVec2::new(self.config.width, self.config.height).as_vec2()
+    }
+
+    /// Size of the picture in pixels, or of the panel in a headset.
     pub fn size(&self) -> UVec2 {
+        if self.is_worn {
+            return PANEL;
+        }
         UVec2::new(self.config.width, self.config.height)
     }
 
     pub fn window(&self) -> &Window {
         &self.window
+    }
+
+    pub fn shared_window(&self) -> Arc<Window> {
+        self.window.clone()
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -121,9 +195,38 @@ impl Renderer {
         self.config.width = size.width;
         self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
-        self.scene
-            .resize(&self.device, UVec2::new(size.width, size.height));
+        if !self.is_worn {
+            self.scene
+                .resize(&self.device, UVec2::new(size.width, size.height));
+        }
         self.window.request_redraw();
+    }
+
+    /// Draws a frame in the headset, and shows it in the window as well if there's room.
+    pub fn render_stage(&mut self, moment: &Moment, stage: &Stage, is_minimized: bool) {
+        // The headset can't wait for the window, whatever is the matter with that.
+        let frame = if is_minimized {
+            None
+        } else {
+            match self.surface.get_current_texture() {
+                CurrentSurfaceTexture::Success(frame) | CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+                CurrentSurfaceTexture::Outdated => {
+                    self.surface.configure(&self.device, &self.config);
+                    None
+                }
+                _ => None,
+            }
+        };
+        let view = frame.as_ref().map(|frame| frame.texture.create_view(&Default::default()));
+        let window = UVec2::new(self.config.width, self.config.height).as_vec2();
+        if let Some(headset) = &mut self.headset {
+            let mirror = view.as_ref().map(|view| (view, window));
+            headset.show(&self.queue, &mut self.scene, moment, stage, mirror);
+        }
+        if let Some(frame) = frame {
+            self.window.pre_present_notify();
+            self.queue.present(frame);
+        }
     }
 
     pub fn render(&mut self, moment: &Moment) {

@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use glam::{Vec2, Vec4};
 use winit::keyboard::KeyCode;
 
-use crate::{commands, hotbar::Hotbar, hud::Hud};
+use crate::{commands, hotbar::Hotbar, hud::{AMBER, Hud, INK}};
 
 /// Longest line that anyone can type, in letters.
 pub const MAX_LETTERS: usize = 160;
@@ -25,10 +25,10 @@ const ABOVE_BAR: f32 = 44.0;
 /// Share of the window's width that it takes up.
 const SHARE: f32 = 0.45;
 
-const TALK: Vec4 = Vec4::new(1.0, 1.0, 1.0, 1.0);
+const TALK: Vec4 = INK;
 const REPLY: Vec4 = Vec4::new(0.55, 0.85, 1.0, 1.0);
 const PROBLEM: Vec4 = Vec4::new(1.0, 0.5, 0.35, 1.0);
-const HINT: Vec4 = Vec4::new(0.6, 0.6, 0.6, 1.0);
+const HINT: Vec4 = Vec4::new(0.58, 0.54, 0.46, 1.0);
 
 struct Line {
     text: String,
@@ -92,7 +92,7 @@ fn draw_row(hud: &mut Hud, y: f32, width: f32, text: &str, color: Vec4, dark: f3
     let corner = Vec2::new(MARGIN * scale, y).round();
     let edge = Vec2::new(2.0, 1.5) * scale;
     let size = Vec2::new(width + edge.x * 2.0, ROW_HEIGHT * scale);
-    hud.rectangle(corner - edge, size, Vec4::new(0.0, 0.0, 0.0, dark * color.w));
+    hud.rectangle(corner - edge, size, Vec4::new(0.008, 0.008, 0.009, dark * color.w));
     hud.letters(corner, scale, text, color);
     corner
 }
@@ -254,8 +254,11 @@ impl Chat {
             y -= ROW_HEIGHT * scale;
             draw_row(hud, y, width, &hint.chars().take(most).collect::<String>(), HINT, 0.65);
             y -= ROW_HEIGHT * scale;
-            let place = corner + Vec2::new((entry.cursor - hidden) as f32 * pitch - scale, -scale);
-            hud.rectangle(place, Vec2::new(scale, 7.0 * scale), TALK);
+            let before = Hud::text_width(scale, &entry.text[hidden..entry.cursor]);
+            hud.rectangle(corner + Vec2::new(before, -scale), Vec2::new(0.7 * scale, 7.0 * scale), AMBER);
+            // A warm edge along the line that's being typed.
+            let left = corner - Vec2::new(2.0, 1.5) * scale;
+            hud.rectangle(left, Vec2::new(0.8, ROW_HEIGHT) * scale, AMBER);
         }
 
         let rows = if self.is_open() { ROWS_OPEN } else { ROWS };

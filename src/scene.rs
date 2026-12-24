@@ -10,6 +10,7 @@ use wgpu::util::DeviceExt;
 use crate::{
     camera::Camera,
     chunk::{HEIGHT, SIZE},
+    font,
     hud::HudVertex,
     mesh::{MeshData, Section, Vertex},
     shadows::{self, CASCADES, Cascade},
@@ -78,7 +79,7 @@ const SHADOW_SHADER: &str = concat!(
     include_str!("shaders/sway.wgsl"),
     include_str!("shaders/shadow.wgsl"),
 );
-const HUD_SHADER: &str = include_str!("shaders/hud.wgsl");
+const HUD_SHADER: &str = concat!(include_str!("shaders/common.wgsl"), include_str!("shaders/hud.wgsl"));
 const BLOOM_SHADER: &str = include_str!("shaders/bloom.wgsl");
 
 /// What to draw a frame of.
@@ -90,6 +91,14 @@ pub struct Moment<'a> {
     pub time_of_day: f32,
     pub underwater: bool,
     pub weather: Conditions,
+}
+
+/// One of two eyes in a headset. They share the shadows.
+pub struct Eye<'a> {
+    /// A view in the middle that sees at least as much as both, and its width for its height.
+    pub around: &'a Camera,
+    pub aspect: f32,
+    pub is_second: bool,
 }
 
 /// Matches `Frame` in common.wgsl.
@@ -289,6 +298,7 @@ struct Pipelines {
     finish: wgpu::RenderPipeline,
     crosshair: wgpu::RenderPipeline,
     hud: wgpu::RenderPipeline,
+    panel: wgpu::RenderPipeline,
 }
 
 pub struct Scene {
@@ -308,6 +318,9 @@ pub struct Scene {
     particles: Option<(wgpu::Buffer, u32)>,
     /// Text on top of everything, in the same form.
     hud: Option<(wgpu::Buffer, u32)>,
+    /// The same for the panel in a headset.
+    panel: Option<(wgpu::Buffer, u32)>,
+    letters: wgpu::BindGroup,
     /// Number of frames drawn so far.
     frames: u32,
 }
@@ -449,8 +462,18 @@ impl Scene {
             ],
         );
 
+        let letters = bind(
+            device,
+            &layouts.source,
+            &[
+                wgpu::BindingResource::TextureView(&create_letters(device, queue).create_view(&Default::default())),
+                wgpu::BindingResource::Sampler(&smooth_sampler),
+            ],
+        );
+
         Self {
             size,
+            letters,
             targets: Targets::new(device, &layouts, &smooth_sampler, size),
             layouts,
             pipelines,
@@ -464,6 +487,7 @@ impl Scene {
             animals: None,
             particles: None,
             hud: None,
+            panel: None,
             frames: 0,
         }
     }
@@ -501,6 +525,10 @@ impl Scene {
         self.hud = corners(device, "hud", vertices);
     }
 
+    pub fn set_panel(&mut self, device: &wgpu::Device, vertices: &[HudVertex]) {
+        self.panel = corners(device, "panel", vertices);
+    }
+
     pub fn remove_all_chunks(&mut self) {
         self.chunks.clear();
     }
@@ -516,17 +544,58 @@ impl Scene {
         output: &wgpu::TextureView,
         moment: &Moment,
     ) {
+        self.draw_eye(queue, encoder, output, moment, None);
+    }
+
+    /// Draws the text and screens for a headset, with nothing behind them.
+    pub fn draw_panel(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("panel"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: output,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        if let Some((buffer, count)) = &self.panel {
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            pass.set_bind_group(1, &self.letters, &[]);
+            pass.set_pipeline(&self.pipelines.panel);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
+    }
+
+    /// Draws a frame for the window, or for one eye. Every eye has to be sent to the graphics
+    /// card before the next one is drawn.
+    pub fn draw_eye(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        output: &wgpu::TextureView,
+        moment: &Moment,
+        eye: Option<Eye>,
+    ) {
         let viewport = self.size.as_vec2();
         let aspect = viewport.x / viewport.y;
         let weather = moment.weather;
         let sky = Sky::at(moment.time_of_day).smeared(weather.day_blur).under(&weather);
         // Shadows further away change too little to redraw them for every frame.
         let is_due = [true, self.frames % 2 == 0, self.frames % 4 == 1];
-        self.frames = self.frames.wrapping_add(1);
-        let wanted = shadows::cascades(moment.camera, aspect, sky.light_direction);
+        let is_second = eye.as_ref().is_some_and(|eye| eye.is_second);
+        if !is_second {
+            self.frames = self.frames.wrapping_add(1);
+        }
+        let (around, wide) = eye.as_ref().map_or((moment.camera, aspect), |eye| (eye.around, eye.aspect));
+        let wanted = shadows::cascades(around, wide, sky.light_direction);
         let is_kept: [bool; CASCADES] = std::array::from_fn(|i| {
             let drawn = self.shadow_maps[i].drawn;
-            !is_due[i] && drawn.is_some_and(|drawn| drawn.is_close_to(&wanted[i]))
+            drawn.is_some_and(|drawn| is_second || !is_due[i] && drawn.is_close_to(&wanted[i]))
         });
         let cascades: [Cascade; CASCADES] = std::array::from_fn(|i| match is_kept[i] {
             true => self.shadow_maps[i].drawn.unwrap_or(wanted[i]),
@@ -742,10 +811,14 @@ impl Scene {
         pass.set_bind_group(2, &targets.finish, &[]);
         pass.set_pipeline(&self.pipelines.finish);
         pass.draw(0..3, 0..1);
-        pass.set_pipeline(&self.pipelines.crosshair);
-        pass.draw(0..12, 0..1);
+        // Hands point at things instead.
+        if eye.is_none() {
+            pass.set_pipeline(&self.pipelines.crosshair);
+            pass.draw(0..30, 0..1);
+        }
         if let Some((buffer, count)) = &self.hud {
             pass.set_pipeline(&self.pipelines.hud);
+            pass.set_bind_group(1, &self.letters, &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..*count, 0..1);
         }
@@ -853,6 +926,35 @@ impl Targets {
             depth_copy,
         }
     }
+}
+
+/// Sends the picture with all letters to the graphics card, or an empty one without a font.
+fn create_letters(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Texture {
+    let empty = vec![0; font::WIDTH * font::HEIGHT];
+    let pixels = font::get().map_or(&empty, |font| &font.pixels);
+    let size = wgpu::Extent3d {
+        width: font::WIDTH as u32,
+        height: font::HEIGHT as u32,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("letters"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
+        view_formats: &[],
+    });
+    let layout = wgpu::TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(font::WIDTH as u32),
+        rows_per_image: None,
+    };
+    queue.write_texture(texture.as_image_copy(), pixels, layout, size);
+    texture
 }
 
 /// Sends loose triangles to the graphics card, along with their number of corners.
@@ -1097,6 +1199,15 @@ fn create_pipelines(
     let add = blend(wgpu::BlendFactor::One, wgpu::BlendFactor::One);
     let fade = blend(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::OneMinusSrcAlpha);
     let cover = blend(wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrcAlpha);
+    // Keeps track of how solid the panel is, because the world has to show through.
+    let layer = fade.map(|fade| wgpu::BlendState {
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+        ..fade
+    });
     let invert = blend(wgpu::BlendFactor::OneMinusDst, wgpu::BlendFactor::Zero);
 
     let frame = Some(&layouts.frame);
@@ -1231,7 +1342,18 @@ fn create_pipelines(
             shader: &hud_shader,
             vertex: "vs_hud",
             fragment: Some(("fs_hud", format, fade)),
-            layouts: &[frame],
+            layouts: &[frame, source],
+            vertices: Some(HudVertex::LAYOUT),
+            cull: None,
+            depth: None,
+        }
+        .build(device),
+        panel: Recipe {
+            label: "panel",
+            shader: &hud_shader,
+            vertex: "vs_hud",
+            fragment: Some(("fs_hud", format, layer)),
+            layouts: &[frame, source],
             vertices: Some(HudVertex::LAYOUT),
             cull: None,
             depth: None,
@@ -1317,6 +1439,47 @@ mod tests {
         });
     }
 
+    /// Measures how long the graphics card takes for a frame.
+    #[test]
+    #[ignore = "needs a graphics card, and has to run alone"]
+    fn measure_frames() {
+        const FULL: UVec2 = UVec2::new(1920, 1080);
+        let (device, queue, mut scene, world) = load_world(FULL);
+        let start = world.start();
+        let output = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("frame"),
+            size: wgpu::Extent3d { width: FULL.x, height: FULL.y, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        let view = output.create_view(&Default::default());
+        let sea = start.with_y(crate::geology::SEA_LEVEL as f32 + 3.0) + Vec3::new(48.0, 0.0, 48.0);
+        for (name, eye, way, underwater) in [
+            ("land", start + Vec3::Y * 6.0, Vec3::new(-1.0, -0.1, -0.4), false),
+            ("open sea", sea, Vec3::new(1.0, -0.25, 1.0), false),
+            ("shallows", sea, Vec3::new(-1.0, -0.45, -1.0), false),
+            ("under water", sea - Vec3::Y * 5.0, Vec3::new(-1.0, 0.1, -1.0), true),
+        ] {
+            let camera = Camera::looking_at(eye, eye + way);
+            let mut times = Vec::new();
+            for i in 0..150 {
+                let moment = Moment { camera: &camera, time: 20.0 + i as f32 * 0.016, time_of_day: 0.42, underwater, weather: Conditions::default() };
+                let clock = Instant::now();
+                let mut encoder = device.create_command_encoder(&Default::default());
+                scene.draw(&queue, &mut encoder, &view, &moment);
+                queue.submit([encoder.finish()]);
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                times.push(clock.elapsed().as_secs_f32() * 1000.0);
+            }
+            times.sort_by(f32::total_cmp);
+            println!("frame {name}: {:.2} ms", times[times.len() / 2]);
+        }
+    }
     /// Opens the graphics card and loads the world around the start.
     fn load_world(size: UVec2) -> (wgpu::Device, wgpu::Queue, Scene, World) {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -2076,7 +2239,7 @@ mod tests {
     fn take_galaxy_pictures() {
         use crate::{
             cosmos::{self, Address, Class},
-            evolution::{Life, Zone},
+            evolution::{Gait, Life, Zone},
             mesh::MeshData,
             mobs::{Herds, Kind, Mobs},
             planet::Planet,
@@ -2122,6 +2285,31 @@ mod tests {
             shoot(&mut scene, middle + Vec3::new(0.0, 6.2, 11.0), middle, name, 0.42, Conditions::default());
             let close = stage + Vec3::new(1.4, 0.8, -1.6);
             shoot(&mut scene, close + Vec3::new(3.4, 1.6, 4.0), close, &format!("{name} close"), 0.42, Conditions::default());
+        }
+        scene.set_animals(&device, &MeshData::default());
+
+        // Everyone on the move, the way each of them does it.
+        let mut mobs = Mobs::new(crate::SEED, Herds::default());
+        let movers = [Gait::Run, Gait::Hop, Gait::Climb, Gait::Wing, Gait::Soar, Gait::Flutter];
+        for (i, gait) in movers.into_iter().enumerate() {
+            let lives = (0..60).map(|i| Life::new(i * 91 + 3, Planet::new(0.0)));
+            let found: Vec<_> = lives.filter_map(|life| life.mover(gait, Zone::Mild, false).cloned()).take(2).collect();
+            for (row, species) in found.into_iter().enumerate() {
+                let spot = stage + Vec3::new(i as f32 * 3.4, 0.0, row as f32 * -4.5);
+                let (velocity, on_ground) = match gait {
+                    Gait::Run => (Vec3::new(6.0, 0.0, 6.0), true),
+                    Gait::Hop => (Vec3::new(2.0, 3.0, 2.0), false),
+                    Gait::Climb => (Vec3::Y * 3.0, false),
+                    // One in the air and one that has landed.
+                    _ => (Vec3::new(2.0, 0.5, 2.0), row == 1),
+                };
+                mobs.add_moving(species.kind, species.genes, spot, 2.3, velocity, on_ground);
+            }
+        }
+        scene.set_animals(&device, &mobs.mesh(stage));
+        for (i, name) in ["movers left", "movers right"].into_iter().enumerate() {
+            let middle = stage + Vec3::new(3.4 + 10.2 * i as f32, 0.4, -1.5);
+            shoot(&mut scene, middle + Vec3::new(0.0, 3.6, 8.5), middle, name, 0.42, Conditions::default());
         }
         scene.set_animals(&device, &MeshData::default());
 
@@ -2182,6 +2370,139 @@ mod tests {
             shoot(&mut scene, eye, eye + Vec3::new(1.0, -0.33, 0.62), &format!("planet {name}"), 0.36, weather);
             if name.ends_with('1') || name == "Barren" {
                 shoot(&mut scene, eye, eye + Vec3::new(0.6, 1.0, 0.8), &format!("planet {name} night"), 0.93, weather);
+            }
+        }
+    }
+
+    /// Takes pictures of ice, of a splash, and of the sea in calm and in windy weather.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_sea_pictures() {
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        let start = world.start();
+        let sea = crate::geology::SEA_LEVEL;
+        let deep = (0..200 * 200)
+            .map(|i| IVec2::new(i % 200, i / 200) * 2 - 200 + IVec2::new(start.x as i32, start.z as i32))
+            .filter(|p| world.surface(p.x, p.y) < sea - 7)
+            .min_by_key(|p| (*p - IVec2::new(start.x as i32, start.z as i32)).length_squared());
+        println!("sea at {deep:?}, start {start}");
+        let shoot = |scene: &mut Scene, from: Vec3, to: Vec3, time_of_day: f32, name: &str, underwater: bool, weather: Conditions| {
+            let moment = Moment { camera: &Camera::looking_at(from, to), time: 20.0, time_of_day, underwater, weather };
+            take_picture(&device, &queue, scene, &moment, &folder.join(name).with_extension("bmp"));
+        };
+        if let Some(deep) = deep {
+            let spot = Vec3::new(deep.x as f32 + 0.5, sea as f32 + 0.9, deep.y as f32 + 0.5);
+            let out = (spot - start).with_y(0.0).normalize();
+            let windy = Conditions { wind: Vec2::new(17.0, 9.0), cloudiness: 0.55, ..Default::default() };
+            shoot(&mut scene, spot + Vec3::Y * 2.2, spot + out * 9.0, 0.45, "sea calm", false, Conditions::default());
+            shoot(&mut scene, spot + Vec3::Y * 2.2, spot + out * 9.0, 0.45, "sea windy", false, windy);
+            shoot(&mut scene, spot + Vec3::Y * 2.2, spot - out * 14.0, 0.45, "sea shore", false, Conditions::default());
+            shoot(&mut scene, spot + Vec3::Y * 3.0, spot + Vec3::new(-9.0, 1.2, 0.0), 0.72, "sea evening", false, Conditions::default());
+            shoot(&mut scene, spot - Vec3::Y * 4.0, spot - out * 5.0, 0.45, "sea below", true, Conditions::default());
+            shoot(&mut scene, spot - Vec3::Y * 4.0, spot - Vec3::Y * 4.0 - out * 6.0, 0.45, "sea bed", true, Conditions::default());
+            let mut splashes = crate::splashes::Splashes::new();
+            splashes.burst(spot + Vec3::Y * 0.05, 0.8);
+            for _ in 0..12 {
+                splashes.update(&world, 0.02);
+            }
+            let camera = Camera::looking_at(spot + Vec3::new(2.2, 1.3, 1.4), spot + Vec3::Y * 0.6);
+            scene.set_particles(&device, &splashes.particles(&camera));
+            shoot(&mut scene, camera.position, spot + Vec3::Y * 0.6, 0.4, "sea splash", false, Conditions::default());
+            scene.set_particles(&device, &[]);
+        }
+        let corner = start + Vec3::new(2.5, 4.0, -3.5);
+        for i in 0..12 {
+            world.place(corner + Vec3::new((i % 4) as f32, 0.0, (i / 4) as f32), Vec3::NEG_Y, crate::chunk::Block::Ice, |_| false);
+        }
+        for _ in 0..80 {
+            for update in world.update(start, 0.0) {
+                if let MeshUpdate::Upload(pos, mesh) = update {
+                    scene.upload_chunk(&device, pos, &mesh);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let ice = corner + Vec3::new(1.5, -3.0, 1.0);
+        shoot(&mut scene, ice + Vec3::new(-2.6, 1.6, 3.2), ice, 0.42, "ice", false, Conditions::default());
+        let wet = Conditions { wetness: 1.0, ..Default::default() };
+        shoot(&mut scene, ice + Vec3::new(-3.0, 2.0, 5.0), ice + Vec3::new(4.0, -2.0, -8.0), 0.4, "puddles", false, wet);
+    }
+    /// Takes pictures of techniques, basins, and the bars that go with them.
+    #[test]
+    #[ignore = "writes files and needs a graphics card"]
+    fn take_technique_pictures() {
+        use crate::{
+            hotbar::Hotbar, hud::Hud, life::{BARS, Survivor}, mesh::MeshData, mobs::{Herds, Mobs}, mods, net::HOST,
+            spirits::Spirit, techniques::{Adept, Order, Workings},
+        };
+        let folder = std::env::var("PICTURES").expect("set PICTURES to an output folder");
+        let folder = std::path::Path::new(&folder);
+        for (name, text) in [
+            ("Faultwork", include_str!("../mods/Faultwork/mod.txt")),
+            ("Basins", include_str!("../mods/Basins/mod.txt")),
+        ] {
+            let place = folder.join("mods").join(name);
+            std::fs::create_dir_all(&place).unwrap();
+            std::fs::write(place.join("mod.txt"), text).unwrap();
+        }
+        mods::load_from(&folder.join("mods"));
+        let (device, queue, mut scene, mut world) = load_world(SIZE);
+        let mut mobs = Mobs::new(crate::SEED, Herds::default());
+        let start = world.start();
+        let shoot = |scene: &mut Scene, mesh: &MeshData, eye: Vec3, at: Vec3, time_of_day: f32, name: &str| {
+            scene.set_animals(&device, mesh);
+            let camera = Camera::looking_at(eye, at);
+            let weather = Conditions::default();
+            let moment = Moment { camera: &camera, time: 20.0, time_of_day, underwater: false, weather };
+            take_picture(&device, &queue, scene, &moment, &folder.join(name).with_extension("bmp"));
+        };
+
+        let cairn = mods::spirits().iter().find(|design| design.name == "Cairn").expect("run this test by itself");
+        let spot = start + Vec3::Y * 6.0;
+        let mut spirit = Spirit::new(cairn.clone(), spot);
+        for _ in 0..300 {
+            spirit.update(spot, 1.0 / 60.0);
+        }
+        let mut mesh = MeshData::default();
+        spirit.add_to(&mut mesh, 0.0, 1.0);
+        shoot(&mut scene, &mesh, spot + Vec3::new(-0.6, 0.3, 2.4), spot, 0.42, "cairn day");
+        shoot(&mut scene, &mesh, spot + Vec3::new(0.8, 0.2, 2.2), spot, 0.95, "cairn night");
+
+        for (number, technique) in mods::techniques().iter().enumerate() {
+            let mut workings = Workings::new(vec![Adept { name: String::new(), strain: 280.0, spent: 3000.0 }]);
+            workings.set_own_spirit(technique.needs.as_ref().map(|_| &spirit));
+            let eye = start + Vec3::Y * 1.62;
+            let heading = Vec3::new(1.0, -0.12, 0.6).normalize();
+            let order = Order { who: HOST, number, eye, feet: start, heading };
+            workings.cast(order, &mut world, &mut mobs, &|_| false).unwrap();
+            let seconds = (technique.lasts * 0.5).min(3.0);
+            for _ in 0..(seconds * 60.0) as u32 {
+                workings.update(&mut world, &mobs, &|_| false, false, 1.0 / 60.0);
+            }
+            let mut mesh = MeshData::default();
+            workings.add_to(&mut mesh, eye);
+            let is_basin = technique.name.ends_with("Basin");
+            let back = if is_basin { technique.radius * 2.1 } else { 7.0 };
+            let from = start + Vec3::new(-0.7 * back, 0.55 * back, 0.9 * back);
+            let at = if is_basin { start + Vec3::Y * 4.0 } else { start + heading * 6.0 };
+            shoot(&mut scene, &mesh, from, at, 0.42, &format!("work {}", technique.name));
+            if is_basin {
+                shoot(&mut scene, &mesh, eye, eye + Vec3::new(1.0, 0.25, 0.6), 0.95, &format!("inside {}", technique.name));
+            }
+            if number == 0 || is_basin && technique.rank == 3 {
+                // The bars, in survival and while short of breath.
+                let mut hud = Hud::new(SIZE);
+                let mut survivor = Survivor { is_on: true, ..Survivor::default() };
+                survivor.life.breath = if number == 0 { 100.0 } else { 60.0 };
+                let mut bar = Hotbar::new();
+                bar.lift = workings.bar_rows(number != 0);
+                bar.draw_with(&mut hud, None, Some(&survivor));
+                workings.draw(&mut hud, if number == 0 { BARS } else { BARS * 2.0 }, eye);
+                scene.set_hud(&device, &hud.vertices);
+                shoot(&mut scene, &mesh, eye, eye + heading, 0.42, &format!("bars {}", technique.name));
+                scene.set_hud(&device, &[]);
             }
         }
     }

@@ -191,6 +191,19 @@ impl Forecast {
 /// A time of day when it's neither warmer nor colder than on average.
 const AVERAGE_TIME: f32 = 0.4;
 
+/// Something that a technique does to the air around a place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bend {
+    pub middle: Vec3,
+    pub radius: f32,
+    /// Whether the weather just stays as it is in there.
+    pub holds: bool,
+    /// What gets added to the share of vapour that the air could hold, and to its pressure in
+    /// hectopascals.
+    pub damp: f32,
+    pub pressure: f32,
+}
+
 /// The weather right now. Everything is from 0 to 1 unless it says otherwise.
 #[derive(Clone, Copy, Default)]
 pub struct Conditions {
@@ -366,6 +379,9 @@ pub struct Storms {
     scan_step: i32,
     scan_found: Vec<(&'static str, Vec2)>,
     strong: Vec<(&'static str, Vec2)>,
+    /// What techniques do to the air, and the weather that one of them holds on to.
+    bends: Vec<Bend>,
+    frozen: Option<Conditions>,
 }
 
 impl Storms {
@@ -404,7 +420,22 @@ impl Storms {
             scan_step: 0,
             scan_found: Vec::new(),
             strong: Vec::new(),
+            bends: Vec::new(),
+            frozen: None,
         }
+    }
+
+    pub fn set_bends(&mut self, bends: Vec<Bend>) {
+        self.bends = bends;
+    }
+
+    /// Vapour and pressure that techniques add at a spot, less of it towards the edges.
+    fn nudge(&self, spot: Vec3) -> (f32, f32) {
+        self.bends.iter().fold((0.0, 0.0), |(damp, pressure), bend| {
+            let away = Vec2::new(spot.x - bend.middle.x, spot.z - bend.middle.z).length();
+            let share = 1.0 - smoothstep(0.7 * bend.radius, bend.radius, away);
+            (damp + bend.damp * share, pressure + bend.pressure * share)
+        })
     }
 
     pub fn clock(&self) -> f64 {
@@ -471,6 +502,8 @@ impl Storms {
     }
 
     pub fn update(&mut self, world: &World, viewer: Vec3, time_of_day: f32, dt: f32) {
+        let is_held = self.bends.iter().any(|bend| bend.holds && bend.middle.distance(viewer) < bend.radius);
+        self.frozen = if is_held { self.frozen.or(Some(self.conditions)) } else { None };
         self.conditions.day_blur = self.day_blur();
         self.conditions.star = world.planet().star();
         self.conditions.scenery = world.planet().nature().scenery();
@@ -500,7 +533,16 @@ impl Storms {
         let is_natural = self.forecast == Forecast::Natural;
         let outlook = match self.forecast {
             Forecast::Natural => self.outlook(viewer, &self.place, time_of_day),
-            forecast => self.ordered(forecast, viewer, usual, time_of_day),
+            forecast => {
+                let mut outlook = self.ordered(forecast, viewer, usual, time_of_day);
+                let (damp, pressure) = self.nudge(viewer);
+                let lift = damp - pressure / 20.0;
+                outlook.vapour = (outlook.vapour + damp * saturation(usual + outlook.warmth)).max(0.1);
+                outlook.pressure += pressure;
+                outlook.clouds = (outlook.clouds + lift).clamp(0.0, 1.0);
+                outlook.falling = (outlook.falling + lift).clamp(0.0, 1.0);
+                outlook
+            }
         };
         let temperature = usual + outlook.warmth + outlook.swing;
         self.update_wind(viewer, &outlook, dt);
@@ -584,7 +626,12 @@ impl Storms {
         now.name = name_of(now, &outlook, temperature);
         now.cause = if is_natural { cause_of(now, &outlook) } else { "YOU PICKED THIS WEATHER" };
         self.update_warnings(viewer, dt);
-        self.update_lightning(world, viewer, rainfall, dt);
+        // Nothing builds up where the weather waits.
+        self.update_lightning(world, viewer, if is_held { 0.0 } else { rainfall }, dt);
+        if let Some(frozen) = self.frozen {
+            let Conditions { day_blur, star, scenery, lightning, .. } = self.conditions;
+            self.conditions = Conditions { day_blur, star, scenery, lightning, ..frozen };
+        }
     }
 
     /// Where the air at a spot was some time ago. It gets there with the wind on the way.
@@ -621,7 +668,9 @@ impl Storms {
     fn outlook(&self, spot: Vec3, place: &Place, time_of_day: f32) -> Outlook {
         let flat = Vec2::new(spot.x, spot.z);
         let usual = place.usual;
-        let front = self.front(spot);
+        // Air that was made lighter rises, just as it does in the middle of a low.
+        let (damp, pressure) = self.nudge(spot);
+        let front = self.front(spot) - pressure / FRONT_DEPTH;
         let wind = self.natural_wind(spot);
 
         // Warm or cold air that the wind has brought, and how much that changes nearby.
@@ -656,7 +705,8 @@ impl Storms {
         let still = 1.0 - smoothstep(1.5, 5.0, wind.length());
         let moist = 1.0 + 0.5 * front.max(0.0) + 0.22 * still * place.damp.min(1.0);
         let vapour = mixed * (moist - 0.2 * sinking - 0.3 * foehn)
-            + 0.1 * self.conditions.wetness * most;
+            + 0.1 * self.conditions.wetness * most
+            + damp * most;
         let vapour = vapour.clamp(0.06 * most, 1.02 * most);
         let share = vapour / most;
         let dew = dew_point(vapour);
@@ -714,7 +764,7 @@ impl Storms {
             warmth,
             swing,
             vapour,
-            pressure: self.natural_pressure(spot),
+            pressure: self.natural_pressure(spot) + pressure,
             wind: steady.normalize_or(Vec2::X) * (steady.length() + squall).min(air::STRONGEST),
             dustiness: is_dry * is_thawed,
             spin: thunder * smoothstep(4.0, 12.0, clash.length()),
@@ -905,7 +955,7 @@ impl Storms {
         }
         let flat = Vec2::new(spot.x, spot.z);
         let drops = self.cyclones.iter().map(|storm| storm.felt(flat, self.clock).pressure_drop);
-        self.natural_pressure(spot) - drops.sum::<f32>()
+        self.natural_pressure(spot) + self.nudge(spot).1 - drops.sum::<f32>()
     }
 
     /// Keeps track of how fast the pressure changes. Walking somewhere else doesn't count.
@@ -1398,7 +1448,7 @@ fn add_quad(vertices: &mut Vec<ParticleVertex>, corners: [Vec3; 4], alpha: f32, 
 }
 
 /// Adds a drop of water that's `half_length` long to either side along `up`.
-fn add_water(
+pub fn add_water(
     vertices: &mut Vec<ParticleVertex>,
     camera: &Camera,
     position: Vec3,
@@ -1527,6 +1577,60 @@ mod tests {
 
     fn share(days: &[Outlook], is_so: impl Fn(&Outlook) -> bool) -> f32 {
         days.iter().filter(|day| is_so(day)).count() as f32 / days.len() as f32
+    }
+
+    #[test]
+    fn techniques_stir_up_the_air_or_hold_it_still() {
+        let world = World::new(crate::SEED);
+        let spot = world.start();
+        let bend = Bend { middle: spot, radius: 45.0, holds: false, damp: 0.45, pressure: -16.0 };
+        let (mut clouds, mut rain, mut sinks) = ([0.0; 2], [0.0; 2], 0.0);
+        for day in 0..12 {
+            let mut pressures = [0.0; 2];
+            for (i, bends) in [vec![], vec![bend]].into_iter().enumerate() {
+                let mut storms = Storms::new(crate::SEED);
+                storms.set_clock(day as f64 * 700.0);
+                storms.set_bends(bends);
+                for _ in 0..600 {
+                    storms.update(&world, spot, 0.5, 0.1);
+                }
+                let now = storms.conditions();
+                clouds[i] += now.cloudiness / 12.0;
+                rain[i] += now.precipitation / 12.0;
+                pressures[i] = now.pressure;
+            }
+            sinks += (pressures[0] - pressures[1]) / 12.0;
+        }
+        println!("clouds {clouds:?}, rain {rain:?}, {sinks} hectopascals lower");
+        assert!(clouds[1] > clouds[0] + 0.2 && rain[1] > rain[0] + 0.1 && (sinks - 16.0).abs() < 2.0);
+        // It's only like that in one spot.
+        let mut storms = Storms::new(crate::SEED);
+        storms.set_bends(vec![bend]);
+        assert_eq!(storms.nudge(spot + Vec3::X * 50.0), (0.0, 0.0));
+
+        // Nothing changes while the weather is held, however long that takes, and then it goes on.
+        storms.set_bends(Vec::new());
+        storms.set_forecast(Forecast::Clear);
+        for _ in 0..600 {
+            storms.update(&world, spot, 0.5, 0.1);
+        }
+        let look = |storms: &Storms| {
+            let now = storms.conditions();
+            (now.cloudiness, now.precipitation, now.pressure, now.vapour, now.wind)
+        };
+        let before = look(&storms);
+        storms.set_bends(vec![Bend { holds: true, damp: 0.0, pressure: 0.0, ..bend }]);
+        storms.set_forecast(Forecast::Storm);
+        for _ in 0..600 {
+            storms.update(&world, spot, 0.5, 0.1);
+        }
+        assert_eq!(look(&storms), before);
+        assert!(storms.take_strike().is_none());
+        storms.set_bends(Vec::new());
+        for _ in 0..600 {
+            storms.update(&world, spot, 0.5, 0.1);
+        }
+        assert!(storms.conditions().precipitation > 0.5);
     }
 
     #[test]

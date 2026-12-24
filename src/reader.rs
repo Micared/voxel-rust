@@ -7,7 +7,7 @@ use crate::{
     air,
     cyclones::HURRICANE,
     geology::Vent,
-    hud::{Hud, LETTER_HEIGHT},
+    hud::{AMBER, FAINT, Hud, INK, LETTER_HEIGHT},
     storms::Storms,
     world::World,
 };
@@ -180,11 +180,14 @@ impl Reader {
         let middle = (units.x / 2.0).round();
         let left = middle - width / 2.0;
         let heading = bearing(flat(forward));
+
+
+        let (strip, long) = (Vec2::new(left, TOP) * scale, Vec2::new(width, HEIGHT) * scale);
+        hud.rounded(strip, long, 3.0 * scale, Vec4::new(0.008, 0.008, 0.009, 0.6));
+        hud.outline(strip, long, 3.0 * scale, (scale * 0.4).max(1.0), FAINT.with_w(0.4));
         let mut mark = |x: f32, y: f32, size: Vec2, color: Vec4| {
             hud.rectangle((Vec2::new(x, y) * scale).round(), size * scale, color);
         };
-
-        mark(left, TOP, Vec2::new(width, HEIGHT), Vec4::new(0.0, 0.0, 0.0, 0.5));
         let across = |degrees: f32| turn(degrees - heading) / SPAN * width;
         let fade = |x: f32| ((width / 2.0 - x.abs()) / 14.0).clamp(0.0, 1.0);
         for step in 0..24 {
@@ -192,16 +195,12 @@ impl Reader {
             let x = across(degrees);
             if x.abs() < width / 2.0 {
                 let height = if step % 3 == 0 { 3.0 } else { 2.0 };
-                let color = Vec4::new(1.0, 1.0, 1.0, 0.7 * fade(x));
+                let color = INK.with_w(0.6 * fade(x));
                 mark(middle + x - 0.5, TOP + HEIGHT - height, Vec2::new(1.0, height), color);
             }
         }
         // Where the player is looking.
-        let pointer = Vec4::new(1.0, 0.85, 0.25, 1.0);
-        for i in 0..3 {
-            let size = 5.0 - 2.0 * i as f32;
-            mark(middle - size / 2.0, TOP + i as f32, Vec2::new(size, 1.0), pointer);
-        }
+        mark(middle - 0.6, TOP - 1.5, Vec2::new(1.2, 5.0), AMBER);
 
         // Things that are out of sight wait at the end that's the shortest way round.
         let spot = flat(viewer);
@@ -215,18 +214,18 @@ impl Reader {
             let is_outside = x.abs() > end;
             let color = sighting.kind.color().with_w(if is_outside { 0.55 } else { 1.0 });
             let x = middle + x.clamp(-end, end);
-            let dark = Vec4::new(0.0, 0.0, 0.0, color.w);
-            mark(x - 2.5, TOP + HEIGHT - 0.5, Vec2::new(5.0, 5.0), dark);
-            mark(x - 1.5, TOP + HEIGHT + 0.5, Vec2::new(3.0, 3.0), color);
+            let place = Vec2::new(x, TOP + HEIGHT + 1.5) * scale;
+            hud.disc(place, 2.6 * scale, Vec4::new(0.0, 0.0, 0.0, color.w));
+            hud.disc(place, 1.8 * scale, color);
         }
 
         for (i, name) in ["N", "NE", "E", "SE", "S", "SW", "W", "NW"].into_iter().enumerate() {
             let x = across(i as f32 * 45.0);
             if x.abs() < width / 2.0 - 4.0 {
-                let color = if i == 0 { Vec3::new(1.0, 0.25, 0.2) } else { Vec3::ONE };
+                let color = if i == 0 { AMBER } else { INK };
                 let corner = Vec2::new(middle + x, TOP + 4.0) * scale
                     - Vec2::X * Hud::text_width(scale, name) / 2.0;
-                hud.letters(corner.round(), scale, name, color.extend(fade(x)));
+                hud.letters(corner.round(), scale, name, color.with_w(fade(x)));
             }
         }
         let degrees = heading.round() as i32 % 360;
@@ -235,11 +234,11 @@ impl Reader {
 
         for (i, sighting) in self.seen.iter().take(MOST_LINES).enumerate() {
             // The spaces leave room for a mark in the same colour as the one on the compass.
-            let text = format!("  {}", sighting.describe(spot));
+            let text = format!("    {}", sighting.describe(spot));
             let y = TOP + HEIGHT + 9.0 + 9.0 * i as f32;
             let corner = centered(hud, y, &text);
-            let size = Vec2::splat(LETTER_HEIGHT as f32 * scale);
-            hud.rectangle(corner, size, sighting.kind.color());
+            let half = LETTER_HEIGHT as f32 * 0.5 * scale;
+            hud.disc(corner + half, half * 0.85, sighting.kind.color());
         }
     }
 }

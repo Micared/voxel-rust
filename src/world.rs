@@ -22,6 +22,8 @@ use crate::{
     mesh::{MeshData, Neighborhood},
     planet::Planet,
     shape::{self, CELLS, Remains, WHOLE},
+    sound::{Chorus, Source},
+    techniques::Shove,
     terrain::{EDITION, Terrain},
     water::{self, Basin, SIDES},
 };
@@ -101,6 +103,29 @@ const STEAM_POWER: f32 = 25.0;
 const MOST_WATER_POWER: f32 = 12.0;
 /// Warming per block below sea level, from the heat inside the planet.
 const GEOTHERMAL: f32 = 0.6;
+
+/// Most lumps of soil that one push can throw, and how far along the ground they go, in blocks.
+const MOST_FLUNG: usize = 14;
+const FLUNG_FAR: i32 = 4;
+/// Water and fire only move on every so many steps where time is slow.
+const SLOW_STEPS: u32 = 4;
+/// Chunks of untouched land worth keeping around for mending what's there now.
+const MOST_NATURAL: usize = 16;
+
+/// A place where water, fire and erosion don't follow the usual rules.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Zone {
+    pub middle: Vec3,
+    pub radius: f32,
+    /// Whether time is slow there. Otherwise nothing wears away.
+    pub is_slow: bool,
+}
+
+impl Zone {
+    fn contains(&self, pos: IVec3) -> bool {
+        (pos.as_vec3() + 0.5).distance(self.middle) < self.radius
+    }
+}
 
 /// Who decides what happens in a world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +256,10 @@ pub struct World {
     flow_timer: f32,
     ripple_timer: f32,
     erosion_timer: f32,
+    zones: Vec<Zone>,
+    flow_steps: u32,
+    /// Land as it came to be at this age of the planet, for a few chunks.
+    natural: HashMap<IVec2, Chunk>,
     /// Climate in the middle of every loaded chunk.
     climates: HashMap<IVec2, Climate>,
     heat: Heat,
@@ -315,6 +344,9 @@ impl World {
             flow_timer: 0.0,
             ripple_timer: 0.0,
             erosion_timer: 0.0,
+            zones: Vec::new(),
+            flow_steps: 0,
+            natural: HashMap::new(),
             climates: HashMap::new(),
             heat: Heat::default(),
             chill: 0.0,
@@ -519,6 +551,7 @@ impl World {
     pub fn turn_to(&mut self, address: Address, age: f64, changes: Changes) {
         self.terrain = self.terrain.on(address, age);
         self.climates.clear();
+        self.natural.clear();
         self.turns += 1;
         self.old_land = self.chunks.keys().copied().collect();
         self.old_meshes = self.meshed.union(&self.meshing).copied().collect();
@@ -829,6 +862,166 @@ impl World {
         Some(block)
     }
 
+    /// Changes where the usual rules don't hold.
+    pub fn set_zones(&mut self, zones: Vec<Zone>) {
+        self.zones = zones;
+    }
+
+    fn is_slowed(&self, pos: IVec3) -> bool {
+        self.zones.iter().any(|zone| zone.is_slow && zone.contains(pos))
+    }
+
+    /// Wears down everything exposed around a point, as many seconds of running water would. Frost
+    /// and heat crack rock, so it goes faster where it's freezing or very hot.
+    pub fn corrode(&mut self, middle: Vec3, radius: f32, seconds: f32) {
+        if self.role == Role::Guest {
+            return;
+        }
+        let (center, reach) = (middle.floor().as_ivec3(), radius.ceil() as i32);
+        let wide = 2 * reach + 1;
+        let mut random = self.random;
+        let mut worn = Vec::new();
+        for i in 0..wide.pow(3) {
+            let pos = center + IVec3::new(i % wide, i / (wide * wide), i / wide % wide) - reach;
+            if pos.y <= 0 || (pos.as_vec3() + 0.5).distance(middle) > radius {
+                continue;
+            }
+            let Some((_, cells)) = self.space(pos).filter(|(_, cells)| *cells != 0) else {
+                continue;
+            };
+            let chance = self.solid_block(pos).map_or(0.0, Block::erosion_chance);
+            if chance == 0.0 {
+                continue;
+            }
+            let temperature = self.heat.get(pos).unwrap_or_else(|| self.natural_temperature(pos));
+            let frost = (-(temperature / 5.0).powi(2)).exp();
+            let heat = ((temperature - 30.0) / 25.0).clamp(0.0, 3.0);
+            if next_random(&mut random) < (-chance * seconds * (1.0 + 2.0 * frost + heat)).exp() {
+                continue;
+            }
+            let is_open = |cell| self.is_cell_open(pos * CELLS + cell).unwrap_or(false);
+            worn.push((pos, shape::wash(cells, is_open, || next_random(&mut random))));
+        }
+        self.random = random;
+        for (pos, cells) in worn.into_iter().filter(|(_, cells)| *cells != 0) {
+            self.carve(pos, cells);
+        }
+    }
+
+    /// Whatever would be at a position if nothing had ever happened there.
+    fn natural_block(&mut self, pos: IVec3) -> Block {
+        let (chunk_pos, local) = split(pos);
+        if self.natural.len() >= MOST_NATURAL && !self.natural.contains_key(&chunk_pos) {
+            self.natural.clear();
+        }
+        let terrain = &self.terrain;
+        self.natural.entry(chunk_pos).or_insert_with(|| terrain.generate(chunk_pos)).get(local)
+    }
+
+    /// Brings back some of the land around a point where it's gone or worn, from the bottom up, and
+    /// tells how many blocks that were. Whatever someone built stays, and treasure doesn't come back.
+    pub fn mend(&mut self, middle: Vec3, radius: f32, most: usize, is_taken: impl Fn(IVec3) -> bool) -> usize {
+        if self.role == Role::Guest {
+            return 0;
+        }
+        let (first, _) = split((middle - radius).floor().as_ivec3());
+        let (last, _) = split((middle + radius).floor().as_ivec3());
+        let wide = last.x - first.x + 1;
+        let mut spots = Vec::new();
+        for i in 0..wide * (last.y - first.y + 1) {
+            let chunk_pos = first + IVec2::new(i % wide, i / wide);
+            if !self.chunks.contains_key(&chunk_pos) || self.old_land.contains(&chunk_pos) {
+                continue;
+            }
+            let origin = IVec3::new(chunk_pos.x, 0, chunk_pos.y) * SIZE;
+            let edits = self.edits.get(&chunk_pos).into_iter().flat_map(HashMap::keys);
+            let carvings = self.carvings.get(&chunk_pos).into_iter().flat_map(HashMap::keys);
+            let all = edits.chain(carvings).map(|&local| origin + local);
+            spots.extend(all.filter(|pos| pos.y > 0 && (pos.as_vec3() + 0.5).distance(middle) <= radius));
+        }
+        spots.sort_unstable_by_key(|pos| (pos.y, pos.x, pos.z));
+        spots.dedup();
+        let mut count = 0;
+        for pos in spots {
+            if count >= most {
+                break;
+            }
+            let remains = self.remains(pos);
+            let is_gone = matches!(self.block(pos), Some(Block::Air | Block::Flow(_)));
+            if !(remains.is_some() || is_gone) || self.held.contains_key(&pos) || is_taken(pos) {
+                continue;
+            }
+            let natural = self.natural_block(pos);
+            if !natural.is_solid() {
+                continue;
+            }
+            let plain = match natural {
+                Block::CoalOre | Block::IronOre | Block::CopperOre | Block::GoldOre | Block::DiamondOre => Block::Stone,
+                Block::Crystal | Block::BandedIron | Block::Sulfur | Block::Mod(_) => Block::Stone,
+                other => other,
+            };
+            let block = match remains {
+                Some(remains) if remains.block == natural || remains.block == plain => remains.block,
+                Some(_) => continue,
+                None => plain,
+            };
+            self.set_block(pos, block);
+            count += 1;
+        }
+        count
+    }
+
+    /// Throws loose soil that a push reaches along the ground, and tells how much of it moved.
+    pub fn fling(&mut self, shove: &Shove, is_taken: impl Fn(IVec3) -> bool) -> usize {
+        if self.role == Role::Guest {
+            return 0;
+        }
+        let (center, reach) = (shove.from.floor().as_ivec3(), shove.range.ceil() as i32);
+        let wide = 2 * reach + 1;
+        let is_free = |world: &Self, pos: IVec3| world.space(pos) == Some((Block::Air, 0));
+        let mut loose = Vec::new();
+        for i in 0..wide.pow(3) {
+            let pos = center + IVec3::new(i % wide, i / (wide * wide), i / wide % wide) - reach;
+            let middle = pos.as_vec3() + 0.5;
+            let Some(speed) = shove.on(middle) else {
+                continue;
+            };
+            if pos.y > 0 && self.block(pos).is_some_and(Block::is_loose) && is_free(self, pos + IVec3::Y) {
+                loose.push((middle.distance(shove.from), pos, speed));
+            }
+        }
+        loose.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut count = 0;
+        for (_, pos, speed) in loose {
+            if count >= MOST_FLUNG {
+                break;
+            }
+            let way = speed.with_y(0.0).normalize_or_zero();
+            let mut target = pos + IVec3::Y;
+            for step in 1..=FLUNG_FAR {
+                let next = (pos.as_vec3() + Vec3::new(0.5, 1.5, 0.5) + way * step as f32).floor().as_ivec3();
+                if !is_free(self, next) {
+                    break;
+                }
+                target = next;
+            }
+            if (target.x, target.z) == (pos.x, pos.z) {
+                continue;
+            }
+            while target.y > 1 && is_free(self, target - IVec3::Y) {
+                target.y -= 1;
+            }
+            if is_taken(target) || !is_free(self, pos + IVec3::Y) {
+                continue;
+            }
+            if let Some(block) = self.tear(pos) {
+                self.place_at(target, block, |_| false);
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Whether what's at a position is different from how it came to be.
     pub fn is_changed(&self, pos: IVec3) -> bool {
         let (chunk_pos, local) = split(pos);
@@ -969,40 +1162,67 @@ impl World {
             .min_by(|a, b| away(a).total_cmp(&away(b)))
     }
 
-    /// How much moving water and lava can be heard from a point, each from 0 up.
-    pub fn liquids_near(&self, point: Vec3) -> (f32, f32) {
+    /// How much of the way from one point to another is through something solid, from 0 to 1.
+    /// Sound also gets over the top of things, if that's open.
+    pub fn muffle(&self, ears: Vec3, at: Vec3) -> f32 {
+        const STEP: f32 = 0.5;
+        // Only what's near the ears counts. Sound finds its way around the rest.
+        const FURTHEST: f32 = 40.0;
+        let thickness = |from: Vec3, to: Vec3, spare: f32| {
+            let away = to - from;
+            let distance = away.length();
+            let way = away / distance.max(0.001);
+            let count = ((distance - spare).min(FURTHEST) / STEP).max(0.0) as i32;
+            let solid = (1..=count).filter(|&i| self.is_solid_at(from + way * (i as f32 * STEP)) == Some(true));
+            solid.count() as f32 * STEP
+        };
+        let straight = thickness(ears, at, 1.0);
+        if straight <= 0.0 {
+            return 0.0;
+        }
+        let over = (ears + at) * 0.5 + Vec3::Y * (3.0 + ears.distance(at) * 0.15);
+        let around = 0.7 + thickness(ears, over, 0.0) + thickness(at + Vec3::Y, over, 0.0);
+        1.0 - (-0.55 * straight.min(around)).exp()
+    }
+
+    /// The moving water and the lava that can be heard from a point.
+    pub fn liquids_near(&self, point: Vec3) -> [Source; 2] {
         let nearness = |pos: IVec3| {
             let distance = (pos.as_vec3() + 0.5).distance_squared(point);
             1.0 / (1.0 + distance * 0.08)
         };
-        let mut water: f32 = self
-            .currents
-            .iter()
-            .filter(|(pos, _)| pos.as_vec3().distance_squared(point) < 600.0)
-            .map(|(&pos, &current)| nearness(pos) * current as f32 * 0.02)
-            .sum();
-        let mut lava = 0.0;
+        let (mut water, mut lava) = (Chorus::default(), Chorus::default());
+        let offset = |pos: IVec3| pos.as_vec3() + 0.5 - point;
+        for (&pos, &current) in &self.currents {
+            if pos.as_vec3().distance_squared(point) < 600.0 {
+                water.add(offset(pos), nearness(pos) * current as f32 * 0.02);
+            }
+        }
         let middle = point.floor().as_ivec3();
         for y in -5..=4 {
             for z in -7..=7 {
                 for x in -7..=7 {
                     let pos = middle + IVec3::new(x, y, z);
                     match self.block(pos) {
-                        Some(block) if block.is_lava() => lava += nearness(pos) * 0.05,
+                        Some(block) if block.is_lava() => lava.add(offset(pos), nearness(pos) * 0.05),
                         // Guests don't know how fast it runs, only that it does.
                         Some(Block::Flow(_)) if self.role == Role::Guest => {
-                            water += nearness(pos) * 0.05;
+                            water.add(offset(pos), nearness(pos) * 0.05);
                         }
                         // Small waves lap at the surface.
                         Some(Block::Water) if self.block(pos + IVec3::Y) == Some(Block::Air) => {
-                            water += nearness(pos) * 0.008;
+                            water.add(offset(pos), nearness(pos) * 0.008);
                         }
                         _ => {}
                     }
                 }
             }
         }
-        (water, lava)
+        [water, lava].map(|chorus| {
+            let source = chorus.source();
+            let muffle = if source.level > 0.0 { self.muffle(point, point + source.offset) } else { 0.0 };
+            Source { muffle, ..source }
+        })
     }
 
     /// Tells what the weather is like for fires.
@@ -1024,10 +1244,16 @@ impl World {
             .collect()
     }
 
-    /// How loud the fires around a point are, from 0 to 1.
-    pub fn fire_noise(&self, point: Vec3) -> f32 {
-        let loudness = |pos: &IVec3| 0.25 / (1.0 + pos.as_vec3().distance_squared(point) * 0.04);
-        self.fires.keys().map(loudness).sum::<f32>().min(1.0)
+    /// How loud the fires around a point are, and where.
+    pub fn fire_noise(&self, point: Vec3) -> Source {
+        let mut chorus = Chorus::default();
+        for pos in self.fires.keys() {
+            let offset = pos.as_vec3() + 0.5 - point;
+            chorus.add(offset, 0.25 / (1.0 + offset.length_squared() * 0.04));
+        }
+        let source = chorus.source();
+        let muffle = if source.level > 0.01 { self.muffle(point, point + source.offset) } else { 0.0 };
+        Source { muffle, ..source }
     }
 
     /// Where things caught fire since the last time this was asked.
@@ -1094,6 +1320,10 @@ impl World {
         let mut licked = Vec::new();
         for (pos, left) in std::mem::take(&mut self.fires) {
             // It may have been dug up, or be too far away by now.
+            if self.is_slowed(pos) && next_random(&mut self.random) > 1.0 / SLOW_STEPS as f32 {
+                self.fires.insert(pos, left);
+                continue;
+            }
             let Some(fuel) = self.solid_block(pos).and_then(Block::fuel) else {
                 self.relight(pos);
                 continue;
@@ -1747,6 +1977,12 @@ impl World {
             let waiting = positions.split_off(MAX_FLOWING);
             self.unsettled.extend(waiting);
         }
+        self.flow_steps = self.flow_steps.wrapping_add(1);
+        if self.zones.iter().any(|zone| zone.is_slow) && !self.flow_steps.is_multiple_of(SLOW_STEPS) {
+            let (waiting, moving): (Vec<IVec3>, Vec<IVec3>) = positions.into_iter().partition(|&pos| self.is_slowed(pos));
+            self.unsettled.extend(waiting);
+            positions = moving;
+        }
         // Lowest first, so that falling water moves one block at a time. Taking turns with
         // the rest of the order stops it from preferring one direction.
         let turn = if next_random(&mut self.random) < 0.5 { 1 } else { -1 };
@@ -1813,6 +2049,9 @@ impl World {
                 .collect();
             self.random = random;
             for (pos, cells) in washed.into_iter().chain(crumbled) {
+                if self.zones.iter().any(|zone| !zone.is_slow && zone.contains(pos)) {
+                    continue;
+                }
                 self.carve(pos, cells);
             }
         }
@@ -1927,6 +2166,11 @@ impl World {
         self.drop_old_land(center, &mut updates);
         self.start_jobs(center);
         updates
+    }
+
+    /// Has everything sent again, because whoever draws it has started over.
+    pub fn forget_meshes(&mut self) {
+        self.meshed.clear();
     }
 
     /// Keeps burning fuses flashing until the host says what became of them.

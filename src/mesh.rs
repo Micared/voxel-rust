@@ -339,6 +339,20 @@ impl Area {
         (surface, downhill)
     }
 
+    /// How deep still water is where four blocks meet, from 0 beside anything else to 1. The
+    /// graphics card makes bigger waves where it's deep.
+    fn water_depth(&self, corner: IVec3) -> f32 {
+        const DEEP: i32 = 6;
+        let least = (0..4).map(|i| {
+            let top = corner + IVec3::new(i % 2 - 1, 0, i / 2 - 1);
+            if self.get(top + IVec3::Y) != Block::Air {
+                return 0;
+            }
+            (0..DEEP).take_while(|&y| self.get(top - IVec3::Y * y) == Block::Water).count() as i32
+        });
+        least.min().unwrap_or(0) as f32 / DEEP as f32
+    }
+
     /// Adds the visible faces of the water or lava in a block. For lava, `glow` is its light
     /// and how brightly it glows.
     fn add_fluid(
@@ -425,6 +439,11 @@ impl Area {
             if normal == IVec3::Y {
                 // The surface always faces up, so its normal has room for the flow.
                 let first = mesh.vertices.len() - 4;
+                for (vertex, (su, sv)) in mesh.vertices[first..].iter_mut().zip(CORNERS) {
+                    let corner = (normal + u * su + v * sv).as_vec3() * 0.5;
+                    let meeting = pos + (corner + 0.5).with_y(0.0).as_ivec3();
+                    vertex.openness = pack(self.water_depth(meeting));
+                }
                 for (vertex, flow) in mesh.vertices[first..].iter_mut().zip(flows) {
                     let flow = (flow * FLOW_SCALE).clamp_length_max(1.0);
                     vertex.normal = [pack_signed(flow.x), 127, pack_signed(flow.y)];

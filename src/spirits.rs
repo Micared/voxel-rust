@@ -37,6 +37,8 @@ pub enum Power {
     Time,
     Gravity,
     Stillness,
+    /// Strain gathers faster around it.
+    Strain,
 }
 
 /// How far spirits may speed up time.
@@ -97,6 +99,19 @@ impl Spirit {
         Self { design, age: 0.0, fading: None, place, spin: 0.0, days_gone: 0.0, cap: Cap::On, climb: 0.0 }
     }
 
+    /// One that has been around for some time already.
+    pub fn aged(design: Design, place: Vec3, age: f32) -> Self {
+        Self { age, ..Self::new(design, place) }
+    }
+
+    pub fn age(&self) -> f32 {
+        self.age
+    }
+
+    pub fn place(&self) -> Vec3 {
+        self.place
+    }
+
     pub fn name(&self) -> String {
         self.design.name.to_ascii_uppercase()
     }
@@ -117,6 +132,7 @@ impl Spirit {
             Power::Time => "TIME IS SPEEDING UP",
             Power::Gravity => "PRESS U TO FALL UP",
             Power::Stillness => "CREATURES GROW STILL",
+            Power::Strain => "STRAIN GATHERS FASTER",
         };
         format!("{} IS HERE - {news}", self.name())
     }
@@ -126,6 +142,7 @@ impl Spirit {
             Power::Time => "LETS TIME GO",
             Power::Gravity => "LETS GO - DOWN IS DOWN AGAIN",
             Power::Stillness => "LETS EVERYONE MOVE AGAIN",
+            Power::Strain => "SETTLES BACK INTO THE GROUND",
         };
         format!("{} {news}", self.name())
     }
@@ -236,6 +253,7 @@ impl Spirit {
             Power::Time => {}
             Power::Gravity => return format!("{} - U FLIPS GRAVITY - {left:.0} S LEFT", self.name()),
             Power::Stillness => return format!("{} - CREATURES HOLD STILL - {left:.0} S LEFT", self.name()),
+            Power::Strain => return format!("{} - STRAIN GATHERS TWICE AS FAST - {left:.0} S LEFT", self.name()),
         }
         let days = self.days_gone.floor();
         let gone = match days {
@@ -273,6 +291,7 @@ impl Spirit {
             Power::Time => {}
             Power::Gravity => return add_plumbob(&mut add, body, &self.design, self.age, power),
             Power::Stillness => return add_shell(&mut add, body, &self.design, self.age, power),
+            Power::Strain => return add_cairn(&mut add, body, &self.design, self.age, power),
         }
 
         // The flame, in its cage.
@@ -458,6 +477,57 @@ fn add_shell(
     }
 }
 
+/// Flat stones piled on top of each other that never quite touch, with light in the gaps that
+/// trickles down through them.
+fn add_cairn(
+    add: &mut impl FnMut(Mat4, Vec3, Vec3, Layer, f32),
+    body: Mat4,
+    design: &Design,
+    age: f32,
+    power: f32,
+) {
+    // Half the width and half the height of each stone, and how far off the middle it lies.
+    let stones = [
+        (0.52, 0.13, 0.0),
+        (0.4, 0.1, 0.05),
+        (0.46, 0.08, -0.06),
+        (0.3, 0.12, 0.04),
+        (0.34, 0.07, -0.03),
+        (0.2, 0.1, 0.03),
+        (0.12, 0.08, 0.0),
+    ];
+    let mut y = -0.95;
+    for (i, (wide, high, off)) in stones.into_iter().enumerate() {
+        let number = i as f32;
+        let gap = 0.05 + 0.035 * (1.0 + (age * 1.1 + number * 0.9).sin()) * (0.4 + 0.6 * power);
+        y += high;
+        let stone = body
+            * Mat4::from_translation(Vec3::new(off, y, off * 0.6))
+            * Mat4::from_rotation_y(number * 1.9 + 0.12 * (age * 0.4 + number).sin());
+        let layer = if i % 3 == 1 { design.trim } else { design.body };
+        for (turn, share) in [(0.0, 1.0), (0.7, 0.93)] {
+            let half = Vec3::new(wide * share, high * share, wide * 0.8 * share);
+            add(stone * Mat4::from_rotation_y(turn), -half, half, layer, 0.0);
+        }
+        y += high;
+        if i + 1 < stones.len() {
+            let half = Vec3::new(wide * 0.45, gap * 0.35, wide * 0.4);
+            let seam = body * Mat4::from_translation(Vec3::new(off, y + gap * 0.5, off * 0.6));
+            add(seam, -half, half, design.glow, 0.15 + 0.2 * power);
+        }
+        y += gap;
+    }
+    // Grains that run down around it, and fade in and out on the way.
+    for i in 0..12 {
+        let i = i as f32;
+        let fall = (i / 12.0 + age * 0.16).fract();
+        let (turn, away) = (i * 2.4 + fall * 2.0, 0.42 + 0.3 * fall);
+        let spot = Vec3::new(turn.cos() * away, 0.85 - 1.9 * fall, turn.sin() * away);
+        let half = Vec3::splat(0.035 * (fall * PI).sin());
+        add(body, spot - half, spot + half, design.glow, 0.2);
+    }
+}
+
 /// A hoop of straight pieces, with a spark on it.
 fn add_ring(
     add: &mut impl FnMut(Mat4, Vec3, Vec3, Layer, f32),
@@ -523,7 +593,7 @@ mod tests {
 
     #[test]
     fn other_spirits_leave_time_alone() {
-        for power in [Power::Gravity, Power::Stillness] {
+        for power in [Power::Gravity, Power::Stillness, Power::Strain] {
             let mut spirit = Spirit::new(Design { power, ..sample() }, Vec3::ZERO);
             spirit.cap = Cap::Off;
             while !spirit.is_spent() {

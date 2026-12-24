@@ -20,8 +20,10 @@ mod cyclones;
 mod disasters;
 mod eruptions;
 mod evolution;
+mod font;
 mod geology;
 mod heat;
+mod headset;
 mod hotbar;
 mod hud;
 mod inventory;
@@ -51,14 +53,17 @@ mod shots;
 mod sky;
 mod sound;
 mod spirits;
+mod splashes;
 mod starmap;
 mod storms;
 mod studio;
+mod techniques;
 mod terrain;
 mod textures;
 mod trees;
 mod vehicles;
 mod visibility;
+mod vr;
 mod water;
 mod watershed;
 mod workshop;
@@ -89,12 +94,12 @@ use geology::SEA_LEVEL;
 use disasters::Disasters;
 use eruptions::{Chambers, Eruptions};
 use hotbar::Hotbar;
-use hud::{FrameCounter, Hud};
+use hud::{AMBER, FAINT, FrameCounter, Hud, INK};
 use items::{Item, Need, Thing};
 use life::{Life, Survivor};
 use menu::{Choice, Menu};
 use mobs::{Herds, Kind, Mobs, Spell};
-use net::Link;
+use net::{HOST, Link};
 use pack::{Outcome, Screen};
 use party::{Action, Guest, Host, News, Peer, Stage, Waiting};
 use player::{Gear, Player};
@@ -104,10 +109,12 @@ use planet::{History, Passage};
 use save::{Save, Store};
 use scene::Moment;
 use shots::{Hit, Shots};
-use sound::{Ambience, Effect, Sound};
+use sound::{Ambience, Effect, Sound, Source};
 use spirits::{Cap, MOST_HASTE, Power, Spirit};
+use splashes::Splashes;
 use starmap::StarMap;
 use storms::{Forecast, Storms};
+use techniques::{Order, Tension, Workings};
 use terrain::{EDITION, Terrain};
 use water::LAKE_LEVEL;
 use vehicles::{Drive, Vehicles};
@@ -264,6 +271,7 @@ fn new_save(seed: u32) -> Save {
         survivor: Survivor::default(),
         vehicles: Vec::new(),
         history: History::default(),
+        adepts: Vec::new(),
     }
 }
 
@@ -283,10 +291,16 @@ fn visit_file(seed: u32) -> Option<std::path::PathBuf> {
 
 struct App {
     renderer: Option<Renderer>,
+    /// What's needed to play with a headset, while it's switched on.
+    vr: Option<vr::Rig>,
     sound: Option<Sound>,
     /// Water and lava that can be heard, and the seconds until the next look, the next bit of
     /// a burning fuse and the next hiss.
-    liquids: (f32, f32),
+    liquids: [Source; 2],
+    /// Seconds until the next bird, frog or drip, and what decides about those.
+    murmur_timer: f32,
+    murmurs: u32,
+    splashes: Splashes,
     /// How closed in the player is, and how big the room or cave is, both from 0 to 1.
     room: (f32, f32),
     listen_timer: f32,
@@ -319,6 +333,9 @@ struct App {
     /// Whether this player falls up, and whether the next landing is a soft one.
     is_upended: bool,
     is_cushioned: bool,
+    /// Whether a basin makes this player fall up, and all the techniques at work here.
+    is_lifted: bool,
+    workings: Workings,
     /// How far spirits may speed up time, until the game closes.
     speed_cap: Cap,
     passage: Passage,
@@ -397,8 +414,12 @@ impl App {
         storms.set_clock(weather_clock());
         Self {
             renderer: None,
+            vr: None,
             sound: None,
-            liquids: (0.0, 0.0),
+            liquids: Default::default(),
+            murmur_timer: 3.0,
+            murmurs: 0x71EE,
+            splashes: Splashes::new(),
             room: (0.0, 0.0),
             listen_timer: 0.0,
             fuse_timer: 0.0,
@@ -423,6 +444,8 @@ impl App {
             spirit_choice: 0,
             is_upended: false,
             is_cushioned: false,
+            is_lifted: false,
+            workings: Workings::new(save.adepts),
             speed_cap: Cap::On,
             passage: Passage::new(save.history.eras),
             mobs: Mobs::new(land_seed, save.herds),
@@ -474,6 +497,7 @@ impl App {
         }
         *self = Self {
             renderer,
+            vr: self.vr.take(),
             sound: self.sound.take(),
             shows_frame_rate: self.shows_frame_rate,
             mouse: self.mouse,
@@ -544,6 +568,7 @@ impl App {
             eruptions: &mut self.eruptions,
             disasters: &mut self.disasters,
             storms: &mut self.storms,
+            workings: &mut self.workings,
             time_of_day: &mut self.time_of_day,
             player: &self.player,
             camera: &self.camera,
@@ -589,6 +614,7 @@ impl App {
                     self.shots.throw(from, velocity, Kind::Slinger.strength());
                 }
                 News::Say(name, text) => self.chat.hear(&name, &text),
+                News::Shove(speed) => self.feel_shove(speed),
                 News::Land(address, _) => {
                     self.feel_new_land();
                     if address != before {
@@ -628,8 +654,14 @@ impl App {
 
     /// Calls a spirit, or sends it away again.
     fn call_spirit(&mut self) {
-        if self.guest.is_some() {
-            self.tell("ONLY THE HOST CAN CALL A SPIRIT");
+        if let Some(guest) = &mut self.guest {
+            // One that came because of a technique can still be sent away.
+            let farewell = self.spirit.as_mut().map(|spirit| {
+                spirit.send_away();
+                guest.act(Action::Dismiss);
+                spirit.farewell()
+            });
+            self.tell(&farewell.unwrap_or("ONLY THE HOST CAN CALL A SPIRIT WITH J".to_string()));
             return;
         }
         if let Some(spirit) = &mut self.spirit {
@@ -712,6 +744,9 @@ impl App {
             return;
         };
         if is_dead {
+            if let Some(guest) = self.guest.as_mut().filter(|_| !spirit.is_leaving()) {
+                guest.act(Action::Dismiss);
+            }
             spirit.send_away();
         }
         spirit.cap = self.speed_cap;
@@ -743,42 +778,138 @@ impl App {
         }
     }
 
-    /// Lets the spirit that's here work on the player and on the creatures around.
+    /// Uses the technique that's picked, or picks another one while Shift is held.
+    fn use_technique(&mut self) {
+        if self.controls.is_held(KeyCode::ShiftLeft) {
+            let message = self.workings.choose_next();
+            self.message = (message, MESSAGE_TIME * 0.6);
+            return;
+        }
+        let Some(number) = self.workings.choice() else {
+            self.tell("THERE'S NO MOD WITH TECHNIQUES");
+            return;
+        };
+        let (eye, feet, heading) = (self.camera.position, self.player.position(), self.camera.forward());
+        self.player.swing_arm();
+        if let Some(guest) = &mut self.guest {
+            // The host answers.
+            guest.act(Action::Cast(number as u8, heading));
+            return;
+        }
+        let peers: Vec<&Peer> = self.host.iter().flat_map(Host::peers).collect();
+        let (player, vehicles) = (&self.player, &self.vehicles);
+        let is_taken =
+            |pos| player.touches(pos) || vehicles.touches(pos) || peers.iter().any(|peer| peer.touches(pos));
+        let order = Order { who: HOST, number, eye, feet, heading };
+        let outcome = match self.workings.cast(order, &mut self.world, &mut self.mobs, &is_taken) {
+            Ok(outcome) => outcome,
+            Err(problem) => return self.tell(&problem),
+        };
+        let felt = |feet: Vec3| outcome.shove.and_then(|shove| shove.on(feet + Vec3::Y * 0.9));
+        for (i, peer) in peers.iter().enumerate() {
+            if let (Some(speed), Some(host)) = (felt(peer.position()), &self.host) {
+                host.tell(i, News::Shove(speed));
+            }
+        }
+        self.tell(&outcome.message);
+        if let Some(design) = outcome.summoned {
+            let spirit = Spirit::new(design, eye + heading * 2.0);
+            self.tell(&spirit.greeting());
+            self.play(Effect::Glass, 0.35, 0.5);
+            self.spirit = Some(spirit);
+        }
+    }
+
+    /// Someone else's technique pushed this player.
+    fn feel_shove(&mut self, speed: Vec3) {
+        if !self.is_dead() && self.ride.is_none() {
+            self.player.push(speed, 1.0);
+        }
+    }
+
+    /// Lets strain gather, and techniques go on for a moment.
+    fn update_workings(&mut self, dt: f32) {
+        if self.menu.is_some() {
+            return;
+        }
+        let leads = self.guest.is_none();
+        let feet = self.player.position();
+        self.workings.is_free = !self.survivor.is_on;
+        if leads {
+            self.workings.set_own_spirit(self.spirit.as_ref());
+            let weather = self.storms.conditions();
+            let (world, disasters, eruptions) = (&self.world, &self.disasters, &self.eruptions);
+            self.workings.gather(HOST, || Tension::at(world, &weather, disasters, eruptions, feet), dt);
+        } else {
+            let is_dead = self.is_dead();
+            match (self.workings.own_spirit(), &mut self.spirit) {
+                (Some((design, age)), None) if !is_dead && age < design.lasts - 1.0 => {
+                    let place = self.camera.position + self.camera.forward() * 2.0;
+                    self.spirit = Some(Spirit::aged(design, place, age));
+                }
+                (None, Some(spirit)) => spirit.send_away(),
+                _ => {}
+            }
+        }
+        let peers: Vec<&Peer> = self.host.iter().flat_map(Host::peers).collect();
+        let (player, vehicles) = (&self.player, &self.vehicles);
+        let is_taken =
+            |pos| player.touches(pos) || vehicles.touches(pos) || peers.iter().any(|peer| peer.touches(pos));
+        self.workings.update(&mut self.world, &self.mobs, &is_taken, leads, dt);
+        self.storms.set_bends(self.workings.bends());
+        self.shots.slow = self.workings.slow_spots();
+        let ears = self.camera.clone();
+        for place in self.workings.take_started() {
+            self.play_at(Effect::FarThunder, 0.45, 40.0, place, &ears);
+            self.play_at(Effect::Gravel, 0.5, 25.0, place, &ears);
+        }
+    }
+
+    /// Whether this player falls up right now, for whatever reason.
+    fn falls_up(&self) -> bool {
+        self.is_upended || self.is_lifted
+    }
+
+    /// Lets spirits and basins work on the player and on the creatures around.
     fn feel_spirit(&mut self, dt: f32) {
         let gift = self.spirit.as_ref().and_then(Spirit::gift);
         let strength = self.spirit.as_ref().map_or(0.0, Spirit::power);
         let is_light = gift == Some(Power::Gravity) && !self.is_dead() && self.ride.is_none();
         self.is_upended &= is_light && !self.player.is_flying;
-        self.is_cushioned |= is_light;
         let feet = self.player.position();
+        let can_fall = !self.is_dead() && self.ride.is_none() && !self.player.is_flying;
+        let basin = self.workings.falls_to(feet + Vec3::Y * 0.9).filter(|_| can_fall);
+        self.is_lifted = basin.is_some();
+        self.is_cushioned |= is_light || self.is_lifted;
         let spot = feet.floor().as_ivec3();
         let ground = self.world.top(spot.x, spot.z) as f32;
         let mut weight = self.world.planet().nature().gravity * if is_light { LIGHT } else { 1.0 };
-        if self.is_upended {
+        if self.falls_up() {
             // Out in the open, one hangs in the air instead of falling on forever.
-            let top = ground + SKY_FLOOR;
+            let top = basin.unwrap_or(ground + SKY_FLOOR);
             weight = UPWARDS * ((top - feet.y) / 6.0).clamp(-1.0, 1.0);
             if feet.y > top - 8.0 {
                 let climb = self.player.velocity().y;
                 self.player.push(Vec3::Y * -climb * 2.5, dt);
             }
         }
-        self.player.bend_gravity(weight, self.is_upended);
+        self.player.bend_gravity(weight, self.falls_up());
         // Creatures float above the ground, and not up where the player hangs.
         let middle = feet.with_y(feet.y.min(ground));
-        let (lift, pace) = match gift {
-            Some(Power::Gravity) if self.is_upended => (Some(FLOATS_AT), 1.0),
-            Some(Power::Stillness) => (None, 1.0 - (1.0 - STILLEST) * strength),
-            _ => return self.mobs.set_spell(None),
+        let own = match gift {
+            Some(Power::Gravity) if self.is_upended => Some((Some(FLOATS_AT), 1.0)),
+            Some(Power::Stillness) => Some((None, 1.0 - (1.0 - STILLEST) * strength)),
+            _ => None,
         };
-        self.mobs.set_spell(Some(Spell { middle, reach: SPELL_REACH, lift, pace }));
+        let own = own.map(|(lift, pace)| Spell { middle, reach: SPELL_REACH, lift, pace });
+        self.mobs.set_spells(own.into_iter().chain(self.workings.spells()).collect());
     }
 
     /// The speed of a landing that hurts, unless a spirit of gravity softened it.
     fn cushion(&mut self, landing: Option<f32>) -> Option<f32> {
         let felt = landing.filter(|_| !self.is_cushioned);
         // Standing on a ceiling isn't the end of it.
-        let is_held = self.is_upended || self.spirit.as_ref().and_then(Spirit::gift) == Some(Power::Gravity);
+        let is_held = self.falls_up() || self.spirit.as_ref().and_then(Spirit::gift) == Some(Power::Gravity);
         if !is_held && (self.player.is_on_ground() || self.was_wet || self.player.is_flying) {
             self.is_cushioned = false;
         }
@@ -1516,6 +1647,7 @@ impl App {
                 age: self.world.planet().age(),
                 eras: self.passage.eras.clone(),
             },
+            adepts: self.workings.adepts(),
         }
     }
 
@@ -1527,7 +1659,63 @@ impl App {
 
     fn play_at(&mut self, effect: Effect, volume: f32, reach: f32, at: Vec3, ears: &Camera) {
         if let Some(sound) = &mut self.sound {
-            sound.play_at(effect, volume, reach, at, ears);
+            let muffle = self.world.muffle(ears.position, at);
+            sound.play_at(effect, volume, reach, at, muffle, ears);
+        }
+    }
+
+    /// Birds in the trees by day, frogs along the water at night, and drips in caves.
+    fn murmur(&mut self, ears: &Camera, dt: f32) {
+        self.murmur_timer -= dt;
+        if self.murmur_timer > 0.0 || self.menu.is_some() || self.world.is_underwater(ears.position) {
+            return;
+        }
+        let mut roll = || world::next_random(&mut self.murmurs);
+        self.murmur_timer = 0.8 + 4.5 * roll();
+        let weather = self.storms.conditions();
+        if self.room.0 > 0.4 && self.player_daylight < 0.4 {
+            let angle = roll() * std::f32::consts::TAU;
+            let spot = ears.position + Vec3::new(angle.cos(), 0.0, angle.sin()) * (2.5 + 9.0 * roll());
+            if self.world.is_solid_at(spot) == Some(false) {
+                let floor = spot - Vec3::Y * self.world.clear_distance(spot, Vec3::NEG_Y, 16.0);
+                self.play_at(Effect::Drip, 0.3, 9.0, floor, ears);
+            }
+            return;
+        }
+        let temperature = self.world.climate(ears.position).0 + weather.chill;
+        let is_calm = weather.precipitation < 0.1 && weather.wind.length() < 13.0;
+        if !is_calm || temperature < 4.0 || !self.world.planet().has_life() || self.world.is_settling() {
+            return;
+        }
+        let is_dark = self.is_dark();
+        if is_dark && temperature < 10.0 {
+            return;
+        }
+        let here = ears.position.floor().as_ivec3();
+        for _ in 0..30 {
+            let mut across = || ((world::next_random(&mut self.murmurs) * 2.0 - 1.0) * 26.0) as i32;
+            let (x, z) = (here.x + across(), here.z + across());
+            let Some(top) = self.world.roof(x, z).map(|roof| IVec3::new(x, roof - 1, z)) else {
+                continue;
+            };
+            let has = |step: IVec3, wanted: fn(Block) -> bool| self.world.block(top + step).is_some_and(wanted);
+            let is_leafy = |block| matches!(block, Block::OakLeaves | Block::PineLeaves);
+            let place = top.as_vec3() + Vec3::new(0.5, 1.0, 0.5);
+            if !is_dark && has(IVec3::ZERO, is_leafy) {
+                self.play_at(Effect::Birdsong, 0.22, 15.0, place, ears);
+                // They're at their busiest right after sunrise.
+                if (0.24..0.34).contains(&self.time_of_day) {
+                    self.murmur_timer *= 0.4;
+                }
+                return;
+            }
+            let is_bank = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z]
+                .into_iter()
+                .any(|step| has(step, |block| !block.is_water() && block != Block::Air));
+            if is_dark && has(IVec3::ZERO, Block::is_water) && is_bank {
+                self.play_at(Effect::Frog, 0.2, 13.0, place, ears);
+                return;
+            }
         }
     }
 
@@ -1549,12 +1737,15 @@ impl App {
         let feet = self.player.position();
         let is_wet = self.world.is_underwater(feet + Vec3::Y * 0.7);
         let fall = -self.player.velocity().y;
+        let surface = feet.with_y((feet.y + 0.7).floor() + LAKE_LEVEL);
         if is_wet && !self.was_wet && fall > 1.0 {
             self.play(Effect::Splash, (fall / 14.0).clamp(0.15, 0.7), 1.0);
+            self.splashes.burst(surface, fall / 16.0);
         }
+        self.murmur(ears, dt);
         self.was_wet = is_wet;
         // The soles are up at the ceiling when gravity is flipped.
-        let sole = if self.is_upended { feet + Vec3::Y * 2.0 } else { feet };
+        let sole = if self.falls_up() { feet + Vec3::Y * 2.0 } else { feet };
         let ground = self.world.footing(sole);
         let landing = self.player.take_landing();
         let has_stepped = self.player.take_step();
@@ -1565,6 +1756,9 @@ impl App {
                 self.play(Effect::step(ground), (speed / 20.0).clamp(0.25, 0.8), 0.8);
             } else if has_stepped {
                 self.play(Effect::step(ground), 0.17, 1.0);
+                if ground.is_water() && !self.world.is_underwater(self.player.eye()) {
+                    self.splashes.burst(feet.with_y(feet.y.floor() + LAKE_LEVEL), 0.06);
+                }
             }
         }
 
@@ -1602,7 +1796,22 @@ impl App {
         let chirps = self.is_dark() && temperature > 9.0 && weather.precipitation < 0.1;
         let (gale, surf) = self.disasters.roar(ears.position);
         let rumble = self.disasters.shake(ears.position).max(self.eruptions.shake(ears.position));
-        let (engine, revs) = self.vehicles.noise(ears.position);
+        let (engine, revs, engine_at) = self.vehicles.noise(ears.position);
+        let away = engine_at - ears.position;
+        let engine = Source {
+            level: engine,
+            offset: away,
+            // On board, it's all around.
+            spread: 1.0 / (1.0 + (away.length() / 2.5).powi(2)),
+            muffle: if engine > 0.0 { self.world.muffle(ears.position, engine_at) } else { 0.0 },
+        };
+        let danger = self.disasters.way(ears.position);
+        let water = if surf > self.liquids[0].level {
+            Source { level: surf, offset: danger, spread: 0.35, muffle: 0.0 }
+        } else {
+            self.liquids[0]
+        };
+        let blown = ((speed - 0.5) / 19.0).clamp(0.0, 1.0);
         let ambience = if self.menu.is_some() {
             Ambience {
                 wind: 0.12,
@@ -1610,10 +1819,12 @@ impl App {
             }
         } else {
             Ambience {
-                wind: outside(((speed - 0.5) / 19.0).clamp(0.0, 1.0).max(gale)),
+                wind: outside(blown.max(gale)),
+                // A tornado roars from where it stands.
+                wind_way: if gale > blown { -danger } else { Vec3::new(weather.wind.x, 0.0, weather.wind.y) },
                 rain: outside(weather.precipitation * (1.0 - weather.snow_share)),
-                water: self.liquids.0.max(surf),
-                lava: self.liquids.1,
+                water,
+                lava: self.liquids[1],
                 fire: self.world.fire_noise(ears.position),
                 rumble: rumble.max(0.6 * gale),
                 crickets: if chirps { open } else { 0.0 },
@@ -1625,7 +1836,7 @@ impl App {
             }
         };
         if let Some(sound) = &mut self.sound {
-            sound.set_ambience(ambience);
+            sound.set_ambience(ambience, ears);
         }
     }
 
@@ -1855,9 +2066,9 @@ impl App {
             if self.tool == Some(tool) {
                 self.tool = None;
             }
-        } else if self.mouse_captured && self.ride.is_some() {
+        } else if (self.mouse_captured || self.wears_headset()) && self.ride.is_some() {
             self.tell("PRESS X TO GET OUT FIRST");
-        } else if self.mouse_captured {
+        } else if self.mouse_captured || self.wears_headset() {
             self.tool = Some(tool);
             self.next_edit = Instant::now();
         } else if tool == Tool::Dig {
@@ -1928,6 +2139,7 @@ impl App {
             }
             KeyCode::KeyJ if !self.is_inventory_open => self.call_spirit(),
             KeyCode::KeyU if !self.is_inventory_open => self.flip_gravity(),
+            KeyCode::KeyQ if !self.is_inventory_open => self.use_technique(),
             KeyCode::KeyP if !self.is_inventory_open || self.starmap.is_some() => self.toggle_star_map(),
             KeyCode::KeyV => self.view = self.view.next(),
             KeyCode::F3 => self.shows_frame_rate = !self.shows_frame_rate,
@@ -1960,6 +2172,29 @@ impl App {
                 }
                 self.update_title();
             }
+        }
+    }
+
+    /// Turns the mouse wheel by a number of notches.
+    fn scroll(&mut self, notches: f32) {
+        if let Some(menu) = &mut self.menu {
+            menu.scroll(notches);
+        } else if self.chat.is_open() {
+            self.chat.scroll(notches);
+        } else if let Some(screen) = &mut self.screen {
+            screen.scroll(notches);
+        } else if let (Some(shop), Some(renderer)) = (&mut self.workshop, &self.renderer) {
+            if let Some(board) = self.world.board_at(shop.pos).filter(|_| notches != 0.0) {
+                let by = notches.signum() as i16 * if self.is_shift_down { 10 } else { 1 };
+                let board = shop.scroll(&board, &Hud::new(renderer.size()), self.mouse, by);
+                self.rewire(board);
+            }
+        } else if self.is_inventory_open && inventory::hidden_rows() > 0 {
+            let row = self.inventory_row as f32 - notches.signum();
+            self.inventory_row = row.clamp(0.0, inventory::hidden_rows() as f32) as usize;
+        } else {
+            self.hotbar.scroll(notches);
+            self.update_title();
         }
     }
 
@@ -2009,7 +2244,9 @@ impl App {
         self.time += dt as f64;
         self.pass_time(dt);
         self.age_planet(dt);
-        let haste = self.spirit.as_ref().map_or(1.0, Spirit::haste);
+        let hurry = self.spirit.as_ref().map_or(1.0, Spirit::haste);
+        // Someone else's basin may slow down only this player, and not the whole world.
+        let haste = hurry * self.workings.pace_at(self.player.position());
 
         if Instant::now() >= self.next_save {
             self.next_save = Instant::now() + SAVE_INTERVAL;
@@ -2023,6 +2260,10 @@ impl App {
         if self.menu.is_some() {
             self.camera.turn(MENU_TURN * dt, 0.0);
         }
+        let motion = self.feel_headset(dt);
+        if self.renderer.is_none() {
+            return;
+        }
         // Walls and roofs keep the wind out.
         if self.player_daylight > 0.95 && !self.was_wet {
             let wind = self.storms.conditions().wind.clamp_length_max(STRONGEST_PUSH);
@@ -2032,10 +2273,22 @@ impl App {
         let spot = feet.floor().as_ivec3();
         let ground = self.world.top(spot.x, spot.z) as f32;
         self.player.push(self.disasters.push(feet, ground), dt);
-        let input = if self.is_dead() { Default::default() } else { self.controls.input() };
+        let mut input = if self.is_dead() { Default::default() } else { self.controls.input() };
+        let mut steering = None;
+        if let Some(rig) = self.vr.as_ref().filter(|rig| rig.is_worn && !self.is_dead() && !self.chat.is_open()) {
+            rig.steer(&mut input);
+            // People walk where they look, not where they point.
+            steering = Some(rig.gaze(self.player.eye()));
+        }
         self.player.gear = self.gear();
+        self.update_workings(dt);
         self.feel_spirit(dt);
+        let before = self.camera.yaw();
         let is_riding = self.update_vehicles(input, dt);
+        if let Some(rig) = &mut self.vr {
+            // Whoever sits in something turns along with it.
+            rig.turn_by(self.camera.yaw() - before);
+        }
         let is_up = self.is_in_space() && feet.y > vehicles::SPACE;
         if is_up && !self.was_up && self.guest.is_none() && !self.is_inventory_open {
             self.toggle_star_map();
@@ -2046,11 +2299,12 @@ impl App {
             // Someone in a hurry takes more steps, not longer ones.
             let steps = haste.ceil();
             for _ in 0..steps as u32 {
-                self.player.update(&|pos| world.space(pos), &self.camera, input, dt * haste / steps);
+                self.player.update(&|pos| world.space(pos), steering.as_ref().unwrap_or(&self.camera), input, dt * haste / steps);
             }
         }
         self.camera.position = self.player.eye();
         self.camera = self.camera.clone().rolled(self.player.roll());
+        let staged = motion.as_ref().and_then(|motion| self.place_headset(motion));
         if self.use_vehicle() {
             // That's all for this click.
         } else if self.survivor.is_on {
@@ -2104,7 +2358,8 @@ impl App {
         let daylight = self.world.daylight(self.camera.position);
         self.player_daylight += (daylight - self.player_daylight) * (1.0 - (-8.0 * dt).exp());
         let model = self.player.mesh(&self.camera, self.player_daylight);
-        let mut camera = self.view_camera();
+        // In a headset, it's always seen through the player's own eyes.
+        let mut camera = staged.as_ref().map_or_else(|| self.view_camera(), |(camera, _)| camera.clone());
         self.storms
             .update(&self.world, camera.position, self.time_of_day, dt);
         if self.menu.is_none()
@@ -2201,16 +2456,33 @@ impl App {
         if let Some(spirit) = &self.spirit {
             spirit.add_to(&mut animals, self.camera.yaw(), self.player_daylight);
         }
-        let is_first_person = self.view == View::Eyes && self.menu.is_none() && !self.is_dead();
+        if self.menu.is_none() {
+            self.workings.add_to(&mut animals, camera.position);
+        }
+        let is_first_person = (self.view == View::Eyes || staged.is_some()) && self.menu.is_none() && !self.is_dead();
         let mut particles = self.eruptions.particles(&camera);
         particles.extend(self.disasters.particles(&self.world, &camera));
         particles.extend(self.storms.particles(&self.world, &camera));
+        self.splashes.update(&self.world, dt);
+        particles.extend(self.splashes.particles(&camera));
         // Everything trembles a little while a volcano is at work, and more in an earthquake.
         let tremble = [41.0, 47.0, 37.0].map(|speed| (self.time * speed).sin() as f32);
         let shake = 0.05 * self.eruptions.shake(camera.position)
             + 0.11 * self.disasters.shake(camera.position);
-        camera.position += Vec3::from_array(tremble) * shake;
-        if is_first_person && self.ride.is_none() {
+        if let Some(rig) = self.vr.as_ref().filter(|_| staged.is_some()) {
+            // Shaking somebody's whole view would make them sick, so it's only heard.
+            for i in 0..2 {
+                if let Some(hand) = rig.hand(i) {
+                    self.player.add_real_hand(&mut animals, hand, self.player_daylight, i == 1);
+                }
+            }
+            if is_first_person && !self.is_inventory_open {
+                rig.add_marker(&mut animals, camera.position);
+            }
+        } else {
+            camera.position += Vec3::from_array(tremble) * shake;
+        }
+        if is_first_person && self.ride.is_none() && staged.is_none() {
             self.player.add_hand(&mut animals, &camera, self.player_daylight);
         }
         self.message.1 = (self.message.1 - dt).max(0.0);
@@ -2227,6 +2499,8 @@ impl App {
         let is_minimized = self.is_minimized();
         let size = self.renderer.as_ref().map_or(glam::UVec2::ONE, Renderer::size);
         let mut hud = Hud::new(size);
+        // Whatever tints everything. In a headset, that can't be on the panel.
+        let mut veil = Hud::new(size);
         if self.menu.is_none() {
             self.draw_names(&mut hud, &camera);
             let friends = self.peers().map(|peer| (peer.name.clone(), peer.position())).collect();
@@ -2256,25 +2530,27 @@ impl App {
         let Some(renderer) = &mut self.renderer else {
             return;
         };
-        renderer.set_player(&model, self.view != View::Eyes);
+        renderer.set_player(&model, self.view != View::Eyes && staged.is_none());
         renderer.set_animals(&animals);
         renderer.set_particles(&particles);
+        let tint = if staged.is_some() { &mut veil } else { &mut hud };
         if is_in_lava {
             let melt = Vec4::new(0.9, 0.16, 0.01, 0.9);
-            hud.rectangle(Vec2::ZERO, renderer.size().as_vec2(), melt);
+            tint.rectangle(Vec2::ZERO, renderer.size().as_vec2(), melt);
         }
         if self.flash > 0.01 {
             // Kept gentle, because a chain of explosions goes off in quick succession.
             let light = Vec4::new(1.0, 0.7, 0.4, self.flash * 0.3);
-            hud.rectangle(Vec2::ZERO, renderer.size().as_vec2(), light);
+            tint.rectangle(Vec2::ZERO, renderer.size().as_vec2(), light);
         }
         if self.pain > 0.02 {
-            hud.rectangle(Vec2::ZERO, hud.size(), Vec4::new(0.5, 0.0, 0.0, self.pain * 0.45));
+            tint.rectangle(Vec2::ZERO, tint.size(), Vec4::new(0.4, 0.0, 0.0, self.pain * 0.12));
+            tint.vignette(Vec4::new(0.45, 0.0, 0.0, self.pain * 0.9));
         }
         if let Some(text) = &dashboard {
             let (scale, bar) = Hotbar::layout(&hud);
             let width = Hud::text_width(scale, text);
-            let up = if self.survivor.is_on { 34.0 } else { 24.0 };
+            let up = self.hotbar.lift + if self.survivor.is_on { 34.0 } else { 24.0 };
             hud.text(Vec2::new((hud.size().x - width) * 0.5, bar.y - up * scale).round(), scale, text);
         }
         if let Some((_, progress)) = self.digging.filter(|_| !self.is_inventory_open) {
@@ -2282,8 +2558,8 @@ impl App {
             let scale = hud.scale();
             let size = Vec2::new(24.0, 2.0) * scale;
             let corner = (hud.size() * 0.5 + Vec2::new(-size.x * 0.5, 9.0 * scale)).round();
-            hud.rectangle(corner - scale, size + scale * 2.0, Vec4::new(0.0, 0.0, 0.0, 0.5));
-            hud.rectangle(corner, Vec2::new(size.x * progress.min(1.0), size.y), Vec4::ONE);
+            hud.rounded(corner - scale, size + scale * 2.0, 2.0 * scale, Vec4::new(0.0, 0.0, 0.0, 0.55));
+            hud.rounded(corner, Vec2::new(size.x * progress.min(1.0), size.y), scale, AMBER);
         }
         if self.menu.is_none() && self.shows_frame_rate && !self.frame_counter.text().is_empty() {
             let scale = hud.scale();
@@ -2325,7 +2601,11 @@ impl App {
         } else {
             let survivor = Some(&self.survivor).filter(|survivor| survivor.is_on);
             if self.screen.is_none() && self.workshop.is_none() && self.starmap.is_none() {
+                let has_air_bar = survivor.is_some_and(|survivor| survivor.life.breath < life::FULL);
+                self.hotbar.lift = self.workings.bar_rows(has_air_bar);
                 self.hotbar.draw_with(&mut hud, note, survivor);
+                let rows = survivor.is_some() as u32 + has_air_bar as u32;
+                self.workings.draw(&mut hud, life::BARS * rows as f32, feet + Vec3::Y * 0.9);
             }
             if self.message.1 > 0.0 {
                 let scale = hud.scale();
@@ -2338,18 +2618,20 @@ impl App {
                 self.chat.draw(&mut hud, &names);
             }
             if is_dead {
-                hud.rectangle(Vec2::ZERO, hud.size(), Vec4::new(0.05, 0.0, 0.0, 0.6));
+                let tint = if staged.is_some() { &mut veil } else { &mut hud };
+                tint.rectangle(Vec2::ZERO, tint.size(), Vec4::new(0.03, 0.0, 0.0, 0.6));
+                tint.vignette(Vec4::new(0.02, 0.0, 0.0, 0.95));
                 let scale = hud.scale();
-                for (text, size, down) in [
-                    ("YOU DIED", scale * 3.0, 0.36),
-                    (self.cause, scale, 0.46),
-                    ("CLICK TO COME BACK WITH ALL YOUR THINGS", scale, 0.5),
+                for (text, size, down, color) in [
+                    ("YOU DIED", scale * 3.6, 0.35, AMBER),
+                    (self.cause, scale * 1.2, 0.46, INK),
+                    ("CLICK TO COME BACK WITH ALL YOUR THINGS", scale, 0.51, FAINT),
                 ] {
                     let start = (hud.size().x - Hud::text_width(size, text)) * 0.5;
-                    hud.letters(Vec2::new(start, hud.size().y * down).round(), size, text, Vec4::ONE);
+                    hud.letters(Vec2::new(start, hud.size().y * down).round(), size, text, color);
                 }
             }
-            if !self.mouse_captured && !self.is_inventory_open && !is_dead {
+            if !self.mouse_captured && !self.is_inventory_open && !is_dead && staged.is_none() {
                 let scale = hud.scale();
                 let hint = "CLICK TO PLAY - ESC FOR YOUR WORLDS".to_string();
                 let invitation = if is_guest {
@@ -2364,26 +2646,41 @@ impl App {
                 }
             }
         }
-        renderer.set_hud(&hud.vertices);
+        if staged.is_some() {
+            if self.menu.is_some() || self.is_inventory_open {
+                // Where the hand points.
+                let scale = hud.scale();
+                hud.disc(self.mouse, scale * 2.4, Vec4::new(0.0, 0.0, 0.0, 0.7));
+                hud.disc(self.mouse, scale * 1.7, AMBER);
+            }
+            renderer.set_panel(&hud.vertices);
+            renderer.set_hud(&veil.vertices);
+        } else {
+            renderer.set_hud(&hud.vertices);
+        }
         // Water, fire and lava hurry along too.
-        for update in self.world.update(self.camera.position, dt * haste.min(MOST_HASTE)) {
+        for update in self.world.update(self.camera.position, dt * hurry.min(MOST_HASTE)) {
             match update {
                 MeshUpdate::Upload(pos, mesh) => renderer.upload_chunk(pos, &mesh),
                 MeshUpdate::Remove(pos) => renderer.remove_chunk(pos),
             }
         }
         // Keep drawing, except while minimised. Restoring the window starts it again.
-        if !is_minimized {
+        if !is_minimized || staged.is_some() {
             // A tornado brings its own dark clouds along.
             let mut weather = self.storms.conditions();
             self.disasters.dress(&self.world, camera.position, &mut weather);
-            renderer.render(&Moment {
+            let moment = Moment {
                 camera: &camera,
                 time: self.time as f32,
                 time_of_day: self.time_of_day,
                 underwater: self.world.is_underwater(camera.position),
                 weather,
-            });
+            };
+            match &staged {
+                Some((_, stage)) => renderer.render_stage(&moment, stage, is_minimized),
+                None => renderer.render(&moment),
+            }
             renderer.window().request_redraw();
         }
     }
@@ -2408,6 +2705,9 @@ impl ApplicationHandler for App {
         window.request_redraw();
         self.renderer = Some(renderer);
         self.sound = Some(Sound::new());
+        if std::env::args().any(|word| word == "--vr") {
+            self.toggle_headset();
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -2429,35 +2729,22 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(moved) => moved.y as f32 / PIXELS_PER_NOTCH,
                 };
-                if let Some(menu) = &mut self.menu {
-                    menu.scroll(notches);
-                } else if self.chat.is_open() {
-                    self.chat.scroll(notches);
-                } else if let Some(screen) = &mut self.screen {
-                    screen.scroll(notches);
-                } else if let (Some(shop), Some(renderer)) = (&mut self.workshop, &self.renderer) {
-                    if let Some(board) = self.world.board_at(shop.pos).filter(|_| notches != 0.0) {
-                        let by = notches.signum() as i16 * if self.is_shift_down { 10 } else { 1 };
-                        let board = shop.scroll(&board, &Hud::new(renderer.size()), self.mouse, by);
-                        self.rewire(board);
-                    }
-                } else if self.is_inventory_open && inventory::hidden_rows() > 0 {
-                    let row = self.inventory_row as f32 - notches.signum();
-                    self.inventory_row = row.clamp(0.0, inventory::hidden_rows() as f32) as usize;
-                } else {
-                    self.hotbar.scroll(notches);
-                    self.update_title();
-                }
+                self.scroll(notches);
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.mouse = Vec2::new(position.x as f32, position.y as f32);
+                let scale = self.renderer.as_ref().map_or(Vec2::ONE, Renderer::mouse_scale);
+                self.mouse = Vec2::new(position.x as f32, position.y as f32) * scale;
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     if key == KeyCode::ShiftLeft {
                         self.is_shift_down = event.state.is_pressed();
                     }
-                    if let Some(menu) = &mut self.menu {
+                    if key == KeyCode::F8 {
+                        if event.state.is_pressed() && !event.repeat {
+                            self.toggle_headset();
+                        }
+                    } else if let Some(menu) = &mut self.menu {
                         if event.state.is_pressed()
                             && let Some(choice) = menu.key(key, event.text.as_deref())
                         {
@@ -2521,13 +2808,24 @@ impl ApplicationHandler for App {
             && self.mouse_captured
             && !self.chat.is_open()
         {
+            let before = self.camera.yaw();
             self.controls.look(&mut self.camera, dx, dy);
+            // With a headset on, the mouse only turns the room.
+            if let Some(rig) = self.vr.as_mut().filter(|rig| rig.is_worn) {
+                rig.turn_by(self.camera.yaw() - before);
+            }
         }
     }
 
     /// Others can't go on without this player's computer, so the game doesn't stop while it's
     /// minimised.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.vr.is_some() && self.is_minimized() {
+            // The headset still needs its pictures, and it says itself when.
+            self.draw_frame();
+            event_loop.set_control_flow(ControlFlow::Poll);
+            return;
+        }
         let is_needed = self.host.is_some() || self.guest.is_some();
         if !is_needed || !self.is_minimized() {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -2665,6 +2963,36 @@ mod tests {
         run(&mut app, 1800);
         assert!(app.spirit.is_none() && !app.is_upended && app.camera.roll() == 0.0);
         assert!(app.player.position().y < highest && app.player.is_on_ground());
+    }
+
+    #[test]
+    fn a_basin_lifts_its_owner_and_lets_go_gently() {
+        use techniques::{Effect as Work, Rule, Technique, sample};
+        let (mut app, _) = survivor_in_the_air();
+        (app.menu, app.was_wet) = (None, false);
+        let basin = Technique { radius: 20.0, lasts: 5.0, ..sample(Work::Domain(Rule::Gravity)) };
+        app.workings = Workings::with(vec![basin], vec![], vec![]);
+        let start = app.player.position().y;
+        app.key_pressed(KeyCode::KeyQ);
+        let (mut highest, mut seconds) = (start, 0.0);
+        while seconds < 14.0 {
+            app.update_workings(DT);
+            app.feel_spirit(DT);
+            let world = &app.world;
+            app.player.update(&|pos| world.space(pos), &app.camera, Default::default(), DT);
+            let landing = app.player.take_landing();
+            assert!(app.cushion(landing).is_none(), "that landing hurt");
+            highest = highest.max(app.player.position().y);
+            seconds += DT;
+            assert_eq!(app.is_lifted, seconds < 4.99 || app.is_lifted && seconds < 5.1, "at {seconds} seconds");
+        }
+        println!("up from {start} to {highest}, and down to {}", app.player.position().y);
+        assert!((5.0..19.0).contains(&(highest - start)) && !app.falls_up() && app.player.is_on_ground());
+        // Progress is part of the world.
+        let saved = Save::decode(&app.to_save().encode()).unwrap();
+        assert!(saved.adepts.len() == 1 && saved.adepts[0].spent == 20.0);
+        app.enter_line("/strain");
+        assert!(app.chat.last().contains("SILT"), "{}", app.chat.last());
     }
 
     /// Someone in survival on a small stone platform high up, looking at a block ahead.

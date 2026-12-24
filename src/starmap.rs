@@ -6,7 +6,7 @@ use glam::{Vec2, Vec3, Vec4};
 
 use crate::{
     cosmos::{self, Address, Class, Dice, GALAXIES, Nature, STARS, Star},
-    hud::Hud,
+    hud::{AMBER, FAINT, Hud, INK, Look},
 };
 
 /// Sizes in units of a letter's pixels.
@@ -18,7 +18,6 @@ const ROW: Vec2 = Vec2::new(138.0, 13.0);
 const TRAVEL: Vec2 = Vec2::new(177.0, 166.0);
 const TRAVEL_SIZE: Vec2 = Vec2::new(138.0, 17.0);
 const ARROW: Vec2 = Vec2::new(13.0, 11.0);
-const GRAY: Vec4 = Vec4::new(0.45, 0.47, 0.55, 1.0);
 /// How close to a star the mouse has to be.
 const REACH: f32 = 6.0;
 
@@ -133,41 +132,43 @@ impl StarMap {
         let (scale, corner) = Self::layout(hud);
         let at = |place: Vec2| corner + place * scale;
         let pointed = self.spot(hud, mouse);
-        let border = Vec2::splat(scale);
-        hud.rectangle(Vec2::ZERO, hud.size(), Vec4::new(0.0, 0.0, 0.0, 0.45));
-        hud.rectangle(corner - border, PANEL * scale + border * 2.0, Vec4::new(0.24, 0.26, 0.42, 1.0));
-        hud.rectangle(corner, PANEL * scale, Vec4::new(0.016, 0.017, 0.032, 1.0));
-        hud.rectangle(at(SKY), SKY_SIZE * scale, Vec4::new(0.002, 0.002, 0.008, 1.0));
+        hud.dim(0.6);
+        hud.panel(corner, PANEL * scale, scale);
+        hud.rounded(at(SKY), SKY_SIZE * scale, 3.0 * scale, Vec4::new(0.0015, 0.0017, 0.005, 1.0));
+        hud.outline(at(SKY), SKY_SIZE * scale, 3.0 * scale, (scale * 0.4).max(1.0), FAINT.with_w(0.4));
 
         for (x, label, spot) in [(5.0, "<", Spot::Before), (SKY.x + SKY_SIZE.x - ARROW.x, ">", Spot::After)] {
-            let light = if pointed == spot { 0.2 } else { 0.08 };
-            hud.rectangle(at(Vec2::new(x, 3.0)), ARROW * scale, Vec4::new(light, light, light * 1.4, 1.0));
-            hud.letters(at(Vec2::new(x + 5.0, 6.0)), scale, label, Vec4::ONE);
+            hud.button(at(Vec2::new(x, 3.0)), ARROW * scale, scale, Look::Button, pointed == spot);
+            hud.letters(at(Vec2::new(x + 4.8, 6.0)), scale, label, INK);
         }
         let title = format!("{} - {} OF {GALAXIES}", cosmos::galaxy_name(self.seed, self.galaxy), self.galaxy + 1);
         let start = SKY.x + (SKY_SIZE.x - Hud::text_width(1.0, &title)) * 0.5;
-        hud.letters(at(Vec2::new(start, 6.0)), scale, &title, Vec4::ONE);
+        hud.letters(at(Vec2::new(start, 6.0)), scale, &title, INK);
 
         // The haze of the arms, in the colour of the galaxy.
         let hue = self.galaxy as f32 / GALAXIES as f32 * TAU;
         let tint = Vec3::new(0.7 + 0.3 * hue.cos(), 0.72 + 0.2 * (hue - 2.1).cos(), 0.85 + 0.15 * (hue + 2.1).cos());
+        // Clouds of gas first, so faint that only many together show up.
+        for &(place, light) in self.dust.iter().step_by(5) {
+            let spot = SKY + SKY_SIZE * (0.5 + 0.40 * place);
+            hud.glow(at(spot), 3.4 * scale, (tint * Vec3::new(0.7, 0.6, 1.0)).extend(light * 0.10));
+        }
         for &(place, light) in &self.dust {
             let spot = SKY + SKY_SIZE * (0.5 + 0.43 * place);
             if spot.cmpgt(SKY).all() && spot.cmplt(SKY + SKY_SIZE - 1.0).all() {
-                hud.rectangle(at(spot), border, tint.extend(light));
+                hud.disc(at(spot), scale * (0.25 + 0.45 * light), tint.extend(light));
             }
         }
         for (number, star) in (0..).zip(&self.stars) {
             let place = Self::star_place(star);
             let is_chosen = number == self.star;
             if is_chosen || pointed == Spot::Star(number) {
-                let color = if is_chosen { Vec4::ONE } else { GRAY };
-                hud.rectangle(at(place - 4.0), Vec2::splat(9.0) * scale, color);
-                hud.rectangle(at(place - 3.0), Vec2::splat(7.0) * scale, Vec4::new(0.0, 0.0, 0.01, 1.0));
+                let color = if is_chosen { AMBER } else { FAINT };
+                hud.outline(at(place - 4.5), Vec2::splat(9.0) * scale, 4.5 * scale, (scale * 0.6).max(1.0), color);
             }
             let has_life = star.planets.iter().any(|planet| planet.has_life);
             let half = if has_life { 1.5 } else { 1.0 };
-            hud.rectangle(at(place - half + 0.5), Vec2::splat(half * 2.0) * scale, (star.color * 0.85).extend(1.0));
+            hud.glow(at(place), half * scale, star.color.extend(1.0));
             if self.here.galaxy == self.galaxy && self.here.star == number {
                 hud.letters(at(place + Vec2::new(6.0, -2.0)), scale, "YOU", Vec4::new(0.4, 1.0, 0.5, 1.0));
             }
@@ -176,16 +177,28 @@ impl StarMap {
         let Some(star) = self.stars.get(self.star as usize) else {
             return;
         };
-        hud.letters(at(Vec2::new(LIST.x, 17.0)), scale, &star.name, Vec4::ONE);
+        hud.letters(at(Vec2::new(LIST.x, 17.0)), scale, &star.name, INK);
         hud.letters(at(Vec2::new(LIST.x, 25.0)), scale, star.kind, (star.color * 0.8).extend(1.0));
         for (i, planet) in star.planets.iter().enumerate() {
             let place = LIST + Vec2::Y * ROW.y * i as f32;
-            let light = if i == self.orbit { 0.14 } else if pointed == Spot::Planet(i) { 0.08 } else { 0.035 };
-            hud.rectangle(at(place), Vec2::new(ROW.x, ROW.y - 1.0) * scale, Vec4::new(light, light, light * 1.5, 1.0));
+            let look = if i == self.orbit { Look::Button } else { Look::Row };
+            let is_marked = i == self.orbit || pointed == Spot::Planet(i);
+            hud.button(at(place), Vec2::new(ROW.x, ROW.y - 1.0) * scale, scale, look, is_marked);
             let size = if planet.class == Class::Giant { 9.0 } else { 4.0 + 2.5 * planet.gravity.min(1.5) };
-            hud.rectangle(at(place + Vec2::new(8.0 - size * 0.5, 6.0 - size * 0.5)), Vec2::splat(size) * scale, color_of(planet));
+            // How much of it is sea, and how thick its air is.
+            let (sea, air) = match planet.class {
+                Class::Mild => (0.5, 0.9),
+                Class::Ocean => (0.72, 1.0),
+                Class::Desert => (0.0, 0.45),
+                Class::Frozen => (0.12, 0.35),
+                Class::Barren | Class::Molten => (0.0, 0.0),
+                Class::Giant => (0.0, 0.6),
+            };
+            let random = i as f32 * 2.7 + self.star as f32 * 1.3;
+            let shape = Vec4::new(random, sea, air, (planet.class == Class::Giant) as u32 as f32);
+            hud.globe(at(place + Vec2::new(8.5, 6.0)), size * 0.55 * scale, color_of(planet).truncate(), shape);
             let name = if planet.address == self.here { "YOU ARE HERE".to_string() } else { planet.class.name().to_string() };
-            hud.letters(at(place + Vec2::new(17.0, 4.0)), scale, &format!("{} {name}", i + 1), Vec4::ONE);
+            hud.letters(at(place + Vec2::new(17.0, 4.0)), scale, &format!("{} {name}", i + 1), INK);
             if planet.has_life {
                 hud.letters(at(place + Vec2::new(ROW.x - 19.0, 4.0)), scale, "LIFE", Vec4::new(0.3, 0.95, 0.35, 1.0));
             }
@@ -193,25 +206,21 @@ impl StarMap {
         if let Some(planet) = self.planet() {
             let top = LIST.y + ROW.y * 7.0 + 4.0;
             for (i, line) in planet.facts().iter().enumerate() {
-                hud.letters(at(Vec2::new(LIST.x, top + 9.0 * i as f32)), scale, line, GRAY);
+                hud.letters(at(Vec2::new(LIST.x, top + 9.0 * i as f32)), scale, line, FAINT);
             }
             let can_go = problem.is_none() && planet.class != Class::Giant && planet.address != self.here;
-            let color = match (can_go, pointed == Spot::Travel) {
-                (true, true) => Vec4::new(0.12, 0.42, 0.2, 1.0),
-                (true, false) => Vec4::new(0.06, 0.26, 0.12, 1.0),
-                _ => Vec4::new(0.05, 0.05, 0.07, 1.0),
-            };
-            hud.rectangle(at(TRAVEL), TRAVEL_SIZE * scale, color);
+            let look = if can_go { Look::Main } else { Look::Off };
+            hud.button(at(TRAVEL), TRAVEL_SIZE * scale, scale, look, pointed == Spot::Travel);
             let label = match () {
                 _ if planet.address == self.here => "YOU ARE HERE".to_string(),
                 _ if planet.class == Class::Giant => "NOTHING TO LAND ON".to_string(),
                 _ => format!("TRAVEL TO {}", planet.name()),
             };
             let start = (TRAVEL_SIZE.x - Hud::text_width(1.0, &label)) * 0.5;
-            hud.letters(at(TRAVEL + Vec2::new(start, 6.0)), scale, &label, if can_go { Vec4::ONE } else { GRAY });
+            hud.letters(at(TRAVEL + Vec2::new(start, 6.0)), scale, &label, if can_go { INK } else { FAINT });
         }
         let help = problem.unwrap_or("CLICK A STAR, THEN A PLANET - BIG DOTS HAVE LIFE - P CLOSES THIS");
-        hud.letters(at(Vec2::new(5.0, PANEL.y - 9.0)), scale, help, GRAY);
+        hud.letters(at(Vec2::new(5.0, PANEL.y - 9.0)), scale, help, FAINT);
     }
 }
 

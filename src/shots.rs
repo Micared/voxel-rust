@@ -2,7 +2,7 @@
 
 use glam::{Mat4, Vec3};
 
-use crate::{mesh::MeshData, mobs::Mobs, textures::Texture, world::World};
+use crate::{mesh::MeshData, mobs::Mobs, techniques::SLOWED, textures::Texture, world::World};
 
 pub const GRAVITY: f32 = 14.0;
 pub const ARROW_SPEED: f32 = 34.0;
@@ -37,6 +37,8 @@ pub enum Hit {
 #[derive(Default)]
 pub struct Shots {
     shots: Vec<Shot>,
+    /// Where time is slow, as the middle and radius of each place.
+    pub slow: Vec<(Vec3, f32)>,
 }
 
 impl Shots {
@@ -68,7 +70,10 @@ impl Shots {
         if dt <= 0.0 {
             return hits;
         }
+        let slow = &self.slow;
         self.shots.retain_mut(|shot| {
+            let is_slow = slow.iter().any(|(middle, radius)| middle.distance(shot.position) < *radius);
+            let dt = if is_slow { dt * SLOWED } else { dt };
             shot.age += dt;
             if shot.is_stuck {
                 return shot.age < STICKS;

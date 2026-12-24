@@ -1,6 +1,8 @@
 //! Puts everything you hear together. The short sounds come from the studio, and the ones that
 //! go on, such as wind and rain, are worked out while they play. Sounds get duller and later
-//! with distance, reach one ear before the other, and echo in caves and rooms.
+//! with distance, reach one ear before the other, and echo in caves and rooms. Everything that
+//! has a place in the world keeps it: turning the head or walking on changes how it sounds right
+//! away, and things that rush past change their pitch, simply because the way to the ears does.
 
 use std::{
     f32::consts::TAU,
@@ -28,8 +30,11 @@ use crate::{
 
 /// Blocks that sound travels in a second, so thunder comes after the flash.
 const SPEED_OF_SOUND: f32 = 343.0;
-/// Seconds that a sound from the side takes to get around the head.
-const AROUND_HEAD: f32 = 0.00062;
+/// Seconds that sound takes to cross half a head.
+const HALF_HEAD: f32 = 0.000255;
+/// Highest tones that get through the air right here, and those that get around to the far ear.
+const CLEAR: f32 = 19_000.0;
+const SHADED: f32 = 2_100.0;
 /// Thunder from further away than this rolls, without the sharp crack.
 const FAR_THUNDER: f32 = 320.0;
 /// Most short sounds at once. Any more would only be a blur.
@@ -40,18 +45,79 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(3);
 const PATIENCE: f32 = 0.6;
 const LOUDNESS: f32 = 0.8;
 
+/// Something that goes on making noise somewhere.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Source {
+    /// From 0 to 1, the way it's heard from here.
+    pub level: f32,
+    /// Where it is, seen from the player.
+    pub offset: Vec3,
+    /// From 0 for a single spot to 1 for something all around.
+    pub spread: f32,
+    /// How much of the way is through walls, from 0 to 1.
+    pub muffle: f32,
+}
+
+impl Source {
+    fn approach(&mut self, other: &Self, share: f32) {
+        if self.level < 0.002 {
+            // Nobody hears it move while it's silent.
+            *self = Self { level: self.level, ..*other };
+        }
+        self.level += (other.level.clamp(0.0, 1.0) - self.level) * share;
+        if other.level > 0.0 {
+            self.offset += (other.offset - self.offset) * share;
+            self.spread += (other.spread - self.spread) * share;
+            self.muffle += (other.muffle - self.muffle) * share;
+        }
+    }
+}
+
+/// Adds up lots of little noises, such as every burning block, to one that's somewhere among them.
+#[derive(Default)]
+pub struct Chorus {
+    level: f32,
+    pull: Vec3,
+    reach: f32,
+}
+
+impl Chorus {
+    /// `offset` is where it is from the player, and `level` how loud it is from there.
+    pub fn add(&mut self, offset: Vec3, level: f32) {
+        self.level += level;
+        self.pull += offset.normalize_or_zero() * level;
+        self.reach += offset.length() * level;
+    }
+
+    pub fn source(&self) -> Source {
+        if self.level <= 0.0 {
+            return Source::default();
+        }
+        // Noises on opposite sides pull against each other, and end up all around.
+        let lean = (self.pull.length() / self.level).min(1.0);
+        Source {
+            level: self.level.min(1.0),
+            offset: self.pull.normalize_or_zero() * self.reach / self.level,
+            spread: 1.0 - lean,
+            muffle: 0.0,
+        }
+    }
+}
+
 /// How loud each background sound is, from 0 to 1.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ambience {
     pub wind: f32,
+    /// Which way the wind blows. The ear on the windy side hears more of it.
+    pub wind_way: Vec3,
     pub rain: f32,
-    pub water: f32,
-    pub lava: f32,
-    pub fire: f32,
+    pub water: Source,
+    pub lava: Source,
+    pub fire: Source,
     pub rumble: f32,
     pub crickets: f32,
     /// The nearest engine, and how fast it turns.
-    pub engine: f32,
+    pub engine: Source,
     pub revs: f32,
     /// How dull everything gets, as it does under water.
     pub muffled: f32,
@@ -66,12 +132,8 @@ impl Ambience {
         let pairs = [
             (&mut self.wind, other.wind),
             (&mut self.rain, other.rain),
-            (&mut self.water, other.water),
-            (&mut self.lava, other.lava),
-            (&mut self.fire, other.fire),
             (&mut self.rumble, other.rumble),
             (&mut self.crickets, other.crickets),
-            (&mut self.engine, other.engine),
             (&mut self.revs, other.revs),
             (&mut self.muffled, other.muffled),
             (&mut self.walls, other.walls),
@@ -80,48 +142,155 @@ impl Ambience {
         for (level, target) in pairs {
             *level += (target.clamp(0.0, 1.0) - *level) * share;
         }
+        self.wind_way += (other.wind_way - self.wind_way) * share;
+        self.water.approach(&other.water, share);
+        self.lava.approach(&other.lava, share);
+        self.fire.approach(&other.fire, share);
+        self.engine.approach(&other.engine, share);
     }
 }
 
-/// How something sounds from where the player is.
-#[derive(Clone, Copy)]
+/// Where the player's head is, and which way it's turned.
+#[derive(Clone, Copy, Debug)]
+struct Listener {
+    position: Vec3,
+    right: Vec3,
+    forward: Vec3,
+}
+
+impl Listener {
+    fn new(camera: &Camera) -> Self {
+        Self { position: camera.position, right: camera.right(), forward: camera.forward() }
+    }
+
+    /// How something sounds that's at some offset from the head.
+    fn hear(&self, offset: Vec3, muffle: f32) -> Heard {
+        let distance = offset.length();
+        let way = offset / distance.max(0.001);
+        // Something right at the nose isn't on any side.
+        let focus = distance / (distance + 0.5);
+        let side = self.right.dot(way) * focus;
+        let ahead = self.forward.dot(way) * focus;
+        // The way round the head, along its curve.
+        let angle = side.abs().min(1.0).asin();
+        let detour = HALF_HEAD * (angle + angle.sin());
+        let through_air = CLEAR / (1.0 + distance / 55.0);
+        // Ears point forwards, so whatever is behind sounds a bit duller.
+        let behind = 1.0 - 0.5 * (-ahead).max(0.0);
+        let through_walls = 0.045f32.powf(muffle);
+        let ear = |toward: f32| {
+            let shade = (-toward).max(0.0);
+            let around = (SHADED / CLEAR).powf(shade * shade.sqrt());
+            Hearing {
+                level: (1.0 - 0.52 * shade) * (1.0 - 0.6 * muffle),
+                delay: distance / SPEED_OF_SOUND + if toward < 0.0 { detour } else { 0.0 },
+                cutoff: (through_air * behind * around * through_walls).max(90.0),
+            }
+        };
+        Heard { ears: [ear(-side), ear(side)], distance }
+    }
+}
+
+/// What gets to one ear.
+#[derive(Clone, Copy, Debug)]
+struct Hearing {
+    level: f32,
+    /// Seconds until it gets there.
+    delay: f32,
+    /// Tones above this get lost on the way.
+    cutoff: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Heard {
-    speed: f32,
-    /// Loudness for the left and right ear.
-    levels: [f32; 2],
-    /// Seconds until it gets to each ear.
-    delays: [f32; 2],
+    ears: [Hearing; 2],
     distance: f32,
 }
 
-enum Message {
-    Ambience(Ambience),
-    Mute(bool),
-    Play(Effect, Heard),
+/// Something short to play.
+#[derive(Clone, Copy, Debug)]
+struct Cue {
+    effect: Effect,
+    volume: f32,
+    speed: f32,
+    /// Where it is, how far away it's still about half as loud, and how much is in the way.
+    place: Option<(Vec3, f32, f32)>,
 }
 
+enum Message {
+    Ambience(Ambience, Listener),
+    Mute(bool),
+    Play(Cue),
+}
 fn noise(random: &mut u32) -> f32 {
     next_random(random) * 2.0 - 1.0
+}
+
+/// How much a filter that keeps the tones below `cutoff` moves with every sample.
+fn clarity(cutoff: f32, rate: f32) -> f32 {
+    1.0 - (-TAU * cutoff / rate).exp()
 }
 
 /// One short sound that is playing.
 struct Voice {
     samples: Arc<[f32]>,
-    /// Where each ear is in the samples. Before the start, it's still on its way.
-    positions: [f64; 2],
-    levels: [f32; 2],
+    cue: Cue,
     speed: f64,
-    /// How much of every change gets through the air. The rest is lost on the way.
-    clarity: f32,
-    dulled: [f32; 2],
+    /// Samples since it was made.
+    clock: f64,
+    /// What each ear gets right now, and where that's going.
+    now: [Hearing; 2],
+    goal: [Hearing; 2],
+    clarity: [f32; 2],
+    dulled: [[f32; 2]; 2],
     distance: f32,
 }
 
 impl Voice {
-    fn next(&mut self) -> [f32; 2] {
+    fn new(samples: Arc<[f32]>, cue: Cue, listener: &Listener, rate: f32) -> Self {
+        let mut voice = Self {
+            samples,
+            cue,
+            speed: f64::from(cue.speed),
+            clock: 0.0,
+            now: [Hearing { level: 0.0, delay: 0.0, cutoff: CLEAR }; 2],
+            goal: [Hearing { level: 0.0, delay: 0.0, cutoff: CLEAR }; 2],
+            clarity: [1.0; 2],
+            dulled: [[0.0; 2]; 2],
+            distance: 0.0,
+        };
+        voice.aim(listener, rate);
+        voice.now = voice.goal;
+        voice
+    }
+
+    /// Works out again how it gets to the ears, which may have moved.
+    fn aim(&mut self, listener: &Listener, rate: f32) {
+        let Some((at, reach, muffle)) = self.cue.place else {
+            self.goal = [Hearing { level: self.cue.volume, delay: 0.0, cutoff: CLEAR }; 2];
+            return;
+        };
+        let heard = listener.hear(at - listener.position, muffle);
+        let volume = self.cue.volume / (1.0 + (heard.distance / reach).powi(2));
+        self.distance = heard.distance;
+        for ear in 0..2 {
+            self.goal[ear] = Hearing { level: heard.ears[ear].level * volume, ..heard.ears[ear] };
+            // Nobody runs this fast. They must have been moved somewhere else.
+            if (self.goal[ear].delay - self.now[ear].delay).abs() > 0.1 {
+                self.now[ear].delay = self.goal[ear].delay;
+            }
+            self.clarity[ear] = clarity(self.goal[ear].cutoff, rate);
+        }
+    }
+
+    /// `glide` is how far it moves towards where it's going with every sample.
+    fn next(&mut self, rate: f32, glide: f32) -> [f32; 2] {
+        self.clock += 1.0;
         std::array::from_fn(|ear| {
-            let position = self.positions[ear];
-            self.positions[ear] += self.speed;
+            let (now, goal) = (&mut self.now[ear], &self.goal[ear]);
+            now.level += (goal.level - now.level) * glide;
+            now.delay += (goal.delay - now.delay) * glide;
+            let position = (self.clock - f64::from(now.delay * rate)) * self.speed;
             let sample = if position < 0.0 {
                 0.0
             } else {
@@ -129,16 +298,81 @@ impl Voice {
                 let at = |i: usize| self.samples.get(i).copied().unwrap_or(0.0);
                 at(i) + (at(i + 1) - at(i)) * position.fract() as f32
             };
-            self.dulled[ear] += (sample - self.dulled[ear]) * self.clarity;
-            self.dulled[ear] * self.levels[ear]
+            let [first, second] = &mut self.dulled[ear];
+            *first += (sample - *first) * self.clarity[ear];
+            *second += (*first - *second) * self.clarity[ear];
+            *second * now.level
         })
     }
 
-    fn is_over(&self) -> bool {
-        self.positions.iter().all(|position| *position > self.samples.len() as f64)
+    fn is_over(&self, rate: f32) -> bool {
+        let latest = self.now[0].delay.max(self.now[1].delay) * rate;
+        // Dull sounds take a moment longer to die away.
+        (self.clock - f64::from(latest)) * self.speed > self.samples.len() as f64 + 600.0
     }
 }
 
+/// Puts a sound that goes on and on where it belongs. Part of it comes straight from the spot,
+/// and the wider it's spread, the more it's simply all around.
+struct Panner {
+    /// The last few samples, to get to one ear later than to the other.
+    line: [f32; 256],
+    at: usize,
+    now: [Hearing; 2],
+    goal: [Hearing; 2],
+    clarity: [f32; 2],
+    dulled: [[f32; 2]; 2],
+    spread: f32,
+}
+
+impl Panner {
+    fn new() -> Self {
+        let silent = Hearing { level: 0.0, delay: 0.0, cutoff: CLEAR };
+        Self {
+            line: [0.0; 256],
+            at: 0,
+            now: [silent; 2],
+            goal: [silent; 2],
+            clarity: [1.0; 2],
+            dulled: [[0.0; 2]; 2],
+            spread: 1.0,
+        }
+    }
+
+    fn aim(&mut self, source: &Source, listener: &Listener, rate: f32) {
+        let heard = listener.hear(source.offset, source.muffle);
+        let first = heard.ears[0].delay.min(heard.ears[1].delay);
+        self.spread = source.spread.clamp(0.0, 1.0);
+        for ear in 0..2 {
+            // Only the difference between the ears matters for something that never ends.
+            self.goal[ear] = Hearing { delay: heard.ears[ear].delay - first, ..heard.ears[ear] };
+            self.clarity[ear] = clarity(self.goal[ear].cutoff, rate);
+        }
+    }
+
+    fn next(&mut self, own: [f32; 2], rate: f32, glide: f32) -> [f32; 2] {
+        self.at = (self.at + 1) % self.line.len();
+        self.line[self.at] = own[0];
+        let wide = self.spread;
+        // Both parts together stay about as loud, whatever their shares are.
+        let total = 1.0 / (wide * wide + (1.0 - wide) * (1.0 - wide)).sqrt();
+        std::array::from_fn(|ear| {
+            let (now, goal) = (&mut self.now[ear], &self.goal[ear]);
+            now.level += (goal.level - now.level) * glide;
+            now.delay += (goal.delay - now.delay) * glide;
+            let back = (now.delay * rate).clamp(0.0, 250.0);
+            let at = |back: usize| self.line[(self.at + self.line.len() - back) % self.line.len()];
+            let i = back as usize;
+            let spot = at(i) + (at(i + 1) - at(i)) * back.fract();
+            // What's all around still sounds a bit louder on the side where most of it is.
+            let mixed = (spot * (1.0 - wide) + own[ear] * wide) * total * (now.level + (1.0 - now.level) * 0.5 * wide);
+            let [first, second] = &mut self.dulled[ear];
+            *first += (mixed - *first) * self.clarity[ear];
+            *second += (*first - *second) * self.clarity[ear];
+            *second
+        })
+    }
+}
 /// A level that wanders about by itself, so that nothing in nature sounds like a machine.
 #[derive(Clone, Copy, Default)]
 struct Drift {
@@ -232,6 +466,9 @@ impl Bubble {
 #[derive(Clone, Copy)]
 struct Cricket {
     pitch: f32,
+    /// Which way it is from the player, and how loud.
+    way: Vec3,
+    loudness: f32,
     levels: [f32; 2],
     turn: f32,
     /// Seconds since this chirp began, and until the next one.
@@ -240,8 +477,9 @@ struct Cricket {
 }
 
 impl Cricket {
-    fn new(pitch: f32, levels: [f32; 2]) -> Self {
-        Self { pitch, levels, turn: 0.0, age: 0.0, wait: pitch / 4000.0 }
+    fn new(pitch: f32, angle: f32, loudness: f32) -> Self {
+        let way = Vec3::new(angle.cos(), -0.1, angle.sin());
+        Self { pitch, way, loudness, levels: [loudness; 2], turn: 0.0, age: 0.0, wait: pitch / 4000.0 }
     }
 
     fn next(&mut self, step: f32, random: &mut u32) -> f32 {
@@ -312,16 +550,18 @@ struct Ear {
 }
 
 impl Ear {
-    /// The next sample of every background sound together.
-    fn next(&mut self, now: &Ambience, step: f32, rate: f32, random: &mut u32) -> f32 {
+    /// The next sample of the weather, which is everywhere, and then of water, lava, fire and
+    /// engines, which each have a place. `windward` is how much this ear is turned to the wind.
+    fn next(&mut self, now: &Ambience, windward: f32, step: f32, rate: f32, random: &mut u32) -> (f32, [f32; 4]) {
         let n = noise(random);
         let pink = self.pink.next(n);
         let mut sound = 0.0;
+        let mut placed = [0.0; 4];
         // Walls keep the high part of the weather out.
         let outdoors = 1.0 - 0.85 * now.walls;
         if now.wind > 0.001 {
             let gust = self.gust.next(1.6 - 0.8 * now.wind, step, random);
-            let force = now.wind * (0.45 + 0.9 * gust);
+            let force = now.wind * (0.45 + 0.9 * gust) * (1.0 + 0.3 * windward);
             sound += self.roar.low(pink, 110.0 + 330.0 * force, rate) * 1.1 * force.powf(1.6);
             let pitch = (330.0 + 900.0 * force) * (0.4 + 0.6 * outdoors);
             sound += self.rush.middle(pink, pitch, 0.9, rate) * 0.8 * force.powf(1.7);
@@ -350,10 +590,11 @@ impl Ear {
             }
             sound += self.plops.next(step) * 0.05 * now.rain;
         }
-        if now.water > 0.001 {
+        if now.water.level > 0.001 {
+            let mut sound = 0.0;
             let swell = self.swell.next(1.9, step, random);
             let lap = 0.45 + 0.9 * swell;
-            sound += self.stream.middle(pink, 420.0 + 700.0 * swell, 0.5, rate) * 0.55 * lap * now.water;
+            sound += self.stream.middle(pink, 420.0 + 700.0 * swell, 0.5, rate) * 0.55 * lap;
             for bubble in &mut self.bubbles {
                 if next_random(random) < step * (2.0 + 7.0 * swell) {
                     let pitch = 260.0 * 7.0f32.powf(next_random(random));
@@ -361,29 +602,31 @@ impl Ear {
                     let level = (0.2 + next_random(random).powi(2)) * (500.0 / pitch).sqrt();
                     bubble.start(level, pitch, fade, fade * 0.25 * next_random(random));
                 }
-                sound += bubble.next(step) * 0.085 * now.water;
+                sound += bubble.next(step) * 0.085;
             }
+            placed[0] = sound * now.water.level;
         }
-        if now.lava > 0.001 {
-            sound += self.magma.low(pink, 95.0, rate) * 0.6 * now.lava;
+        if now.lava.level > 0.001 {
+            let mut sound = self.magma.low(pink, 95.0, rate) * 0.6;
             for blob in &mut self.blobs {
                 if next_random(random) < step * 0.9 {
                     // Thick and slow, so each one goes "glorp".
                     let pitch = 48.0 + 75.0 * next_random(random);
                     blob.start(0.5 + 0.5 * next_random(random), pitch, 7.0, 3.0 + 4.0 * next_random(random));
                 }
-                sound += blob.next(step) * 0.2 * now.lava;
+                sound += blob.next(step) * 0.2;
             }
             if next_random(random) < step * 5.0 {
                 let pitch = 1200.0 + 2600.0 * next_random(random);
                 self.crust.start(next_random(random).powi(3), pitch, 240.0);
             }
-            sound += self.crust.next(n, step, rate) * 0.5 * now.lava;
+            sound += self.crust.next(n, step, rate) * 0.5;
+            placed[1] = sound * now.lava.level;
         }
-        if now.fire > 0.001 {
+        if now.fire.level > 0.001 {
             let flicker = self.flicker.next(0.13, step, random);
-            sound += self.flames[0].low(pink, 130.0 + 260.0 * flicker, rate) * (0.2 + 0.6 * flicker) * now.fire;
-            sound += self.flames[1].high(n, 4200.0, rate) * 0.012 * (0.4 + flicker) * now.fire;
+            let mut sound = self.flames[0].low(pink, 130.0 + 260.0 * flicker, rate) * (0.2 + 0.6 * flicker);
+            sound += self.flames[1].high(n, 4200.0, rate) * 0.012 * (0.4 + flicker);
             for crackle in &mut self.crackles {
                 if next_random(random) < step * 5.5 {
                     // Mostly little ticks, and now and then a big pop.
@@ -391,8 +634,9 @@ impl Ear {
                     let pitch = 4200.0 - 3300.0 * size + 900.0 * noise(random);
                     crackle.start(0.12 + 1.1 * size, pitch.max(500.0), 420.0 - 280.0 * size);
                 }
-                sound += crackle.next(n, step, rate) * 1.2 * now.fire;
+                sound += crackle.next(n, step, rate) * 1.2;
             }
+            placed[2] = sound * now.fire.level;
         }
         if now.rumble > 0.001 {
             let heave = self.heave.next(0.22, step, random);
@@ -400,10 +644,10 @@ impl Ear {
             let rattle = self.quake[1].middle(pink, 135.0, 1.4, rate) * 0.9;
             sound += (deep + rattle * heave) * (0.3 + 0.7 * heave) * now.rumble;
         }
-        if now.engine > 0.001 {
-            sound += self.motor.next(now.revs, n, step, rate) * 0.5 * now.engine;
+        if now.engine.level > 0.001 {
+            placed[3] = self.motor.next(now.revs, n, step, rate) * 0.5 * now.engine.level;
         }
-        sound
+        (sound, placed)
     }
 }
 
@@ -459,7 +703,12 @@ struct Mixer {
     /// Seconds since the game last said anything.
     silence: f32,
     ears: [Ear; 2],
-    crickets: [Cricket; 3],
+    listener: Listener,
+    /// For water, lava, fire and engines.
+    panners: [Panner; 4],
+    /// How much each ear is turned to the wind, from -1 to 1.
+    windward: [f32; 2],
+    crickets: [Cricket; 5],
     echo: Echo,
     /// What each pair of walls gives back in the current room.
     keeps: [f32; 8],
@@ -484,10 +733,15 @@ impl Mixer {
             is_muted: false,
             silence: 0.0,
             ears: Default::default(),
+            listener: Listener { position: Vec3::ZERO, right: Vec3::X, forward: Vec3::NEG_Z },
+            panners: std::array::from_fn(|_| Panner::new()),
+            windward: [0.0; 2],
             crickets: [
-                Cricket::new(4350.0, [0.9, 0.35]),
-                Cricket::new(4710.0, [0.25, 0.7]),
-                Cricket::new(3980.0, [0.3, 0.22]),
+                Cricket::new(4350.0, 0.4, 0.9),
+                Cricket::new(4710.0, 2.3, 0.7),
+                Cricket::new(3980.0, 4.0, 0.35),
+                Cricket::new(4530.0, 5.2, 0.5),
+                Cricket::new(4120.0, 1.3, 0.25),
             ],
             echo: Echo::new(rate),
             keeps: [0.0; 8],
@@ -495,43 +749,47 @@ impl Mixer {
         }
     }
 
-    fn start(&mut self, effect: Effect, heard: Heard) {
+    fn start(&mut self, cue: Cue) {
         if self.voices.len() >= MAX_VOICES {
             return;
         }
-        let (takes, last) = &mut self.bank[effect as usize];
+        let (takes, last) = &mut self.bank[cue.effect as usize];
         // Any take but the one from last time.
         let others = takes.len() - 1;
         let skip = 1 + ((next_random(&mut self.random) * others as f32) as usize).min(others - 1);
         *last = (*last + skip) % takes.len();
-        let speed = f64::from(heard.speed);
-        let cutoff = 20_000.0 / (1.0 + heard.distance / 55.0);
-        self.voices.push(Voice {
-            samples: takes[*last].clone(),
-            positions: heard.delays.map(|delay| -f64::from(delay * self.rate) * speed),
-            levels: heard.levels,
-            speed,
-            clarity: 1.0 - (-TAU * cutoff / self.rate).exp(),
-            dulled: [0.0; 2],
-            distance: heard.distance,
-        });
+        self.voices.push(Voice::new(takes[*last].clone(), cue, &self.listener, self.rate));
     }
 
     fn listen(&mut self) {
         while let Ok(message) = self.receiver.try_recv() {
             match message {
-                Message::Ambience(ambience) => {
+                Message::Ambience(ambience, listener) => {
                     self.wanted = ambience;
+                    self.listener = listener;
                     self.silence = 0.0;
                 }
                 Message::Mute(is_muted) => self.is_muted = is_muted,
-                Message::Play(effect, heard) => self.start(effect, heard),
+                Message::Play(cue) => self.start(cue),
             }
         }
-        if self.silence > PATIENCE {
+        for voice in &mut self.voices {
+            voice.aim(&self.listener, self.rate);
+        }
+        let sources = [self.now.water, self.now.lava, self.now.fire, self.now.engine];
+        for (panner, source) in self.panners.iter_mut().zip(&sources) {
+            panner.aim(source, &self.listener, self.rate);
+        }
+        let lee = self.listener.right.dot(self.now.wind_way.normalize_or_zero());
+        self.windward = [lee, -lee];
+        for cricket in &mut self.crickets {
+            let heard = self.listener.hear(cricket.way * 7.0, 0.0);
+            cricket.levels = heard.ears.map(|ear| ear.level * cricket.loudness);
+        }        if self.silence > PATIENCE {
             self.wanted = Ambience::default();
         }
-        self.voices.retain(|voice| !voice.is_over());
+        let rate = self.rate;
+        self.voices.retain(|voice| !voice.is_over(rate));
         // Big caves ring for seconds, and little huts hardly at all.
         let seconds = 0.18 + 2.6 * self.now.room;
         self.keeps = Echo::TIMES.map(|time| 0.001f32.powf(time / seconds));
@@ -547,10 +805,12 @@ impl Mixer {
 
         let mut out = [0.0; 2];
         let mut sent = [0.0; 2];
+        // Fast enough to follow a turning head, and slow enough not to crackle.
+        let glide = (step * 28.0).min(1.0);
         // Outside there's only a trace of an echo, from the ground.
         let share = 0.02 + 0.3 * self.now.walls;
         for voice in &mut self.voices {
-            let heard = voice.next();
+            let heard = voice.next(self.rate, glide);
             // Far away sounds arrive mostly by way of the walls.
             let share = share * (1.0 + (voice.distance / 12.0).min(1.5));
             for ear in 0..2 {
@@ -567,15 +827,29 @@ impl Mixer {
                 }
             }
         }
+        let mut placed = [[0.0; 2]; 4];
+        let mut weather = [0.0; 2];
         for (i, ear) in self.ears.iter_mut().enumerate() {
-            let total = out[i] + echo[i] + ear.next(&self.now, step, self.rate, &mut self.random);
+            let (sound, own) = ear.next(&self.now, self.windward[i], step, self.rate, &mut self.random);
+            weather[i] = sound;
+            for (source, sample) in placed.iter_mut().zip(own) {
+                source[i] = sample;
+            }
+        }
+        for (panner, own) in self.panners.iter_mut().zip(placed) {
+            let heard = panner.next(own, self.rate, glide);
+            for ear in 0..2 {
+                out[ear] += heard[ear];
+            }
+        }
+        for (i, ear) in self.ears.iter_mut().enumerate() {
+            let total = out[i] + echo[i] + weather[i];
             // Water swallows everything but the lowest sounds.
             let dull = ear.muffle.low(total, 420.0, self.rate);
             out[i] = ((total + (dull - total) * self.now.muffled) * self.volume).tanh();
         }
         out
     }
-
     fn fill<T: SizedSample + FromSample<f32>>(&mut self, data: &mut [T], channels: usize) {
         self.listen();
         for frame in data.chunks_mut(channels) {
@@ -647,29 +921,22 @@ impl Sound {
     }
 
     /// Call once per frame.
-    pub fn set_ambience(&mut self, ambience: Ambience) {
+    pub fn set_ambience(&mut self, ambience: Ambience, ears: &Camera) {
         self.check();
-        self.send(Message::Ambience(ambience));
+        self.send(Message::Ambience(ambience, Listener::new(ears)));
     }
 
     /// Plays something right here. No two times sound quite the same.
     pub fn play(&mut self, effect: Effect, volume: f32, speed: f32) {
-        let heard = Heard {
-            speed: speed * (0.96 + 0.08 * next_random(&mut self.random)),
-            levels: [volume; 2],
-            delays: [0.0; 2],
-            distance: 0.0,
-        };
-        self.send(Message::Play(effect, heard));
+        let speed = speed * (0.96 + 0.08 * next_random(&mut self.random));
+        self.send(Message::Play(Cue { effect, volume, speed, place: None }));
     }
 
     /// Plays something somewhere in the world. `reach` is how far away it's still about half
-    /// as loud, in blocks.
-    pub fn play_at(&mut self, effect: Effect, volume: f32, reach: f32, at: Vec3, ears: &Camera) {
-        let away = at - ears.position;
-        let distance = away.length();
-        let volume = volume / (1.0 + (distance / reach).powi(2));
-        if volume < 0.004 {
+    /// as loud, in blocks, and `muffle` how much is in the way, from 0 to 1.
+    pub fn play_at(&mut self, effect: Effect, volume: f32, reach: f32, at: Vec3, muffle: f32, ears: &Camera) {
+        let distance = at.distance(ears.position);
+        if volume / (1.0 + (distance / reach).powi(2)) < 0.004 {
             return;
         }
         let effect = if effect == Effect::Thunder && distance > FAR_THUNDER {
@@ -677,22 +944,8 @@ impl Sound {
         } else {
             effect
         };
-        // It gets to the ear on its side first, and a bit louder.
-        let side = ears.right().dot(away / distance.max(1.0));
-        let delay = distance / SPEED_OF_SOUND;
-        let heard = Heard {
-            speed: 0.96 + 0.08 * next_random(&mut self.random),
-            levels: [
-                volume * (1.0 - 0.65 * side).min(1.0),
-                volume * (1.0 + 0.65 * side).min(1.0),
-            ],
-            delays: [
-                delay + AROUND_HEAD * side.max(0.0),
-                delay + AROUND_HEAD * (-side).max(0.0),
-            ],
-            distance,
-        };
-        self.send(Message::Play(effect, heard));
+        let speed = 0.96 + 0.08 * next_random(&mut self.random);
+        self.send(Message::Play(Cue { effect, volume, speed, place: Some((at, reach, muffle)) }));
     }
 }
 type Problem = Box<dyn std::error::Error>;
@@ -750,15 +1003,17 @@ mod tests {
     #[test]
     fn backgrounds_play_together_and_fade_when_the_game_stops() {
         let quiet = Ambience::default();
+        let near = |level: f32| Source { level, offset: Vec3::new(1.0, 0.0, -2.0), spread: 0.3, muffle: 0.0 };
+        let ears = Listener { position: Vec3::ZERO, right: Vec3::X, forward: Vec3::NEG_Z };
         let everything = Ambience {
             wind: 1.0,
             rain: 1.0,
-            water: 1.0,
-            lava: 1.0,
-            fire: 1.0,
+            water: near(1.0),
+            lava: near(1.0),
+            fire: near(1.0),
             rumble: 1.0,
             crickets: 1.0,
-            engine: 1.0,
+            engine: near(1.0),
             revs: 1.0,
             ..quiet
         };
@@ -766,13 +1021,13 @@ mod tests {
             ("breeze", Ambience { wind: 0.2, ..quiet }),
             ("wind", Ambience { wind: 1.0, ..quiet }),
             ("rain", Ambience { rain: 1.0, ..quiet }),
-            ("water", Ambience { water: 1.0, ..quiet }),
-            ("lava", Ambience { lava: 1.0, ..quiet }),
-            ("fire", Ambience { fire: 1.0, ..quiet }),
+            ("water", Ambience { water: near(1.0), ..quiet }),
+            ("lava", Ambience { lava: near(1.0), ..quiet }),
+            ("fire", Ambience { fire: near(1.0), ..quiet }),
             ("rumble", Ambience { rumble: 1.0, ..quiet }),
             ("crickets", Ambience { crickets: 1.0, ..quiet }),
-            ("engine idling", Ambience { engine: 0.5, ..quiet }),
-            ("engine racing", Ambience { engine: 0.8, revs: 1.0, ..quiet }),
+            ("engine idling", Ambience { engine: near(0.5), ..quiet }),
+            ("engine racing", Ambience { engine: near(0.8), revs: 1.0, ..quiet }),
             ("everything", everything),
         ];
         let (sender, receiver) = mpsc::channel();
@@ -784,7 +1039,7 @@ mod tests {
                 let mut heard = Vec::new();
                 for _ in 0..(seconds * 100.0) as u32 {
                     if talks {
-                        sender.send(Message::Ambience(ambience)).unwrap();
+                        sender.send(Message::Ambience(ambience, ears)).unwrap();
                     }
                     let mut data = [0.0f32; 960];
                     mixer.fill(&mut data, 2);
@@ -805,49 +1060,121 @@ mod tests {
         }
     }
 
-    /// Loudness of what each ear hears after something plays, one tenth of a second at a time.
-    fn listen_to(effect: Effect, heard: Heard, ambience: Ambience) -> Vec<[f32; 2]> {
+    const AHEAD: Listener = Listener { position: Vec3::ZERO, right: Vec3::X, forward: Vec3::NEG_Z };
+
+    /// Loudness of what each ear hears after something plays, one tenth of a second at a time,
+    /// and how much of that is high tones. `head` is where the listener is at each moment.
+    fn listen_to(cue: Option<Cue>, ambience: Ambience, head: impl Fn(usize) -> Listener) -> Vec<([f32; 2], [f32; 2])> {
         let (sender, receiver) = mpsc::channel();
         let mut mixer = Mixer::new(RATE, receiver);
         (mixer.wanted, mixer.now) = (ambience, ambience);
-        sender.send(Message::Play(effect, heard)).unwrap();
+        sender.send(Message::Ambience(ambience, head(0))).unwrap();
+        if let Some(cue) = cue {
+            sender.send(Message::Play(cue)).unwrap();
+        }
         (0..20)
-            .map(|_| {
-                sender.send(Message::Ambience(ambience)).unwrap();
+            .map(|i| {
+                sender.send(Message::Ambience(ambience, head(i))).unwrap();
                 let mut data = [0.0f32; 9600];
-                mixer.fill(&mut data, 2);
-                [0, 1].map(|ear| level(&data.iter().skip(ear).step_by(2).copied().collect::<Vec<_>>()))
+                for part in data.chunks_mut(960) {
+                    mixer.fill(part, 2);
+                }
+                let one = |ear: usize| data.iter().skip(ear).step_by(2).copied().collect::<Vec<_>>();
+                let high = |ear: usize| {
+                    let steps: Vec<f32> = one(ear).windows(2).map(|pair| pair[1] - pair[0]).collect();
+                    level(&steps) / level(&one(ear)).max(1e-9)
+                };
+                ([level(&one(0)), level(&one(1))], [high(0), high(1)])
             })
             .collect()
     }
 
+    fn cue(effect: Effect, at: Option<Vec3>, muffle: f32) -> Option<Cue> {
+        Some(Cue { effect, volume: 0.5, speed: 1.0, place: at.map(|at| (at, 200.0, muffle)) })
+    }
+
     #[test]
     fn caves_echo_and_open_land_does_not() {
-        let heard = Heard {
-            speed: 1.0,
-            levels: [0.5; 2],
-            delays: [0.0; 2],
-            distance: 0.0,
-        };
-        let outside = listen_to(Effect::Stone, heard, Ambience::default());
-        let cave = listen_to(Effect::Stone, heard, Ambience { walls: 1.0, room: 0.8, ..Default::default() });
-        let hut = listen_to(Effect::Stone, heard, Ambience { walls: 1.0, room: 0.08, ..Default::default() });
-        println!("after 0.8 s: outside {:?}, hut {:?}, cave {:?}", outside[8], hut[8], cave[8]);
-        assert!(cave[8][0] > 0.001 && cave[8][0] > 10.0 * outside[8][0] && cave[8][0] > 5.0 * hut[8][0]);
-        assert!(cave[0][0] < 2.0 * outside[0][0]);
-        assert!(cave[19][0] < 0.25 * cave[5][0]);
+        let stone = || cue(Effect::Stone, None, 0.0);
+        let outside = listen_to(stone(), Ambience::default(), |_| AHEAD);
+        let cave = listen_to(stone(), Ambience { walls: 1.0, room: 0.8, ..Default::default() }, |_| AHEAD);
+        let hut = listen_to(stone(), Ambience { walls: 1.0, room: 0.08, ..Default::default() }, |_| AHEAD);
+        let at = |heard: &[([f32; 2], [f32; 2])], i: usize| heard[i].0[0];
+        println!("after 0.8 s: outside {}, hut {}, cave {}", at(&outside, 8), at(&hut, 8), at(&cave, 8));
+        assert!(at(&cave, 8) > 0.001 && at(&cave, 8) > 10.0 * at(&outside, 8) && at(&cave, 8) > 5.0 * at(&hut, 8));
+        assert!(at(&cave, 0) < 2.0 * at(&outside, 0));
+        assert!(at(&cave, 19) < 0.25 * at(&cave, 5));
     }
 
     #[test]
     fn far_sounds_come_later_and_from_the_right_side() {
-        let heard = Heard {
-            speed: 1.0,
-            levels: [0.2, 0.5],
-            delays: [0.5006, 0.5],
-            distance: 171.5,
+        let moments = listen_to(cue(Effect::Explosion, Some(Vec3::X * 171.5), 0.0), Ambience::default(), |_| AHEAD);
+        assert!(moments[..5].iter().all(|(levels, _)| levels.iter().all(|level| *level < 1e-6)));
+        let (levels, _) = moments[5];
+        assert!(levels[1] > 1.6 * levels[0] && levels[0] > 0.003, "{levels:?}");
+    }
+
+    #[test]
+    fn sounds_stay_where_they_are_when_the_head_turns() {
+        // It starts out on the right, and then the player turns round.
+        let turned = Listener { right: Vec3::NEG_X, forward: Vec3::Z, ..AHEAD };
+        let heard = listen_to(
+            cue(Effect::Thunder, Some(Vec3::X * 20.0), 0.0),
+            Ambience::default(),
+            |i| if i < 6 { AHEAD } else { turned },
+        );
+        let (before, after) = (heard[4].0, heard[9].0);
+        println!("before turning {before:?}, after {after:?}");
+        assert!(before[1] > 1.4 * before[0] && after[0] > 1.4 * after[1]);
+
+        // The same for a stream that never ends.
+        let water = Source { level: 1.0, offset: Vec3::X * 6.0, spread: 0.1, muffle: 0.0 };
+        let stream = Ambience { water, ..Default::default() };
+        let heard = listen_to(None, stream, |i| if i < 10 { AHEAD } else { turned });
+        let total = |moments: &[([f32; 2], [f32; 2])], ear: usize| moments.iter().map(|(levels, _)| levels[ear]).sum::<f32>();
+        assert!(total(&heard[4..10], 1) > 1.3 * total(&heard[4..10], 0));
+        assert!(total(&heard[12..], 0) > 1.3 * total(&heard[12..], 1));
+        // All around, there's hardly any side to it.
+        let lake = Ambience { water: Source { spread: 1.0, offset: Vec3::ZERO, ..water }, ..Default::default() };
+        let heard = listen_to(None, lake, |_| AHEAD);
+        let share = total(&heard[4..], 0) / total(&heard[4..], 1);
+        // It still laps louder on one side for a moment, and then on the other.
+        assert!((0.45..2.2).contains(&share), "{share}");
+    }
+
+    #[test]
+    fn walls_and_the_head_take_away_high_tones() {
+        let at = Some(Vec3::new(8.0, 0.0, 0.0));
+        let open = listen_to(cue(Effect::Glass, at, 0.0), Ambience::default(), |_| AHEAD)[0];
+        let walled = listen_to(cue(Effect::Glass, at, 1.0), Ambience::default(), |_| AHEAD)[0];
+        println!("open {open:?}, behind a wall {walled:?}");
+        assert!(walled.0[1] < 0.5 * open.0[1] && walled.1[1] < 0.6 * open.1[1]);
+        // The ear on the far side is in the shadow of the head.
+        assert!(open.1[0] < 0.9 * open.1[1]);
+        // Something behind sounds duller than the same thing in front.
+        let front = listen_to(cue(Effect::Glass, Some(Vec3::Z * -8.0), 0.0), Ambience::default(), |_| AHEAD)[0];
+        let back = listen_to(cue(Effect::Glass, Some(Vec3::Z * 8.0), 0.0), Ambience::default(), |_| AHEAD)[0];
+        assert!(back.1[0] < front.1[0]);
+    }
+
+    #[test]
+    fn things_that_come_closer_sound_higher() {
+        // Counts how often a steady tone goes up through zero while the listener runs along.
+        let rising = |speed: f32| {
+            let samples: Vec<f32> = (0..96_000).map(|i| (TAU * 500.0 * i as f32 / RATE).sin()).collect();
+            let cue = cue(Effect::Click, Some(Vec3::X * 100.0), 0.0).unwrap();
+            let mut voice = Voice::new(samples.into(), cue, &AHEAD, RATE);
+            let mut heard = Vec::new();
+            for i in 0..100 {
+                let position = Vec3::X * speed * i as f32 * 0.01;
+                voice.aim(&Listener { position, ..AHEAD }, RATE);
+                heard.extend((0..480).map(|_| voice.next(RATE, 28.0 / RATE)[1]));
+            }
+            heard[24_000..].windows(2).filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0).count()
         };
-        let moments = listen_to(Effect::Explosion, heard, Ambience::default());
-        assert!(moments[..5].iter().flatten().all(|level| *level < 1e-6));
-        assert!(moments[5][1] > 2.0 * moments[5][0] && moments[5][0] > 0.01);
+        let (still, coming, leaving) = (rising(0.0), rising(34.3), rising(-34.3));
+        println!("waves: still {still}, coming {coming}, leaving {leaving}");
+        assert!((245..256).contains(&still));
+        assert!((270..281).contains(&coming) && (220..231).contains(&leaving));
     }
 }

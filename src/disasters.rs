@@ -794,6 +794,14 @@ impl Disasters {
         }
     }
 
+    /// Which way it is from a point, along the ground.
+    pub fn way(&self, point: Vec3) -> Vec3 {
+        self.sight().map_or(Vec3::ZERO, |sight| {
+            let away = sight.center() - Vec2::new(point.x, point.z);
+            Vec3::new(away.x, 0.0, away.y)
+        })
+    }
+
     /// How dark it makes the sky somewhere, from 0 to 1.
     pub fn gloom(&self, point: Vec3) -> f32 {
         let tornado = self.sight().filter(|sight| sight.kind == Kind::Tornado);

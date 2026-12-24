@@ -3,6 +3,10 @@ const GLINTS: u32 = 512u;
 // Set on gray pictures that get a colour of their own.
 const TINTED: u32 = 1024u;
 
+// Numbers of pictures in textures.rs.
+const WATER: u32 = 14u;
+const ICE: u32 = 33u;
+
 // Whether a picture shows something green that grows, by its number in textures.rs.
 fn is_plant(layer: u32) -> bool {
     return layer < 4u || (layer >= 10u && layer <= 13u) || layer == 15u || layer == 16u;
@@ -66,6 +70,39 @@ fn lantern(position: vec3<f32>, normal: vec3<f32>, daylight: f32) -> vec3<f32> {
     let light = vec3<f32>(1.0, 0.77, 0.54) * 1.4 * facing / (1.0 + distance * distance * 0.012);
     // A trace of light everywhere keeps the shapes of large caverns visible.
     return (light + vec3<f32>(0.018, 0.021, 0.028)) * dark / exposure();
+}
+
+// Ice is clear enough to see cracks and bubbles inside, which slide past behind its smooth face.
+fn icy(color: vec3<f32>, position: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>, direct: vec3<f32>, open: f32) -> vec3<f32> {
+    let inside = refract(view, normal, 1.0 / 1.31);
+    let deep = max(-dot(inside, normal), 0.2);
+    var total = 0.0;
+    for (var i = 1; i <= 3; i++) {
+        let p = position + inside / deep * 0.16 * f32(i);
+        // The two directions along this face.
+        var q = p.xz;
+        if abs(normal.x) > 0.5 {
+            q = p.zy;
+        } else if abs(normal.z) > 0.5 {
+            q = p.xy;
+        }
+        let bend = vec2<f32>(value_noise(q * 1.7), value_noise(q * 1.7 + 9.0));
+        let crack = pow(web(q * 0.55 + bend * 0.8 + f32(i) * 5.3, 0.0), 14.0);
+        let bubble = smoothstep(0.83, 0.9, value_noise(q * 9.0 + f32(i) * 17.0)) * 0.3;
+        total += (crack * 0.75 + bubble) / f32(i);
+    }
+    // From far away they're too small to see one by one.
+    total = mix(0.12, total, exp(-distance(position, frame.camera_position) * 0.045));
+    let clear = mix(color, vec3<f32>(0.1, 0.3, 0.42) * light, 0.55);
+    let cracked = clear + vec3<f32>(0.5, 0.62, 0.68) * light * total * 0.5;
+    // Skates, wind and thaw leave it slightly uneven.
+    let ground = position.xz * 2.3 + position.y;
+    let uneven = (vec2<f32>(value_noise(ground), value_noise(ground + 40.0)) - 0.5) * 0.05;
+    let face = normalize(normal + vec3<f32>(uneven.x, 0.0, uneven.y));
+    let bounce = reflect(view, face);
+    let fresnel = 0.03 + 0.97 * pow(1.0 - max(dot(-view, face), 0.0), 5.0);
+    let shine = direct * pow(max(dot(bounce, frame.light_direction), 0.0), 260.0) * 4.0;
+    return mix(cracked, clear_sky(bounce), fresnel * open * 0.9) + shine * open;
 }
 
 @fragment
@@ -150,10 +187,25 @@ fn fs_block(in: BlockVertex) -> @location(0) vec4<f32> {
     }
     if wet * up > 0.01 {
         // Wet ground mirrors the sky, most of all in puddles.
-        let ripple = rain_ripples(ground) * 0.12 * puddle;
+        var ripple = rain_ripples(ground) * 0.12 * puddle;
+        // The wind ruffles puddles a little.
+        let drift = ground * 5.0 + frame.time * vec2<f32>(1.1, 0.8);
+        ripple += (vec2<f32>(value_noise(drift), value_noise(drift + 23.0)) - 0.5) * min(0.012 + frame.wind * 0.003, 0.05) * puddle;
         let bounce = reflect(view, normalize(vec3<f32>(ripple.x, 1.0, ripple.y)));
-        let fresnel = 0.03 + 0.97 * pow(1.0 - max(bounce.y, 0.0), 5.0);
-        color = mix(color, clear_sky(bounce), fresnel * mix(0.2 * wet, 0.9, puddle) * up);
+        let fresnel = 0.02 + 0.98 * pow(1.0 - max(bounce.y, 0.0), 5.0);
+        color = mix(color, add_clouds(bounce, clear_sky(bounce)), fresnel * mix(0.2 * wet, 0.95, puddle) * up);
+        color += direct * pow(max(dot(bounce, frame.light_direction), 0.0), 900.0) * 9.0 * puddle;
+    }
+    let picture = in.texture & 255u;
+    if picture == ICE && (in.texture & TINTED) == 0u {
+        color = icy(color, in.position, in.normal, view, light, direct, in.daylight * (1.0 - snow));
+    } else if picture == WATER {
+        // Held in a hand, or drawn anywhere else that isn't really a lake.
+        let bounce = reflect(view, in.normal);
+        let fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(-view, in.normal), 0.0), 5.0);
+        let glitter = caustics(in.uv * 2.6 + in.normal.xz * 3.0);
+        let body = mix(vec3<f32>(0.012, 0.11, 0.16), vec3<f32>(0.05, 0.3, 0.36), glitter * 0.5);
+        color = mix(body * light, clear_sky(bounce) * in.daylight, fresnel) + direct * glitter * 0.08;
     }
     return vec4<f32>(add_fog(color, in.position, in.daylight), 1.0);
 }

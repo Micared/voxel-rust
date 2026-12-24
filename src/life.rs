@@ -35,7 +35,7 @@ const FALL_DAMAGE: f32 = 5.2;
 /// Height of the bars, in units of a letter's pixels.
 const BAR_HEIGHT: f32 = 8.0;
 /// Room that the bars need above the hotbar.
-pub const BARS: f32 = BAR_HEIGHT + 2.0;
+pub const BARS: f32 = BAR_HEIGHT + 2.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Life {
@@ -92,12 +92,10 @@ impl Life {
     /// Draws the bars above the hotbar, whose top left corner and width are given in pixels.
     pub fn draw(&self, hud: &mut Hud, corner: Vec2, width: f32, scale: f32, protection: f32) {
         let size = Vec2::new((width / 2.0 - scale).floor(), BAR_HEIGHT * scale);
-        let top = corner - Vec2::Y * BARS * scale;
-        let mut bar = |place: Vec2, size: Vec2, share: f32, color: Vec4, text: &str| {
-            hud.rectangle(place, size, Vec4::new(0.0, 0.0, 0.0, 0.55));
-            hud.rectangle(place, Vec2::new((size.x * share.clamp(0.0, 1.0)).round(), size.y), color);
-            hud.letters(place + Vec2::new(3.0, 1.5) * scale, scale, text, Vec4::ONE);
-        };
+        // A bit of room for the edge of the tray.
+        let top = corner - Vec2::Y * (BARS + 1.5) * scale;
+        let mut bar = |place, size, share, color, text: &str| hud.meter(place, size, scale, share, color, text);
+
         let health = self.health.ceil();
         let armor = protection * 100.0;
         let text = if armor > 0.0 {

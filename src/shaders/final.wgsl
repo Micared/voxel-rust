@@ -86,10 +86,15 @@ fn fs_final(in: Fullscreen) -> @location(0) vec4<f32> {
         let is_bed = smoothstep(0.0, -0.1, offset.y / distance);
         let strength = is_bed * smoothstep(0.0, 0.15, frame.light_direction.y)
             * (1.0 - frame.cloudiness);
-        color *= 1.0 + caustics(position.xz) * 0.8 * strength;
-        let murk = vec3<f32>(0.01, 0.12, 0.17) * (frame.ambient + frame.light_color * 0.25);
-        color = color * exp(-distance * vec3<f32>(0.24, 0.085, 0.06))
-            + murk * (1.0 - exp(-distance * 0.07));
+        if strength > 0.01 {
+            // The lines get blurrier further away.
+            color *= 1.0 + (caustics(position.xz) - 0.25) * 0.95 * strength * exp(-distance * 0.03);
+        }
+        // Most light comes from above, so it's brighter up there and gloomy below.
+        let up = offset.y / distance;
+        let murk = vec3<f32>(0.008, 0.1, 0.145) * (frame.ambient + frame.light_color * 0.25) * mix(0.45, 1.5, smoothstep(-0.8, 0.9, up));
+        color = color * exp(-distance * vec3<f32>(0.26, 0.075, 0.05))
+            + murk * (1.0 - exp(-distance * 0.06));
     }
     color += light_shafts(offset / distance, distance, uv);
     let glow = textureSampleLevel(bloom, bloom_sampler, uv, 0.0).rgb / BLOOM_LEVELS;
@@ -112,7 +117,7 @@ fn distance_squared(uv: vec2<f32>) -> f32 {
     return dot(offset, offset);
 }
 
-// Two thin bars in the middle of the screen, six corners each.
+// Four short ticks around the middle of the screen, and a dot in it, six corners each.
 @vertex
 fn vs_crosshair(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     var corners = array<vec2<f32>, 6>(
@@ -123,16 +128,21 @@ fn vs_crosshair(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f3
         vec2<f32>(1.0, 1.0),
         vec2<f32>(-1.0, 1.0),
     );
-    var extent = vec2<f32>(10.0, 1.0);
-    if index >= 6u {
-        extent = extent.yx;
+    let scale = max(round(frame.viewport.y / 720.0), 1.0);
+    let part = index / 6u;
+    var middle = vec2<f32>(0.0);
+    var extent = vec2<f32>(1.0);
+    if part < 4u {
+        let side = select(-1.0, 1.0, (part & 1u) == 1u);
+        let is_flat = part < 2u;
+        middle = select(vec2<f32>(0.0, side), vec2<f32>(side, 0.0), is_flat) * 8.0;
+        extent = select(vec2<f32>(1.0, 3.0), vec2<f32>(3.0, 1.0), is_flat);
     }
-    let pixels = corners[index % 6u] * extent;
+    let pixels = (middle + corners[index % 6u] * extent) * scale;
     return vec4<f32>(pixels * 2.0 / frame.viewport, 0.0, 1.0);
 }
-
 // Blending inverts whatever is behind this, so it shows up against any colour.
 @fragment
 fn fs_crosshair() -> @location(0) vec4<f32> {
-    return vec4<f32>(1.0);
+    return vec4<f32>(0.85);
 }

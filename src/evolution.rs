@@ -45,6 +45,76 @@ pub enum Gene {
     Glow,
 }
 
+/// How a creature gets about. It follows from the genes, so it evolves along with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gait {
+    Walk,
+    /// Gallops off when it's frightened, or just for fun.
+    Run,
+    Hop,
+    /// Goes straight up walls.
+    Climb,
+    /// Walks most of the time, but has wings that carry it.
+    Wing,
+    Flutter,
+    /// Circles high up on wide wings.
+    Soar,
+    Swim,
+    /// Jumps out of the water.
+    Leap,
+}
+
+impl Gait {
+    pub const ALL: [Gait; 9] = [
+        Gait::Walk,
+        Gait::Run,
+        Gait::Hop,
+        Gait::Climb,
+        Gait::Wing,
+        Gait::Flutter,
+        Gait::Soar,
+        Gait::Swim,
+        Gait::Leap,
+    ];
+
+    /// What it does, and what to call someone who does it.
+    pub fn verb(self) -> &'static str {
+        ["WALKS", "RUNS", "HOPS", "CLIMBS", "FLIES", "FLUTTERS", "SOARS", "SWIMS", "LEAPS"][self as usize]
+    }
+
+    pub fn name(self) -> &'static str {
+        ["walker", "runner", "hopper", "climber", "winged", "flutterer", "soarer", "paddler", "leaper"][self as usize]
+    }
+
+    pub fn has_wings(self) -> bool {
+        matches!(self, Gait::Wing | Gait::Flutter | Gait::Soar)
+    }
+}
+
+/// From 0 to 1 between two values, the first of which may be the larger one.
+fn ramp(value: f32, from: f32, to: f32) -> f32 {
+    ((value - from) / (to - from)).clamp(0.0, 1.0)
+}
+
+/// How good a body on legs is at running, hopping, climbing and flying, from 0 to 1.
+fn talents(kind: Kind, traits: &Traits) -> [f32; 4] {
+    let get = |gene: Gene| traits[gene as usize];
+    if !kind.has_evolved() || matches!(kind, Kind::Flier | Kind::Swimmer) {
+        return [0.0; 4];
+    }
+    let pairs = (get(Gene::Pairs) * 3.99) as usize;
+    let run = ramp(get(Gene::Speed), 0.25, 0.55).min(ramp(get(Gene::Legs), 0.3, 0.55)) * [0.8, 1.0, 0.7, 0.3][pairs];
+    // Only small ones hop on four legs.
+    let on_four = if kind == Kind::Critter { 0.85 } else { 0.0 };
+    let hop = ramp(get(Gene::Legs), 0.3, 0.55).min(ramp(get(Gene::Size), 0.85, 0.55)) * [1.0, on_four, 0.0, 0.0][pairs];
+    let climb = ramp(get(Gene::Bulk), 0.8, 0.5) * [0.0, 0.3, 0.9, 1.0][pairs];
+    // Whatever flies has to be light, with plenty of wing.
+    let light = ramp(get(Gene::Size), 0.8, 0.55).min(ramp(get(Gene::Bulk), 0.8, 0.55)).min(ramp(get(Gene::Armor), 0.65, 0.4));
+    // Wings are no use in a cave.
+    let wing = if kind == Kind::Lurker { 0.0 } else { ramp(get(Gene::Plumes), 0.35, 0.65).min(light) };
+    [run, hop, climb, wing]
+}
+
 /// Life starts to spread over the land at this time, compared to the present, in millions of
 /// years. That's how long a step takes as well.
 const BEGINS: f64 = -500.0;
@@ -82,6 +152,20 @@ impl Genes {
     /// How many pairs of legs it has.
     pub fn pairs(self) -> usize {
         1 + (self.get(Gene::Pairs) * 3.99) as usize
+    }
+
+    pub fn gait(self, kind: Kind) -> Gait {
+        match kind {
+            Kind::Fish => return Gait::Swim,
+            Kind::Bee => return Gait::Flutter,
+            Kind::Swimmer => return if self.get(Gene::Speed) > 0.42 { Gait::Leap } else { Gait::Swim },
+            Kind::Flier => return if self.get(Gene::Plumes) > 0.58 { Gait::Soar } else { Gait::Flutter },
+            _ => {}
+        }
+        let talents = talents(kind, &self.traits());
+        let gaits = [Gait::Run, Gait::Hop, Gait::Climb, Gait::Wing].into_iter().zip(talents);
+        let best = gaits.max_by(|a, b| a.1.total_cmp(&b.1));
+        best.filter(|(_, talent)| *talent > 0.55).map_or(Gait::Walk, |(gait, _)| gait)
     }
 
     /// Every gene comes from one parent or the other, and some change on the way.
@@ -303,6 +387,14 @@ fn fitness(kind: Kind, traits: &Traits, taste: Option<&Traits>, setting: &Settin
     near(get(Light), lightness, 1.6 * hides);
     near(get(Pattern), 0.25 + 0.5 * setting.cover, 0.35 * hides);
 
+    // Open land is good for running and trees are good for climbing. Hopping is easiest where
+    // little pulls you down, and flying where there's also plenty of air.
+    let float = (1.0 / setting.gravity.max(0.5)).min(1.4);
+    let worth = [1.0 - 0.75 * setting.cover, 0.68 * float, 0.35 + 0.5 * setting.cover, 0.7 * float * setting.air];
+    let moves = talents(kind, traits).into_iter().zip(worth).map(|(talent, worth)| talent * worth);
+    // Just walking isn't bad either, so it has to be worth the trouble.
+    score += 0.35 * (moves.fold(0.0, f32::max) - 0.5).max(0.0);
+
     if let Some(taste) = taste {
         for (i, (&value, &wish)) in traits.iter().zip(taste).enumerate() {
             let shows = matches!(i, 2 | 3 | 4 | 6 | 8 | 11 | 12 | 15);
@@ -452,6 +544,14 @@ impl Life {
             _ => zone,
         };
         self.species.iter().find(|species| species.kind == kind && species.zone == zone)
+    }
+
+    /// A species that gets about in some way, from the same climate if there is one.
+    pub fn mover(&self, gait: Gait, zone: Zone, with_monsters: bool) -> Option<&Species> {
+        let fits = |species: &&Species| {
+            species.genes.gait(species.kind) == gait && (with_monsters || !species.kind.is_monster())
+        };
+        self.species.iter().filter(fits).min_by_key(|species| (species.kind.is_monster(), species.zone != zone))
     }
 
     /// The species that some genes are closest to.
@@ -624,6 +724,27 @@ mod tests {
         println!("{same} of {} species are still around", now.species.len());
         assert!(same < now.species.len());
         assert!(Life::new(crate::SEED, Planet::new(2000.0)).species.is_empty(), "nothing lives there any more");
+    }
+
+    #[test]
+    fn they_find_every_way_to_get_about() {
+        let mut counts = std::collections::HashMap::new();
+        for i in 0..40 {
+            for species in Life::new(i * 91 + 3, Planet::new(0.0)).species {
+                *counts.entry((format!("{:?}", species.genes.gait(species.kind)), format!("{:?}", species.zone))).or_insert(0) += 1;
+            }
+        }
+        let count = |gait: Gait, zone: &str| *counts.get(&(format!("{gait:?}"), zone.to_string())).unwrap_or(&0);
+        for gait in Gait::ALL {
+            let all = Zone::ALL.map(|zone| count(gait, &format!("{zone:?}")));
+            println!("{gait:?} in the cold, mild, hot and dry: {all:?}");
+            assert!(all.iter().sum::<i32>() >= 5, "hardly anything is a {}", gait.name());
+        }
+        assert!(count(Gait::Run, "Dry") > count(Gait::Run, "Hot"), "open land makes runners");
+        for (name, age) in [("now", 0.0), ("in 100", 100.0), ("in 250", 250.0)] {
+            let species = Life::new(crate::SEED, Planet::new(age)).species;
+            println!("home {name}: {:?}", species.iter().map(|one| (one.kind, one.zone, one.genes.gait(one.kind))).collect::<Vec<_>>());
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use glam::{Vec2, Vec4};
 use crate::{
     chunk::Block,
     hotbar::{SLOT_PITCH, SLOT_SIZE, SLOTS},
-    hud::{Hud, LETTER_HEIGHT},
+    hud::{FAINT, Hud, INK, LETTER_HEIGHT, Look},
     items::{self, Item, Need, Plate, Recipe},
     save::Reader,
 };
@@ -29,7 +29,6 @@ const ROWS: usize = 7;
 const WIDTH: f32 = LIST_LEFT + LIST_WIDTH + MARGIN;
 const HEIGHT: f32 = BAR_TOP + SLOT_PITCH + LETTER_HEIGHT as f32 + MARGIN * 2.0;
 
-const GRAY: Vec4 = Vec4::new(0.45, 0.45, 0.45, 1.0);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stack {
@@ -384,15 +383,13 @@ impl Screen {
     pub fn draw(&self, pack: &Pack, selected: usize, hud: &mut Hud, mouse: Vec2) {
         let (scale, corner) = Self::layout(hud);
         let at = |place: Vec2| corner + place * scale;
-        hud.rectangle(Vec2::ZERO, hud.size(), Vec4::new(0.0, 0.0, 0.0, 0.4));
-        let (size, border) = (Vec2::new(WIDTH, HEIGHT) * scale, Vec2::splat(scale));
-        hud.rectangle(corner - border, size + border * 2.0, Vec4::new(0.3, 0.33, 0.4, 1.0));
-        hud.rectangle(corner, size, Vec4::new(0.025, 0.028, 0.036, 1.0));
-        hud.letters(at(Vec2::splat(MARGIN)), scale, "ARMOR", Vec4::ONE);
-        hud.letters(at(Vec2::new(LIST_LEFT, MARGIN)), scale, "THINGS TO MAKE", Vec4::ONE);
+        hud.dim(0.5);
+        hud.panel(corner, Vec2::new(WIDTH, HEIGHT) * scale, scale);
+        hud.letters(at(Vec2::splat(MARGIN)), scale, "ARMOR", INK);
+        hud.letters(at(Vec2::new(LIST_LEFT, MARGIN)), scale, "THINGS TO MAKE", INK);
         let protection = pack.protection() * 100.0;
         let text = format!("STOPS {protection:.0}% OF EVERY BLOW");
-        hud.letters(at(Vec2::new(MARGIN + SLOT_PITCH * 4.0 + 4.0, ARMOR_TOP + 8.0)), scale, &text, GRAY);
+        hud.letters(at(Vec2::new(MARGIN + SLOT_PITCH * 4.0 + 4.0, ARMOR_TOP + 8.0)), scale, &text, FAINT);
 
         let pointed = self.spot(hud, mouse);
         for slot in 0..ALL {
@@ -401,23 +398,19 @@ impl Screen {
             if slot >= PACK && pack.slots[slot].is_none() {
                 let label = ["HEAD", "BODY", "LEGS", "FEET"][slot - PACK];
                 let start = (SLOT_SIZE - Hud::text_width(1.0, label)) / 2.0;
-                hud.letters(at(Self::place(slot) + Vec2::new(start, 8.0)), scale, label, GRAY);
+                hud.letters(at(Self::place(slot) + Vec2::new(start, 8.0)), scale, label, FAINT);
             }
         }
         for (row, recipe) in self.order.iter().skip(self.scrolled).take(ROWS).enumerate() {
             let can_make = pack.can_make(recipe, &self.stations);
-            let color = match (can_make, pointed == Spot::Recipe(row)) {
-                (true, true) => Vec4::new(0.05, 0.26, 0.29, 1.0),
-                (true, false) => Vec4::new(0.03, 0.12, 0.13, 1.0),
-                (false, true) => Vec4::new(0.07, 0.075, 0.09, 1.0),
-                (false, false) => Vec4::new(0.04, 0.043, 0.055, 1.0),
-            };
             let place = Self::row(row);
-            hud.rectangle(at(place), Vec2::new(LIST_WIDTH, ROW_PITCH - 1.0) * scale, color);
+            let look = if can_make { Look::Button } else { Look::Row };
+            let size = Vec2::new(LIST_WIDTH, ROW_PITCH - 1.0) * scale;
+            hud.button(at(place), size, scale, look, pointed == Spot::Recipe(row));
             let (item, count) = recipe.makes;
             items::draw_icon(hud, at(place + Vec2::new(9.5, 8.5)), scale, item);
             let name = if count > 1 { format!("{count} {}", item.name()) } else { item.name() };
-            let color = if can_make { Vec4::ONE } else { GRAY };
+            let color = if can_make { INK } else { FAINT };
             hud.letters(at(place + Vec2::new(21.0, 6.0)), scale, &name, color);
         }
 
@@ -441,9 +434,9 @@ impl Screen {
                 match recipe.at {
                     Some(at) if !self.stations.contains(&at) => {
                         let at = Item::Block(at).name();
-                        (format!("{needs} - STAND NEXT TO A {at}"), GRAY)
+                        (format!("{needs} - STAND NEXT TO A {at}"), FAINT)
                     }
-                    _ => (needs, Vec4::ONE),
+                    _ => (needs, INK),
                 }
             }
             Spot::Slot(slot) if pack.slots[slot].is_some() => {
@@ -453,10 +446,10 @@ impl Screen {
                     Item::Armor(..) => format!(" - STOPS {:.0}%", item.protection() * 100.0),
                     _ => item.food().map_or(String::new(), |food| format!(" - {food:.0} FOOD")),
                 };
-                (item.name() + &use_for, Vec4::ONE)
+                (item.name() + &use_for, INK)
             }
-            Spot::Outside if self.carried.is_some() => ("CLICK TO THROW IT AWAY".to_string(), GRAY),
-            _ => ("CLICK SOMETHING TO MAKE IT - SCROLL FOR MORE".to_string(), GRAY),
+            Spot::Outside if self.carried.is_some() => ("CLICK TO THROW IT AWAY".to_string(), FAINT),
+            _ => ("CLICK SOMETHING TO MAKE IT - SCROLL FOR MORE".to_string(), FAINT),
         }
     }
 }
@@ -464,13 +457,8 @@ impl Screen {
 /// Draws a box with things in it.
 pub fn draw_slot(hud: &mut Hud, corner: Vec2, scale: f32, stack: Option<Stack>, is_marked: bool) {
     let size = Vec2::splat(SLOT_SIZE * scale);
-    if is_marked {
-        let border = Vec2::splat(scale);
-        hud.rectangle(corner - border, size + border * 2.0, Vec4::ONE);
-        hud.rectangle(corner, size, Vec4::new(0.09, 0.1, 0.13, 1.0));
-    } else {
-        hud.rectangle(corner, size, Vec4::new(0.06, 0.065, 0.08, 0.7));
-    }
+    hud.slot(corner, size, scale, is_marked);
+
     if let Some(stack) = stack {
         draw_stack(hud, corner, scale, stack);
     }
@@ -483,15 +471,17 @@ fn draw_stack(hud: &mut Hud, corner: Vec2, scale: f32, stack: Stack) {
         let text = stack.count.to_string();
         let start = SLOT_SIZE - 1.0 - Hud::text_width(1.0, &text);
         let place = corner + Vec2::new(start, SLOT_SIZE - 6.0) * scale;
-        hud.letters(place + scale * 0.5, scale, &text, Vec4::new(0.0, 0.0, 0.0, 0.8));
-        hud.letters(place, scale, &text, Vec4::ONE);
+        for (x, y) in [(-0.5, 0.0), (0.5, 0.0), (0.0, -0.5), (0.4, 0.6)] {
+            hud.letters(place + Vec2::new(x, y) * scale, scale, &text, Vec4::new(0.0, 0.0, 0.0, 0.7));
+        }
+        hud.letters(place, scale, &text, INK);
     }
     if let Some(durability) = stack.item.durability().filter(|_| stack.wear > 0) {
         let left = 1.0 - stack.wear as f32 / durability as f32;
         let place = corner + Vec2::new(2.0, SLOT_SIZE - 3.0) * scale;
         let width = SLOT_SIZE - 4.0;
-        hud.rectangle(place, Vec2::new(width, 1.5) * scale, Vec4::new(0.0, 0.0, 0.0, 1.0));
-        hud.rectangle(place, Vec2::new(width * left, 1.5) * scale, items::wear_color(left));
+        hud.rounded(place, Vec2::new(width, 1.5) * scale, scale, Vec4::new(0.0, 0.0, 0.0, 1.0));
+        hud.rounded(place, Vec2::new(width * left, 1.5) * scale, scale, items::wear_color(left));
     }
 }
 
